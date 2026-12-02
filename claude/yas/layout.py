@@ -30,7 +30,6 @@ from yas.constants import (
     PLUGINS_TRAILING_MAX_W,
     RESET,
     SUBAGENT_DESC_FLOOR,
-    SUBAGENT_DISPLAY_CAP,
     SUBAGENT_NAME_MAX,
     SUBAGENT_ONELINE_MIN_W,
     SUBAGENT_RETENTION_SECONDS,
@@ -236,6 +235,12 @@ def zip_columns(
         right = _fit_column(right, right_w)
         rows.append(f'{left} {divider} {right}')
     return rows
+
+
+def subagent_cap(view: SessionView) -> int:
+    """Subagent rows allowed below main: `[agents] tree_max_height` counts the
+    main row, which every agent section renders first."""
+    return max(1, view.cfg.agents.tree_max_height - 1)
 
 
 def select_visible_cohort(
@@ -1201,7 +1206,7 @@ def build_narrow(
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
     visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
     spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
     if pill_pct:
         rows: list[RowSpec] = [
@@ -1366,7 +1371,7 @@ def build_medium(
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
     visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
     rows: list[RowSpec] = [top_row, content_row, sep_row]
     if tasks.is_visible():
         for line in r.task_row(tasks, width - 4):
@@ -2195,7 +2200,7 @@ def build_wide(
 
     last_prompt_ts = read_last_prompt_ts(session.session_id)
     visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
 
     agents_style = agents_mode(view)
     if agents_style:

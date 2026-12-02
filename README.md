@@ -309,6 +309,10 @@ resource_usage = { enabled = true, cpu = true, memory = true, elapsed = true }
   section, and agent rows keep their Bash call instead of showing a thinking
   state); `true` means all defaults. Each inner key is a bool; a bad value falls
   back to its default and is reported as e.g. `agents.resource_usage.cpu`.
+- `tree_max_height` (integer > 0, default 7) is the most rows the agent section
+  shows, counting the main row. Whole parent+children groups are dropped, oldest
+  first, to fit. A bad value falls back to the default and is reported as
+  `agents.tree_max_height`; unknown `[agents]` keys are reported as `agents.<key>`.
 - Number formats and warn colours come from `[shell_commands]`
   (`cpu.warn_percent`, `memory.warn_mb`).
 - On narrow layouts the columns are omitted when the subagent row would drop below

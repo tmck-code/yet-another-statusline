@@ -234,3 +234,7 @@
 #   across rows. Accepts a bool shorthand: `resource_usage = false` keeps subagent
 #   processes in the shell commands section; `true` means all defaults.
 #   Warn colours use [shell_commands].cpu.warn_percent and .memory.warn_mb.
+# tree_max_height = 7
+#   Max rows in the agent section, counting the main row (integer > 0). Whole
+#   parent+children groups are dropped, oldest first, to fit. Default 7 (main + 6).
+#   Unknown keys in [agents] are reported as errors.

@@ -1890,3 +1890,39 @@ def test_top_row_justify_matches_unjustified_when_slack_absorbed_by_cap(
             )
 
 
+
+
+def _group(n: int, now: float) -> list[subagents_mod.RunningSubagent]:
+    'A parent plus one running child, started `n` seconds before `now`.'
+    parent = _make_sub_labelled(f'parent-{n}', now - 100 + n)
+    child  = _make_sub_labelled(f'child-{n}', now - 100 + n + 0.5)
+    parent.agent_id = f'p{n}'
+    child.agent_id  = f'c{n}'
+    child.parent_id = f'p{n}'
+    return [parent, child]
+
+
+def _render_groups(monkeypatch: pytest.MonkeyPatch, tree_max_height: int, groups: int) -> str:
+    from helper import strip_ansi
+    from yas.config import AgentsConfig
+    _silence_dynamic(monkeypatch)
+    now  = time.time()
+    subs = [sub for n in range(groups) for sub in _group(n, now)]
+    monkeypatch.setattr(subagents_mod.RunningSubagents, 'from_session',
+                        classmethod(lambda cls, sid, pdir, now=None, **kwargs: subagents_mod.RunningSubagents(subagents=subs)))
+    view = SessionView(_session(), Config(agents=AgentsConfig(tree_max_height=tree_max_height)))
+    spec = layout.build_wide(view, _tick(), 160, _r)
+    return ' '.join(strip_ansi(row.content) for row in spec.rows if row.kind == 'content')
+
+
+def test_tree_max_height_shows_every_group_when_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    texts = _render_groups(monkeypatch, tree_max_height=40, groups=5)
+    assert all(f'parent-{n}' in texts and f'child-{n}' in texts for n in range(5))
+
+
+def test_tree_max_height_counts_the_main_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 5 groups of 2 = 10 subagents. Height 5 = main + 4 subagents = 2 whole groups.
+    texts = _render_groups(monkeypatch, tree_max_height=5, groups=5)
+    shown = [n for n in range(5) if f'parent-{n}' in texts]
+    assert shown == [3, 4]
+    assert all(f'child-{n}' in texts for n in shown)

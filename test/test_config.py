@@ -1235,3 +1235,34 @@ def test_agents_resource_usage_wrong_type_falls_back(tmp_path: Path, bad: str) -
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.agents.resource_usage == config.ResourceUsageConfig()
     assert 'agents.resource_usage' in cfg.errors
+
+
+def test_agents_tree_max_height_defaults_to_cap_plus_main(tmp_path: Path) -> None:
+    from yas.constants import SUBAGENT_DISPLAY_CAP
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == SUBAGENT_DISPLAY_CAP + 1
+
+
+@requires_tomllib
+def test_agents_tree_max_height_reads_valid_value(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\ntree_max_height = 40\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == 40
+    assert 'agents.tree_max_height' not in cfg.errors
+
+
+@requires_tomllib
+@pytest.mark.parametrize('bad', ('0', '-3', 'true', '"40"', '2.5', '[1]'))
+def test_agents_tree_max_height_bad_value_falls_back(tmp_path: Path, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\ntree_max_height = {bad}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == config.DEFAULT_TREE_MAX_HEIGHT
+    assert 'agents.tree_max_height' in cfg.errors
+
+
+@requires_tomllib
+def test_agents_unknown_key_is_reported(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\ntree_max_hieght = 40\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert 'agents.tree_max_hieght' in cfg.errors
+    assert cfg.agents.tree_max_height == config.DEFAULT_TREE_MAX_HEIGHT

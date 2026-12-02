@@ -43,6 +43,7 @@ from yas.constants import (
     DEFAULT_SHOW_GIT_STATUS,
     DEFAULT_SHOW_TOKENS_OVER_TIME,
     DEFAULT_TRANSCRIPT_CACHE,
+    SUBAGENT_DISPLAY_CAP,
     config_path,
 )
 from yas.themes import THEMES
@@ -61,6 +62,13 @@ def _parse_pos_int(raw: object, origin: str) -> int:
     if n <= 0:
         raise ValueError('must be > 0')
     return n
+
+
+def _parse_toml_pos_int(raw: object, origin: str) -> int:
+    'A TOML integer > 0; unlike _parse_pos_int, floats and strings are rejected.'
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError('expected an integer')
+    return _parse_pos_int(raw, origin)
 
 
 def _parse_nonneg_int(raw: object, origin: str) -> int:
@@ -651,6 +659,11 @@ def _parse_shell_commands(raw: object, errors: list[str], debug: list[str]) -> S
     )
 
 
+# The subagent cap plus the main row, so the default total matches the
+# pre-config behaviour (SUBAGENT_DISPLAY_CAP subagent rows below main).
+DEFAULT_TREE_MAX_HEIGHT = SUBAGENT_DISPLAY_CAP + 1
+
+
 class ResourceUsageConfig(NamedTuple):
     """The ``[agents].resource_usage`` group: per-subagent process columns."""
     enabled: bool = True
@@ -661,10 +674,13 @@ class ResourceUsageConfig(NamedTuple):
 
 class AgentsConfig(NamedTuple):
     """The ``[agents]`` table."""
-    resource_usage: ResourceUsageConfig = ResourceUsageConfig()
+    resource_usage:  ResourceUsageConfig = ResourceUsageConfig()
+    # Max rows in the agent section, counting the main row.
+    tree_max_height: int = DEFAULT_TREE_MAX_HEIGHT
 
 
 DEFAULT_AGENTS = AgentsConfig()
+AGENTS_KEYS = ('resource_usage', 'tree_max_height')
 RESOURCE_USAGE_KEYS = ('enabled', 'cpu', 'memory', 'elapsed')
 
 
@@ -679,10 +695,22 @@ def _parse_resource_usage(raw: object, errors: list[str], debug: list[str]) -> R
 
 
 def _parse_agents(raw: object, errors: list[str], debug: list[str]) -> AgentsConfig:
-    """Validate the [agents] table; a bad key falls back to its default."""
-    if not isinstance(raw, dict) or 'resource_usage' not in raw:
+    """Validate the [agents] table; a bad or unknown key falls back to its default."""
+    if not isinstance(raw, dict):
         return DEFAULT_AGENTS
-    return AgentsConfig(resource_usage=_parse_resource_usage(raw['resource_usage'], errors, debug))
+    for key in raw:
+        if key in AGENTS_KEYS:
+            continue
+        errors.append(f'agents.{key}')
+        debug.append(f'agents.{key}: unknown key')
+    resource_usage = (
+        _parse_resource_usage(raw['resource_usage'], errors, debug)
+        if 'resource_usage' in raw else DEFAULT_AGENTS.resource_usage
+    )
+    tree_max_height = _resolve(
+        'agents.tree_max_height', [('toml', raw['tree_max_height'])] if 'tree_max_height' in raw else [],
+        _parse_toml_pos_int, DEFAULT_TREE_MAX_HEIGHT, errors, debug)
+    return AgentsConfig(resource_usage=resource_usage, tree_max_height=tree_max_height)
 
 
 class Config:
