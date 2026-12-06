@@ -109,6 +109,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
+from yas.compact_window import auto_compact_window
 from yas.context_state import context_state
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
@@ -158,20 +159,25 @@ TOOL_ARG_KEY: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 def _ctx_used_tokens(ctx: ContextWindow) -> int:
-    """The effective context-token count that drives the bar, label, and colour.
+    """The context-token count that drives the bar, label, and colour.
 
-    Prefer the host-supplied `ctx.used_percentage` (Claude Code's own /context
-    value, input-only): convert it back to an absolute count via
-    `context_window_size`.  Fall back to `total_input_tokens` (input-only) when
-    the host value is absent (`None`) or the window size is unknown.  Clamped to
-    >= 0 so a negative host value never produces a negative count.
+    This is input + cache creation + cache read of `current_usage` (the latest
+    API response, i.e. the tokens currently in context; output is excluded) when
+    that sum is positive.  Otherwise it is `ctx.total_input_tokens` clamped to
+    >= 0.  Claude Code 2.1.117 reported a `total_input_tokens` that was not the
+    context count, so the `current_usage` sum is preferred; from 2.1.232 on the
+    two are always equal.  It is 0 before the first API response.
+    `used_percentage` is never used to derive it: the host computes that against
+    the auto-compact window, not `context_window_size`.
 
     This is the single source of truth: `_ctx_fill_ratio` scales it by the soft
     limit, and `context_line` renders the same number as the displayed figure,
     so the label and the fill can never disagree.
     """
-    if ctx.used_percentage is not None and ctx.context_window_size > 0:
-        return max(0, round(ctx.used_percentage / 100.0 * ctx.context_window_size))
+    usage = ctx.current_usage
+    in_context = usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+    if in_context > 0:
+        return in_context
     return max(0, ctx.total_input_tokens)
 
 
@@ -2153,6 +2159,7 @@ class Renderer:
         state_labels: Sequence[str] | None = None,
         state_thresholds: Sequence[int] = (),
         show_icons: bool = True,
+        model_id: str = '',
     ) -> str:
         fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
         total_tokens         = _ctx_used_tokens(ctx)
@@ -2168,8 +2175,9 @@ class Renderer:
             # right edge regardless of magnitude — `194.0K (97%) 100%` lines up
             # under `30.0K (3%) 20%` from the normal branch below.
             secondary = ''
-            if ctx.context_window_size > 0:
-                pct_model = total_tokens / ctx.context_window_size * 100
+            window = auto_compact_window(ctx.context_window_size, model_id)
+            if window > 0:
+                pct_model = total_tokens / window * 100
                 secondary = f' {a}{f"({pct_model:.0f}%)":>5}{self.R}'
             prefix = f'{a}{fmt_tok(total_tokens):>6}{self.R}{secondary} {a}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
             prefix_w = _visible_width(prefix)
@@ -2187,8 +2195,9 @@ class Renderer:
         # the over-limit branch above, so short and long magnitudes share a
         # stable right edge under the `context`/`fill`/`dumb` labels.
         secondary = ''
-        if ctx.context_window_size > 0:
-            pct_model = total_tokens / ctx.context_window_size * 100
+        window    = auto_compact_window(ctx.context_window_size, model_id)
+        if window > 0:
+            pct_model = total_tokens / window * 100
             secondary = f' {self.DIM_GREEN}{f"({pct_model:.0f}%)":>5}{self.R}'
         prefix = f'{bar_clr}{self.R}{self.DIM_GREEN}{fmt_tok(total_tokens):>6}{self.R}{secondary} {bar_clr}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
         prefix_w = _visible_width(prefix)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.9.9'
+VERSION    = '0.9.10'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -109,6 +109,14 @@ def projects_dir() -> Path:
 
 def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
+
+
+# Default auto-compact window (tokens) per model context-window size. The host
+# payload does not carry it. Sizes absent here default to the full window.
+AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
+    1_000_000: 400_000,
+}
+AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 
 MIN_WIDTH    = 40
