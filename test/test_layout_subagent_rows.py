@@ -350,3 +350,61 @@ def test_main_row_shows_its_own_loc_pair(monkeypatch: pytest.MonkeyPatch) -> Non
     for spec in _specs(view):
         main_line = _main_block(spec)[0]
         assert '1.23K' in main_line and '56' in main_line
+
+
+def _labelled(view: SessionView) -> SessionView:
+    labelled = SessionView(view.session, Config(labels=True))
+    labelled.__dict__.update({k: v for k, v in view.__dict__.items() if k in ('main_activity', 'agent_usage')})
+    return labelled
+
+
+def _label_rows(spec: layout.LayoutSpec) -> list[list[str]]:
+    return [[lbl for lbl, _ in row.labels] for row in spec.rows if row.labels]
+
+
+def test_main_only_empty_name_column_omits_name_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    from yas.render.text import superscript
+    view = _activity_view(monkeypatch, MainActivity(), AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True))
+    view = _labelled(view)
+    spec = layout.build_wide(view, _tick(), 210, _r)
+    assert not any('name' in labels for labels in _label_rows(spec))
+    assert any('tok' in labels for labels in _label_rows(spec))
+    for line in layout.render_layout(spec, _r):
+        plain = strip_ansi(line)
+        assert superscript('name') + superscript('tok') not in plain
+        assert superscript('name') not in plain
+
+
+def test_named_cohort_keeps_name_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    _inject(monkeypatch, [_make_sub()])
+    view = _view()
+    view = _labelled(view)
+    spec = layout.build_wide(view, _tick(), 210, _r)
+    assert any('name' in labels for labels in _label_rows(spec))
+
+
+def _assert_no_touching_labels(spec: layout.LayoutSpec) -> None:
+    from helper import touching_labels
+    lines = layout.render_layout(spec, _r)
+    rows = [row for row in spec.rows if row.labels]
+    labelled_lines = [strip_ansi(line) for line in lines if any(ch in strip_ansi(line) for ch in '┬┴')]
+    for row in rows:
+        texts = [t for t, _ in row.labels]
+        for plain in labelled_lines:
+            assert not touching_labels(plain, texts), plain
+
+
+@pytest.mark.parametrize('width', [140, 200, 300])
+def test_main_only_agent_header_labels_never_touch(monkeypatch: pytest.MonkeyPatch, width: int) -> None:
+    from yas.render.text import superscript
+    view = _labelled(_activity_view(monkeypatch, MainActivity(), AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True)))
+    spec = layout.build_wide(view, _tick(), width, _r)
+    _assert_no_touching_labels(spec)
+    assert superscript('agent') + superscript('model') not in ''.join(strip_ansi(line) for line in layout.render_layout(spec, _r))
+
+
+@pytest.mark.parametrize('width', [140, 200, 300])
+def test_named_cohort_header_labels_never_touch(monkeypatch: pytest.MonkeyPatch, width: int) -> None:
+    _inject(monkeypatch, [_make_sub()])
+    spec = layout.build_wide(_labelled(_view()), _tick(), width, _r)
+    _assert_no_touching_labels(spec)

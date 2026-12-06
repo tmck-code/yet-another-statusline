@@ -7,7 +7,7 @@ import yas.renderer as renderer_mod
 from yas.constants import ELLIPSIS, LABEL_ABBREVIATIONS, PILL_LEFT, PILL_RIGHT, PILL_TL, PILL_TR, PILL_BL, PILL_BR
 from yas.render.pill import Pill
 from yas.render.text import _visible_width, superscript
-from helper import strip_ansi
+from helper import strip_ansi, touching_labels
 
 Renderer = renderer_mod.Renderer
 
@@ -552,28 +552,37 @@ def test_label_gap_user_case_rendered_segment(r: borders.BorderRenderer) -> None
     assert out[76:100] == '┄┄┄┄ᵗᵒᵏ┄┄┄┄┴ˡᵒᶜ ʳᐟʷ┄┄┄┄┄'
 
 
-def test_anchored_labels_may_touch(r: borders.BorderRenderer) -> None:
-    # Shell-commands list header: each label sits at its own column, touching.
+def test_adjacent_anchored_labels_keep_a_border_cell_between_them(r: borders.BorderRenderer) -> None:
+    # Shell-commands list header: labels anchored side by side never touch.
     labels = (('agent', 11), ('model', 16), ('name', 25), ('tok', 29), ('loc read/write', 33))
     out = strip_ansi(r.border_separator(width=140, ups=(43,), labels=labels))
-    assert out[10:20] == superscript('agent') + superscript('model')
+    assert out[10:15] == superscript('agent')
     assert out[24:28] == superscript('name')
-    assert out[28:31] == superscript('tok')
-    assert out[32:39] == superscript('loc r/w')
+    assert not touching_labels(out, [t for t, _ in labels])
 
 
-def test_anchored_long_labels_touching_stay_whole(r: borders.BorderRenderer) -> None:
+def test_anchored_long_labels_that_would_touch_drop_rather_than_truncate(r: borders.BorderRenderer) -> None:
+    # No gapped whole position for `loc r/w` exists before the elbow, so the
+    # later label is dropped; nothing is truncated to make room.
     out = strip_ansi(r.border_separator(width=120, ups=(39,), labels=(('tok', 29), ('loc read/write', 32))))
-    assert out[28:39] == superscript('tok') + superscript('loc r/w') + '┴'
-
-
-def test_displaced_label_touches_neighbour_rather_than_shrink(r: borders.BorderRenderer) -> None:
-    # Constructed anchors (not the real 240-column render): tok at 29, loc r/w
-    # anchored at 33 inside tok's span, elbow at 39. Left of the elbow holds
-    # loc r/w exactly, touching tok; no gapped whole position is reachable.
-    out = strip_ansi(r.border_separator(width=120, ups=(39,), labels=(('tok', 29), ('loc r/w', 33))))
-    assert out[28:39] == superscript('tok') + superscript('loc r/w') + '┴'
+    assert out[28:39] == superscript('tok') + '───────┴'
     assert ELLIPSIS not in out
+
+
+def test_displaced_label_never_touches_neighbour_or_shrinks(r: borders.BorderRenderer) -> None:
+    # tok at 29, loc r/w anchored at 33 inside tok's span, elbow at 39. The
+    # only whole position left of the elbow would touch tok, so it is dropped.
+    out = strip_ansi(r.border_separator(width=120, ups=(39,), labels=(('tok', 29), ('loc r/w', 33))))
+    assert out[28:39] == superscript('tok') + '───────┴'
+    assert ELLIPSIS not in out
+
+
+def test_two_anchored_labels_that_would_touch_leave_a_gap_or_drop_one(r: borders.BorderRenderer) -> None:
+    for extra in range(0, 6):
+        out = strip_ansi(r.border_separator(width=80, ups=(70,), labels=(('tok', 10), ('log', 13 + extra))))
+        assert not touching_labels(out, ['tok', 'log']), out
+        assert out[69] == '┴' and len(out) == 80
+        assert ELLIPSIS not in out
 
 
 def _label_runs(stripped: str, texts: list[str]) -> dict[str, tuple[int, int]]:

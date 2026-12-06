@@ -2353,11 +2353,16 @@ def build_wide(
             # regardless of the cohort's measured `lines_w`.
             loc_slash_col = stats_col_v + lines_off + lines_w
             loc_col = 3 + loc_slash_col - 5
+            # A column with no content in any row (e.g. the main agent
+            # alone, which has no description) carries no label.
+            name_label: list[tuple[str, int]] = (
+                [('name', 3 + desc_col + 2)] if tree_desc_content_width(sub_cells) else []
+            )
             rows[-1].labels.extend([
                 # +2: nudges 'name' off the desc column's exact
                 # start so it settles visually under the name
                 # values rather than flush against 'model'.
-                ('name', 3 + desc_col + 2),
+                *name_label,
                 ('model', 3 + model_col),
                 # 'tokens' (not the full word) — the tok field's 5-wide
                 # column sits close enough to 'loc r/w' that the full
