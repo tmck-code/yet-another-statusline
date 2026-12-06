@@ -809,6 +809,20 @@ def _ensure_nested(d: dict[str, object], *keys: str) -> dict[str, object]:
     return cur
 
 
+def _set_context_tokens(ctx_win: dict[str, object], total_in: int, total_out: int) -> None:
+    'Set the context totals and a matching `current_usage`, as a modern host payload does.'
+    ctx_win['total_input_tokens']  = total_in
+    ctx_win['total_output_tokens'] = total_out
+    fresh = min(total_in, 3)
+    created = min(total_in - fresh, total_in // 100)
+    ctx_win['current_usage'] = {
+        'input_tokens':                fresh,
+        'output_tokens':               total_out,
+        'cache_creation_input_tokens': created,
+        'cache_read_input_tokens':     total_in - fresh - created,
+    }
+
+
 def animate(env: dict[str, str], raw: dict[str, object], tmpdir: Path, session_id: str, steps: int = DEMO_STEPS, delay: float = DEMO_DELAY) -> None:
     ctx_win   = _ensure_nested(raw, 'context_window')
     rate_lims = _ensure_nested(raw, 'rate_limits')
@@ -875,8 +889,7 @@ def animate(env: dict[str, str], raw: dict[str, object], tmpdir: Path, session_i
 
             cost['total_duration_ms']      = base_duration_ms + int(i * delay * 1000)
 
-            ctx_win['total_input_tokens']  = total_in
-            ctx_win['total_output_tokens'] = total_out
+            _set_context_tokens(ctx_win, total_in, total_out)
             ctx_win['used_percentage']     = round(pct * 100.0, 1)
             # five_hour ideal_pct ≈ 60% (resets_at=now+2h, window=5h → 3h elapsed / 5h = 60%)
             # sine arc: candle at start/end, flame at midpoint, hitting all colour thresholds
@@ -1708,8 +1721,7 @@ def render_scenario(
     workspace['project_dir'] = str(project)
     raw['transcript_path'] = str(transcript_p)
     ctx_win = _ensure_nested(raw, 'context_window')
-    ctx_win['total_input_tokens']  = total_in
-    ctx_win['total_output_tokens'] = total_out
+    _set_context_tokens(ctx_win, total_in, total_out)
     ctx_win['used_percentage']     = round(cfg.context_pct * 100.0, 1)
     resets    = int(time.time()) + 7200
     rate_lims = _ensure_nested(raw, 'rate_limits')

@@ -22,6 +22,13 @@ def _clean_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_compact_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    'Keep the auto-compact window resolver off the real env and ~/.claude/settings.json.'
+    monkeypatch.delenv(_sl_constants.AUTO_COMPACT_WINDOW_ENV, raising=False)
+    monkeypatch.setattr(_sl_constants, 'CLAUDE_DIR', tmp_path / 'no-claude-dir')
+
+
 def _hooks_active() -> bool:
     'True if core.hooksPath points at the committed hooks (or git is unavailable — then stay quiet).'
     try:

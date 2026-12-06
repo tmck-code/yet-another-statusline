@@ -111,6 +111,14 @@ def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
 
 
+# Default auto-compact window (tokens) per model context-window size. The host
+# payload does not carry it. Sizes absent here default to the full window.
+AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
+    1_000_000: 400_000,
+}
+AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+
+
 MIN_WIDTH    = 40
 DEFAULT_MAX_WIDTH    = 140
 # Repo-levels (not path segments) the OpenSpec downward scan descends below
