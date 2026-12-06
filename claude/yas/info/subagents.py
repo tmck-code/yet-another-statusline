@@ -440,6 +440,12 @@ def _collect_task_notifications(
 
     result: dict[str, _NotifLookup] = {}
     for task_id, notes in by_task.items():
+        # A notification with no usable timestamp (e.g. a copy embedded in an
+        # api-request-blob record) is not a run boundary: it would count as an
+        # extra run and anchor prev_ts at 0.
+        notes = [n for n in notes if n.ts > 0]
+        if not notes:
+            continue
         by_ts   = _dedupe_notifications(notes)
         latest  = by_ts[-1]
         prev_ts = by_ts[-2].ts if len(by_ts) >= 2 else 0.0
