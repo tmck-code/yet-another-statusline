@@ -809,17 +809,25 @@ def _ensure_nested(d: dict[str, object], *keys: str) -> dict[str, object]:
     return cur
 
 
-def _set_context_tokens(ctx_win: dict[str, object], total_in: int, total_out: int) -> None:
-    'Set the context totals and a matching `current_usage`, as a modern host payload does.'
+def _set_context_tokens(ctx_win: dict[str, object], total_in: int, total_out: int, used_pct: float) -> None:
+    """Set the context totals, `used_percentage` and a matching `current_usage`.
+
+    `current_usage` input + cache_creation + cache_read equals
+    `used_percentage / 100 * context_window_size`, as in a host payload, so the
+    scenario's designed context level is what renders. `total_input_tokens` stays
+    the cumulative figure other rows (fill, rate-limit sim) are built around.
+    """
     ctx_win['total_input_tokens']  = total_in
     ctx_win['total_output_tokens'] = total_out
-    fresh = min(total_in, 3)
-    created = min(total_in - fresh, total_in // 100)
+    ctx_win['used_percentage']     = used_pct
+    ctx_tokens = max(0, round(used_pct / 100.0 * int(ctx_win.get('context_window_size', 0))))
+    fresh = min(ctx_tokens, 3)
+    created = min(ctx_tokens - fresh, ctx_tokens // 100)
     ctx_win['current_usage'] = {
         'input_tokens':                fresh,
         'output_tokens':               total_out,
         'cache_creation_input_tokens': created,
-        'cache_read_input_tokens':     total_in - fresh - created,
+        'cache_read_input_tokens':     ctx_tokens - fresh - created,
     }
 
 
@@ -889,8 +897,7 @@ def animate(env: dict[str, str], raw: dict[str, object], tmpdir: Path, session_i
 
             cost['total_duration_ms']      = base_duration_ms + int(i * delay * 1000)
 
-            _set_context_tokens(ctx_win, total_in, total_out)
-            ctx_win['used_percentage']     = round(pct * 100.0, 1)
+            _set_context_tokens(ctx_win, total_in, total_out, round(pct * 100.0, 1))
             # five_hour ideal_pct ≈ 60% (resets_at=now+2h, window=5h → 3h elapsed / 5h = 60%)
             # sine arc: candle at start/end, flame at midpoint, hitting all colour thresholds
             burn_5h = 60.0 + 22.0 * math.sin(pct * 2 * math.pi - math.pi / 2)
@@ -1721,8 +1728,8 @@ def render_scenario(
     workspace['project_dir'] = str(project)
     raw['transcript_path'] = str(transcript_p)
     ctx_win = _ensure_nested(raw, 'context_window')
-    _set_context_tokens(ctx_win, total_in, total_out)
-    ctx_win['used_percentage']     = round(cfg.context_pct * 100.0, 1)
+    ctx_win['context_window_size'] = ctx_size
+    _set_context_tokens(ctx_win, total_in, total_out, round(cfg.context_pct * 100.0, 1))
     resets    = int(time.time()) + 7200
     rate_lims = _ensure_nested(raw, 'rate_limits')
     # A pct of None means "this Claude Code setup didn't supply this window at
