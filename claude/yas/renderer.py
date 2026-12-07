@@ -45,6 +45,7 @@ from yas.constants import (
     CLR_YELLOW,
     CLR_YELLOW_BRT,
     DEFAULT_SOFT_LIMIT,
+    ACTIVITY_TEXT_CAP,
     ELLIPSIS,
     FAINT,
     FIVE_HOUR_MINUTES,
@@ -74,6 +75,9 @@ from yas.constants import (
     GLYPH_TASK_DONE,
     GLYPH_TASK_PENDING,
     GLYPH_THINKING,
+    GLYPH_TOOL,
+    GLYPH_WAITING,
+    GLYPH_MCP,
     GLYPH_UNLIMITED,
     GLYPH_UNTRACKED,
     GLYPH_WF_CURRENT,
@@ -121,7 +125,7 @@ from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str,
 from yas.render.pill import Pill
 from yas.render.tasks_view import fmt_duration, select_window, total_elapsed
 from yas.session import ContextWindow, RateBucket, RateLimits
-from yas.info.subagents import RunningSubagent
+from yas.info.subagents import BASH_TOOL_NAMES, RunningSubagent
 from yas.info.workflows import RunningWorkflow
 from yas.info.tasks import TaskList
 from yas.info.shell_commands import AgentUsage, RunningShellCommands, ShellCommand, strip_leading_cd
@@ -159,6 +163,67 @@ TOOL_ARG_KEY: dict[str, str] = {
     'Glob':        'pattern',
     'Task':        'subagent_type',
 }
+
+
+def _cap_text(raw: str) -> str:
+    'First line of `raw`, cut to ACTIVITY_TEXT_CAP columns plus an ellipsis.'
+    raw = raw.split('\n')[0]
+    if _visible_width(raw) > ACTIVITY_TEXT_CAP:
+        raw = raw[:ACTIVITY_TEXT_CAP] + ELLIPSIS
+    return raw
+
+
+def _tool_label(name: str, inp: dict[str, object]) -> tuple[str, str]:
+    'Glyph and `Tool[arg]` label for a tool call; MCP tools read `server:tool[arg]`.'
+    key = TOOL_ARG_KEY.get(name)
+    if key and key in inp:
+        raw = str(inp[key])
+        if key == 'file_path':
+            raw = Path(raw.split('\n')[0]).name
+    elif inp:
+        raw = str(next(iter(inp.values())))
+    else:
+        raw = ''
+    glyph, label = GLYPH_TOOL, name
+    if name.startswith('mcp__') and '__' in name[5:]:
+        server, tool = name[5:].split('__', 1)
+        glyph, label = GLYPH_MCP, f'{server}:{tool}'
+    return glyph, f'{label}[{_cap_text(raw)}]'
+
+
+def agent_status_text(
+    last_activity: tuple[str, str, dict[str, object]],
+    usage: AgentUsage | None = None,
+) -> str:
+    """The one status/activity formatter for every agent-section row.
+
+    Output is `<glyph> <text>` in lowercase state words, or '' when the agent
+    is done or the kind is unknown. Precedence: a thinking/waiting kind, then a
+    non-Bash tool call or text reply, then live-process `usage` (Bash command,
+    waiting on a child, thinking), then a stale Bash call.
+    """
+    kind, name, inp = last_activity
+    if kind == 'thinking':
+        return f'{GLYPH_THINKING} thinking'
+    if kind == 'waiting':
+        return f'{GLYPH_WAITING} waiting'
+    if kind == 'text':
+        return f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}'
+    if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
+        glyph, label = _tool_label(name, inp)
+        return f'{glyph} {label}'
+    if usage is not None:
+        if usage.command:
+            extra = usage.command_count - 1
+            return f'{GLYPH_TOOL} Bash[{_cap_text(usage.command)}]' + (f' +{extra}' if extra > 0 else '')
+        if usage.waiting:
+            return f'{GLYPH_WAITING} waiting'
+        if usage.thinking:
+            return f'{GLYPH_THINKING} thinking'
+    if kind == 'tool_use':
+        glyph, label = _tool_label(name, inp)
+        return f'{glyph} {label}'
+    return ''
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +308,7 @@ def _is_pua(ch: str) -> bool:
 def _strike_activity(activity: str) -> str:
     """Strike an activity segment's text, leaving its leading PUA glyph plain.
 
-    `subagent_activity` emits '<glyph> <text>'; a rule drawn across a Nerd
+    `agent_status_text` emits '<glyph> <text>'; a rule drawn across a Nerd
     Font icon renders as a mangled box, so only the part past the glyph's
     trailing space is wrapped. Call this AFTER any ellipsis truncation — the
     callers slice the raw string, and slicing an escape-bearing one would cut
@@ -899,44 +964,9 @@ class Renderer:
 
     SUBAGENT_TOK_W = 6  # fmt_tok('999.9K') is 6 chars; reserve to avoid jitter
 
-    def subagent_activity(
-        self,
-        last_activity: tuple[str, str, dict[str, object]],
-        *,
-        cap: int = 36,
-    ) -> str:
-        kind, name, inp = last_activity
-        if kind == 'tool_use':
-            key = TOOL_ARG_KEY.get(name)
-            if key and key in inp:
-                raw = str(inp[key])
-                raw = raw.split('\n')[0]
-                if key == 'file_path':
-                    raw = Path(raw).name
-            elif inp:
-                raw = str(next(iter(inp.values())))
-                raw = raw.split('\n')[0]
-            else:
-                raw = ''
-            if _visible_width(raw) > cap:
-                raw = raw[:cap] + ELLIPSIS
-            return f'{GLYPH_TASKS} {name}[{raw}]'
-        if kind == 'waiting':
-            return f'{GLYPH_HOURGLASS} (waiting)'
-        if kind == 'thinking':
-            return f'{GLYPH_THINKING} (thinking)'
-        if kind == 'text':
-            raw = name
-            if not raw:
-                return f'{GLYPH_REPLYING} (replying)'
-            if _visible_width(raw) > cap:
-                raw = raw[:cap] + ELLIPSIS
-            return f'{GLYPH_REPLYING} {raw}'
-        return ''
-
-    def _row_activity(self, sub: RunningSubagent, cap: int) -> str:
+    def _row_activity(self, sub: RunningSubagent) -> str:
         'A row pre-formatted log text when present, else its live activity.'
-        return sub.log_text or self.subagent_activity(sub.last_activity, cap=cap)
+        return sub.log_text or agent_status_text(sub.last_activity)
 
     def _subagent_desc_tint(
         self, desc_text: str, desc_max: int, is_done: bool,
@@ -1531,7 +1561,7 @@ class Renderer:
                 avail_act = target_w - _visible_width(line1)
                 if avail_act >= gap:
                     act_w    = avail_act - gap
-                    activity = self._row_activity(sub, max(0, act_w - 3))
+                    activity = self._row_activity(sub)
                     if _visible_width(activity) > act_w:
                         activity = activity[:max(0, act_w - 1)] + ELLIPSIS
                     if is_done:
@@ -1551,8 +1581,7 @@ class Renderer:
             # run `prefix_w` columns past the box.
             target_w2    = max(1, target_w - prefix_w)
             avail2       = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
-            activity_cap = min(100, avail2)
-            activity     = self._row_activity(sub, activity_cap)
+            activity     = self._row_activity(sub)
             if _visible_width(activity) > avail2:
                 activity = activity[:max(0, avail2 - 1)] + ELLIPSIS
             left2_w = 6 + _visible_width(activity)  # measured before the strike
@@ -1683,16 +1712,7 @@ class Renderer:
         if not is_done:
             avail_n = target_w - front_n_w - 3  # ' · '
             if avail_n >= 12:
-                # `_activity_row` moves a Bash/thinking/waiting state into
-                # `description` and clears `last_activity`. The one-line form
-                # otherwise only reads `last_activity`, which would drop the
-                # synthetic main row's activity entirely.
-                if sub.log_text:
-                    activity = sub.log_text
-                elif sub.last_activity == ('', '', {}) and sub.description:
-                    activity = sub.description
-                else:
-                    activity = self._row_activity(sub, avail_n)
+                activity = self._row_activity(sub)
                 if _visible_width(activity) > avail_n:
                     activity = activity[:max(0, avail_n - 1)] + ELLIPSIS
                 if activity:

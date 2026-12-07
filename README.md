@@ -220,7 +220,7 @@ background) are attributed to agents.
 In every non-`agents` layout (that is, whenever `style` is `"badge"` or
 `"list"`, or the section is disabled) the regular agent section always draws a
 synthetic **main** row first. It shows main's current live child command
-(`Bash[…] +N`), `✻ Thinking…`, `✻ Waiting…`, or its current non-Bash tool call,
+(`Bash[…] +N`), `thinking`, `waiting`, or its current tool call (each with a leading status icon),
 plus the `cpu` / `mem` / `time` columns, the context-window token count, a
 timer, and main's own self-scoped lines read/changed pair. Main's commands
 therefore move onto that row, and the standalone badge/list/side section is
@@ -232,8 +232,8 @@ are still parsed, and `style = "agents"` still uses them as described below.
   regular section described above (their historical standalone badge/list
   rendering is no longer drawn); `"agents"` folds the commands into an
   agents-style section instead: one row per agent, main first, with the current
-  activity (`Bash[…]`, `✻ Thinking…` or `✻ Waiting…`) and `cpu` / `mem` / `time`
-  columns before it, with the activity/log last. The separate shell commands
+  activity (`Bash[…]`, `thinking` or `waiting`, each with a leading status icon) and `cpu` / `mem` / `time`
+  columns before it, with the status text always in the log column (last), never in the description. The separate shell commands
   section is not drawn in this mode and `position` is ignored. The per-agent
   preview always follows the live child process (the individual command
   currently running), so an `&&` / `;` / `|` chain is never shown whole; when no
@@ -242,7 +242,7 @@ are still parsed, and `style = "agents"` still uses them as described below.
   the row's activity even while the agent still owns a background Bash process;
   that process keeps driving `cpu` / `mem` / `time`. This applies to the
   synthetic main row too, which now shows its current tool call rather than
-  only Bash. `✻ Thinking…` and `✻ Waiting…` are likewise not masked by an
+  only Bash. `thinking` and `waiting` are likewise not masked by an
   owned process.
   `command_mode` does not apply to agent-row previews. A leading
   `cd <path> &&` / `;` segment is dropped when a later command is displayed.
@@ -258,7 +258,7 @@ are still parsed, and `style = "agents"` still uses them as described below.
   owner are aggregated (CPU and memory summed, elapsed = longest) and the
   preview gains `+N`. An agent with no running command but a thinking
   transcript shows `0%`, `0M` and the time since thinking began. An agent that
-  has finished its own work and is waiting on a live child shows `✻ Waiting…`
+  has finished its own work and is waiting on a live child shows `waiting`
   with `0%`, `0M` and a timer that starts when that child began; a main row is
   waiting when it has no command of its own and a top-level subagent is still
   running (unless main is actively thinking). With

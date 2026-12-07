@@ -14,6 +14,7 @@ from yas.config import Config
 from yas.constants import ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
+from yas.constants import GLYPH_THINKING, GLYPH_TOOL, GLYPH_WAITING, GLYPH_REPLYING
 from yas.info.shell_commands import MAIN_AGENT_ID, AgentUsage
 from yas.info.toolcounts import ToolCounts
 from yas.tokens import TickRecord, TokenLog
@@ -261,10 +262,9 @@ def test_main_row_shows_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
-    assert 'Thinking' in main.log_text
-    assert main.last_activity == ('', '', {})
+    assert main.log_text == f'{GLYPH_THINKING} thinking'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
-    assert any('Thinking' in line for line in lines)
+    assert any('thinking' in line for line in lines)
 
 
 def test_main_row_shows_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,9 +273,9 @@ def test_main_row_shows_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
-    assert 'Waiting' in main.log_text
+    assert main.log_text == f'{GLYPH_WAITING} waiting'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
-    assert any('Waiting' in line for line in lines)
+    assert any('waiting' in line for line in lines)
 
 
 def test_main_row_shows_bash_command_and_plus_n(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,8 +286,7 @@ def test_main_row_shows_bash_command_and_plus_n(monkeypatch: pytest.MonkeyPatch)
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
-    assert main.last_activity == ('', '', {})
-    assert main.log_text == 'Bash[pytest -q] +1'
+    assert main.log_text == f'{GLYPH_TOOL} Bash[pytest -q] +1'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
     assert any('Bash[pytest -q] +1' in line for line in lines)
 
@@ -299,8 +298,7 @@ def test_main_row_shows_non_bash_tool_call(monkeypatch: pytest.MonkeyPatch) -> N
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
-    assert main.log_text == ''
-    assert main.last_activity[1] == 'Read'
+    assert main.log_text == f'{GLYPH_TOOL} Read[x]'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
     assert any('Read' in line for line in lines)
 
@@ -311,8 +309,7 @@ def test_main_row_shows_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
     view = _activity_view(monkeypatch, activity)
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
-    assert main.log_text == ''
-    assert main.last_activity == ('text', message, {})
+    assert main.log_text == f'{GLYPH_REPLYING} {message}'
     narrow = _content_lines(layout.build_narrow(view, 80, _r))
     wide = _content_lines(layout.build_wide(view, _tick(), 140, _r))
     assert any(message in line for line in narrow)
@@ -325,10 +322,9 @@ def test_main_row_waiting_while_showing_text_message(monkeypatch: pytest.MonkeyP
     usage = AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True)
     view = _activity_view(monkeypatch, activity, usage)
     main = layout.regular_agent_cells(view, [])[0][0]
-    assert 'Waiting' in main.log_text
-    assert main.last_activity == ('', '', {})
+    assert main.log_text == f'{GLYPH_WAITING} waiting'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
-    assert any('Waiting' in line for line in lines)
+    assert any('waiting' in line for line in lines)
 
 
 def test_main_row_shows_stale_bash_call_without_usage(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,8 +333,7 @@ def test_main_row_shows_stale_bash_call_without_usage(monkeypatch: pytest.Monkey
     )
     view = _activity_view(monkeypatch, activity)
     main = layout.regular_agent_cells(view, [])[0][0]
-    assert main.log_text == ''
-    assert main.last_activity[1] == 'Bash'
+    assert main.log_text == f'{GLYPH_TOOL} Bash[pytest -q]'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
     assert any('Bash[pytest -q]' in line for line in lines)
 

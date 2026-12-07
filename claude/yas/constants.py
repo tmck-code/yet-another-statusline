@@ -392,6 +392,9 @@ GLYPH_TRASH         = '\U000f0a7a' # nf-md-trash_can     (git deleted count)
 GLYPH_RENAMED       = '\U000f1031' # nf-md-file_move     (git renamed count)
 GLYPH_CONTINUATION  = '└'  # U+2514 BOX DRAWINGS LIGHT UP AND RIGHT
 GLYPH_REPLYING      = '\U000f0189'  # nf-md-message  (replying state)
+GLYPH_WAITING       = '\U000f051f'  # nf-md-timer_sand (waiting state)
+GLYPH_TOOL          = '\U000f05b7'  # nf-md-wrench     (tool-call state)
+GLYPH_MCP           = '\U000f109b'  # nf-md-api        (MCP tool-call state)
 GLYPH_HOURGLASS     = '\uf253' # nf-fa-hourglass_half (subagent context size)
 GLYPH_PIE           = '\uf200' # nf-fa-pie_chart     (subagent session share)
 GLYPH_CONFIG_WARN   = '\u26a0' # U+26A0 WARNING SIGN (config-error row marker)
@@ -474,7 +477,6 @@ LABEL_ABBREVIATIONS: dict[str, str] = {
 # maps to exactly ONE ASCII char so visible width \u2014 and therefore the
 # hand-tuned border/elbow column math \u2014 is preserved.
 ASCII_GLYPHS: dict[str, str] = {
-    '✻':                '*',  # agent thinking/waiting status marker
     ICON_COST:          '$',
     ICON_TOK_RATE:      '~',
     GLYPH_MODEL:        '@',
@@ -495,6 +497,9 @@ ASCII_GLYPHS: dict[str, str] = {
     GLYPH_TRASH:        '-',
     GLYPH_RENAMED:      '>',
     GLYPH_REPLYING:     ':',
+    GLYPH_WAITING:      '.',
+    GLYPH_TOOL:         '>',
+    GLYPH_MCP:          '@',
     GLYPH_HOURGLASS:    'H',
     GLYPH_PIE:          '%',
     GLYPH_CACHE:        '~',
@@ -610,6 +615,9 @@ UNICODE_PUA: dict[str, str] = {
     GLYPH_TRASH:        '⌫',  # trash-can
     GLYPH_RENAMED:      '⇄',  # file-move
     GLYPH_REPLYING:     '»',  # message
+    GLYPH_WAITING:      '⧗',  # timer-sand
+    GLYPH_TOOL:         '⌥',  # wrench
+    GLYPH_MCP:          '⇌',  # api
     GLYPH_HOURGLASS:    '⧖',  # hourglass
     GLYPH_PIE:          '◕',  # pie-chart
     GLYPH_CACHE:        '↻',  # cache
@@ -681,8 +689,9 @@ SHELL_COL_GAP     = 2  # spaces between the command column and each number colum
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
 SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
 
-AGENT_THINKING_TEXT = '✻ Thinking…'
-AGENT_WAITING_TEXT  = '✻ Waiting…'
+# Max visible columns of any variable activity text (tool arg, reply line,
+# Bash command) before it is cut and suffixed with an ellipsis.
+ACTIVITY_TEXT_CAP = 36
 
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort

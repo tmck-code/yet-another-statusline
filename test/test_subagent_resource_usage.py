@@ -216,7 +216,7 @@ def test_disabled_resource_usage_keeps_the_running_bash_call_on_the_agent_row(re
     rows = _agent_rows(_build(owned_view(agents=agents), 200, renderer))
     own = next(r for r in rows if 'a1' in r)
     assert 'Bash[' in own
-    assert '(thinking)' not in own
+    assert 'thinking' not in own
 
 
 def test_disabled_shell_commands_keeps_the_running_bash_call_on_the_agent_row(renderer, owned_view) -> None:
@@ -224,7 +224,7 @@ def test_disabled_shell_commands_keeps_the_running_bash_call_on_the_agent_row(re
     rows = _agent_rows(_build(owned_view(shell=shell), 200, renderer))
     own = next(r for r in rows if 'a1' in r)
     assert 'Bash[' in own
-    assert '(thinking)' not in own
+    assert 'thinking' not in own
 
 
 def test_finished_agent_with_a_stale_background_call_retires(make_subagent) -> None:
@@ -395,7 +395,7 @@ def test_thinking_is_not_masked_by_an_owned_background_bash_process(
     sub.last_activity_ts = NOW - 27
     cmd = make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024)
     row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 200, renderer)) if 'a1' in r)
-    assert '(thinking)' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     assert '12%' in row and '100M' in row
 
@@ -415,7 +415,7 @@ def test_waiting_parent_row_shows_waiting_and_zero_resources(renderer, build_vie
     child.first_timestamp = NOW - 47
     child.run_start_ts = NOW - 47
     row = next(r for r in _agent_rows(_build(build_view([parent, child], []), 140, renderer)) if 'a1' in r)
-    assert '(waiting)' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '0:47' in row
 
@@ -429,14 +429,14 @@ def test_parent_running_a_command_is_not_marked_waiting(renderer, build_view, ma
     view = build_view([parent, child], [make_shell_command('sleep 30', elapsed=20)])
     assert 'waiting' not in view.subagents.subagents[0].last_activity[0]
     row = next(r for r in _agent_rows(_build(view, 140, renderer)) if 'a1' in r)
-    assert '(waiting)' not in row
+    assert 'waiting' not in row
 
 
 def test_no_columns_reserved_without_an_owned_process(renderer, build_view, make_sub, make_shell_command) -> None:
     rows = _agent_rows(_build(build_view([make_sub('a1'), make_sub('a2')], [make_shell_command('make demo')]), 140, renderer))
     # With no live process the rows are processing/thinking: they get the
     # thinking activity and the zero-resource columns, not a stale Bash label.
-    assert all('(thinking)' in r for r in rows)
+    assert all('thinking' in r for r in rows)
     assert all('0%' in r and '0M' in r for r in rows)
 
 

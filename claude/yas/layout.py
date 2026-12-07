@@ -9,8 +9,6 @@ from typing import Callable, NamedTuple
 from yas.config import Config, ShellCommandsConfig
 from yas.constants import (
     _ANSI_RE,
-    AGENT_THINKING_TEXT,
-    AGENT_WAITING_TEXT,
     BOX_H,
     BOX_H_DASH4,
     BOX_V,
@@ -50,7 +48,6 @@ from yas.constants import (
 from yas.info import SessionView, _fmt_elapsed_clock
 from yas.info.shell_commands import MAIN_AGENT_ID, AgentUsage
 from yas.info.subagents import (
-    BASH_TOOL_NAMES,
     RunningSubagent,
     cap_tree_groups,
     read_last_prompt_ts,
@@ -64,7 +61,7 @@ from yas.render.metrics import (
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer, UsagePlan
+from yas.renderer import Renderer, UsagePlan, agent_status_text
 from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, fmt_tok_fixed
 from yas.tokens import TickRecord
 
@@ -950,44 +947,18 @@ def agents_mode(view: SessionView) -> bool:
     return bool(cfg.enabled and cfg.style == 'agents')
 
 
-def agent_activity_text(usage: AgentUsage | None, kind: str = '') -> str:
-    'Description text for an agents-style row, keyed first by its activity kind.'
-    if kind == 'thinking':
-        return AGENT_THINKING_TEXT
-    if kind == 'waiting':
-        return AGENT_WAITING_TEXT
-    if usage is None:
-        return ''
-    if usage.command:
-        extra = usage.command_count - 1
-        return f'Bash[{usage.command}]' + (f' +{extra}' if extra > 0 else '')
-    if usage.waiting:
-        return AGENT_WAITING_TEXT
-    if usage.thinking:
-        return AGENT_THINKING_TEXT
-    return ''
-
-
 def _activity_row(sub: RunningSubagent, usage: AgentUsage | None) -> RunningSubagent:
-    """Copy of `sub` with its current activity moved into the description slot.
+    """Copy of `sub` with its status text set in `log_text` (the log column).
 
     `with_activity` has already rewritten `last_activity` from live-process
-    ownership; this only maps that activity to row text. Non-Bash tool calls
-    and text replies stay in the activity/log column even when the agent owns a
-    background Bash process. The description replaces the activity column, so
-    the preview is not shown twice.
+    ownership; `agent_status_text` maps that activity plus live `usage` to the
+    one status string. The description is never touched.
     """
-    kind, name, _inp = sub.last_activity
-    if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
-        return sub
-    if kind == 'text':
-        return sub
-    text = agent_activity_text(usage, kind)
+    text = agent_status_text(sub.last_activity, usage)
     if not text:
         return sub
     clone = copy.copy(sub)
-    clone.description = text
-    clone.last_activity = ('', '', {})
+    clone.log_text = text
     return clone
 
 
@@ -996,20 +967,14 @@ def main_agent_subagent(
 ) -> RunningSubagent:
     """Synthetic, `subagent_row`-compatible row for the main Claude session.
 
-    The name is `main` in both modes. `log_activity` (regular section) makes the
-    log column behave like a subagent row's, except that main never completes:
-
-    1. A current non-Bash tool call stays in `last_activity`, so the renderer
-       prints `Read[...]`, even when a background Bash command exists.
-    2. A live Bash command moves into `log_text` as `Bash[...] +N`.
-    3. A waiting main (blocked on a live child) shows waiting text.
-    4. Thinking activity shows thinking text.
-    5. Otherwise `last_activity` is left untouched: a text reply renders as
-       `✻ <message>` and a stale Bash call still renders `Bash[...]`, so the
-       column is never blank just because there is no live usage.
+    The name is `main` in both modes. The status goes through the same
+    `agent_status_text` formatter as a subagent row and lands in `log_text`:
+    a current non-Bash tool call or text reply, else a live Bash command
+    (`Bash[...] +N`), waiting on a live child, or thinking; a stale Bash call
+    still renders `Bash[...]`. A text reply is dropped when a live usage state
+    exists or `log_activity` is False (agents style).
     """
     activity = view.main_activity
-    kind, name, _inp = activity.activity
     row = RunningSubagent(
         agent_type       = 'main',
         description      = '',
@@ -1023,29 +988,12 @@ def main_agent_subagent(
         agent_id         = MAIN_AGENT_ID,
         status           = 'running',
     )
-    if not log_activity:
-        # Share the subagent rule: a current non-Bash tool call stays in the
-        # activity/log column, while a live Bash preview / thinking / waiting
-        # fills the description slot. Main's transcript now carries the same
-        # full `last_activity` tuple as a subagent's. A text reply keeps its
-        # previous main-row treatment (command / thinking / waiting) rather
-        # than gaining a reply snippet, so this change is limited to tool
-        # calls.
-        if activity.kind == 'text':
-            row.last_activity = ('', '', {})
-        return _activity_row(row, usage)
-    if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
-        return row
-    if usage is not None and usage.command:
-        row.log_text = agent_activity_text(usage, 'tool_use')
-    elif usage is not None and usage.waiting:
-        row.log_text = agent_activity_text(usage, 'waiting')
-    elif (usage is not None and usage.thinking) or kind == 'thinking':
-        row.log_text = agent_activity_text(usage, 'thinking')
-    else:
-        return row
-    row.last_activity = ('', '', {})
-    return row
+    live = usage is not None and bool(usage.command or usage.waiting or usage.thinking)
+    if activity.kind == 'text' and (live or not log_activity):
+        # A live command / waiting / thinking state replaces main's reply
+        # snippet; agents style never shows a reply snippet for main.
+        row.last_activity = ('', '', {})
+    return _activity_row(row, usage)
 
 
 def agents_cells(
