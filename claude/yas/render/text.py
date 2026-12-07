@@ -77,10 +77,6 @@ def terminal_width() -> int:
 
 def _is_wide(ch: str) -> bool:
     cp = ord(ch)
-    # Supplemental Arrows-C (U+1F800-U+1F8FF) are EAW=N despite being in the
-    # emoji range — exclude them so arrow icons like 🡅/🡇 count as 1 col.
-    if 0x1F800 <= cp <= 0x1F8FF:
-        return False
     return 0x1F300 <= cp <= 0x1FAFF
 
 

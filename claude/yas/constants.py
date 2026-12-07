@@ -403,11 +403,11 @@ SEP_RATE            = GLYPH_WF_DIVIDER  # \u250a rate-limit separator (same code
 # Token-rate direction arrows (t/m row). Each is paired with a trailing space by
 # the caller to a fixed 2 visible columns: the heavy arrows show when that
 # direction is recently active, the plain arrows otherwise. The heavy arrows are
-# Supplemental Arrows-C (EAW=N, so 1 col \u2014 see render.text._is_wide); the plain
-# arrows are 1 col too, so both forms measure 2 cols with the trailing space.
-ARROW_IN_ACTIVE  = '\U0001f847'  # \ud83e\udc47 heavy downwards arrow (billed-in recently active)
+# Nerd Font arrow-*-bold (PUA, 1 cell in the font); the plain arrows are 1 col
+# too, so both forms measure 2 cols with the trailing space.
+ARROW_IN_ACTIVE  = '\U000f072e'  # nf-md arrow-down-bold (billed-in recently active)
 ARROW_IN_IDLE    = '\u2193'      # \u2193 U+2193 downwards arrow
-ARROW_OUT_ACTIVE = '\U0001f845'  # \ud83e\udc45 heavy upwards arrow (output recently active)
+ARROW_OUT_ACTIVE = '\U000f0737'  # nf-md arrow-up-bold (output recently active)
 ARROW_OUT_IDLE   = '\u2191'      # \u2191 U+2191 upwards arrow
 
 MIDDLE_DOT    = '\u00b7'  # \u00b7 U+00B7 MIDDLE DOT (generic separator)
@@ -608,6 +608,8 @@ UNICODE_PUA: dict[str, str] = {
     ICON_LIMIT_5H:      '◴',  # 5h rate-limit timer
     ICON_LIMIT_7D:      '◵',  # 7d rate-limit window
     GLYPH_MODEL_LIGHT:  '⊡',  # single model-pill
+    ARROW_IN_ACTIVE:    '⇓',  # arrow-down-bold
+    ARROW_OUT_ACTIVE:   '⇑',  # arrow-up-bold
     BarChars.MID:       '▪',  # progress sep
 }
 
