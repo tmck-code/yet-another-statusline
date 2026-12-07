@@ -407,6 +407,7 @@ make test            # run pytest suite
 make demo            # animated demo at current terminal width
 make statusline/test # same as demo — use during development
 make demo/img        # render snapshots into demo/
+make demo/png-docker # PNG of one scenario via Docker: DEMO_ONLY=<scenario> make demo/png-docker
 make mon/run         # launch multi-session monitor TUI
 ```
 
