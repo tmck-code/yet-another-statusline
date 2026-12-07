@@ -1414,6 +1414,20 @@ SCENARIOS: list[ScenarioConfig] = [
         five_hour_pct = 46.0,
         seven_day_pct = 37.0,
     ),
+    # A subagent whose last activity is an MCP tool call: renders
+    # `GLYPH_MCP server:tool[arg]` with the arg cut at ACTIVITY_TEXT_CAP.
+    ScenarioConfig(
+        name        = 'subagent-mcp-tool',
+        effort      = 'high',
+        thinking    = True,
+        context_pct = 0.48,
+        subagents   = [
+            ('browser', 'Docs', 4_200, 510, ('mcp__claude-in-chrome__navigate', {'url': 'https://docs.example.com/guides/statusline/rendering/columns'})),
+            ('explore', 'Search', 3_200, 420, ('Read', {'file_path': 'claude/statusline_command.py'})),
+        ],
+        five_hour_pct = 46.0,
+        seven_day_pct = 37.0,
+    ),
     ScenarioConfig(
         name        = 'workflows',
         effort      = 'high',

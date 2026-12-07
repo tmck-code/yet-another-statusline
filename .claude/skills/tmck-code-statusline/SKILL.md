@@ -57,7 +57,7 @@ Convention (matches the existing block in `constants.py`):
 ICON_COST      = '\uefc8'     # nf-md currency-usd       (cost row)
 ICON_TOK_RATE  = '\U000f18a7' # nf-md gauge              (t/m rate label)
 GLYPH_MODEL    = '\U000f08b9' # nf-md monitor-dashboard  (model row)
-GLYPH_THINKING = '\U000f1a53' # nf-md brain              (thinking indicator)
+GLYPH_THINKING = '\U000f09d1' # nf-md brain              (thinking indicator)
 ```
 
 Import the constant where needed (`from yas.constants import GLYPH_MODEL`) and reference it in f-strings: `f'{model_clr}{GLYPH_MODEL}  {model_name}...'`. Note that `Renderer.ICON_PATH` holds a *colour code*, not a glyph — don't reuse that namespace for glyphs. New glyph constants go in `constants.py` alongside `ICON_COST`/`GLYPH_MODEL`.
