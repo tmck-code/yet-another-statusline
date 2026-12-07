@@ -392,7 +392,7 @@ GLYPH_TRASH         = '\U000f0a7a' # nf-md-trash_can     (git deleted count)
 GLYPH_RENAMED       = '\U000f1031' # nf-md-file_move     (git renamed count)
 GLYPH_CONTINUATION  = '└'  # U+2514 BOX DRAWINGS LIGHT UP AND RIGHT
 GLYPH_REPLYING      = '\U000f0189'  # nf-md-message  (replying state)
-GLYPH_WAITING       = '\U000f051f'  # nf-md-timer_sand (waiting state)
+GLYPH_WAITING       = '\U000f04b2'  # nf-md-sleep (waiting state)
 GLYPH_TOOL          = '\U000f05b7'  # nf-md-wrench     (tool-call state)
 GLYPH_MCP           = '\U000f109b'  # nf-md-api        (MCP tool-call state)
 GLYPH_HOURGLASS     = '\uf253' # nf-fa-hourglass_half (subagent context size)
@@ -615,7 +615,7 @@ UNICODE_PUA: dict[str, str] = {
     GLYPH_TRASH:        '⌫',  # trash-can
     GLYPH_RENAMED:      '⇄',  # file-move
     GLYPH_REPLYING:     '»',  # message
-    GLYPH_WAITING:      '⧗',  # timer-sand
+    GLYPH_WAITING:      '☾',  # sleep
     GLYPH_TOOL:         '⌥',  # wrench
     GLYPH_MCP:          '⇌',  # api
     GLYPH_HOURGLASS:    '⧖',  # hourglass
