@@ -1479,6 +1479,7 @@ def build_wide(
         r.context_line(
             ctx, width - 3, soft_limit, state_labels=state_labels,
             state_thresholds=view.cfg.context_thresholds, show_icons=view.cfg.show_icons,
+            model_id=session.model.id,
         )
         if tokens_fits else
         r.context_line_compact(ctx, width - 3, soft_limit)
