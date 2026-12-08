@@ -153,16 +153,14 @@ def test_subagent_row_narrow_no_newline() -> None:
     assert '\n' not in out
 
 
-# 4.4.5 — medium also emits two rows per subagent at width > 100
-def test_three_subagents_medium_produces_six_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+# 4.4.5 — medium emits one single-line row per subagent (the agents layout)
+def test_three_subagents_medium_produces_one_row_each(monkeypatch: pytest.MonkeyPatch) -> None:
     subs = [_make_sub('alpha'), _make_sub('beta'), _make_sub('gamma')]
     _inject(monkeypatch, subs)
     spec = layout.build_medium(_view(), 120, _r)
     sub_rows = _subagent_block_rows(spec, ('alpha', 'beta', 'gamma'))
-    # Six subagent lines plus the main row's continuation line (its identity
-    # line carries 'main' rather than a subagent type, so the helper does not
-    # count it).
-    assert len(sub_rows) == 7
+    # The main row's name is 'main', so the helper counts only the subagents.
+    assert len(sub_rows) == 3
 
 
 # The two-column plain subagent cohort (old TWO_COL_SUBAGENT_WIDTH threshold)
@@ -306,14 +304,18 @@ def test_main_row_shows_non_bash_tool_call(monkeypatch: pytest.MonkeyPatch) -> N
 def test_main_row_shows_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
     message = "ok, I'll re-upload it"
     activity = MainActivity(kind='text', activity=('text', message, {}))
-    view = _activity_view(monkeypatch, activity)
+    # The log column renders only alongside the resource-usage columns.
+    usage = AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=False)
+    view = _activity_view(monkeypatch, activity, usage)
     main = layout.regular_agent_cells(view, [])[0][0]
     assert main.agent_type == 'main'
     assert main.log_text == f'{GLYPH_REPLYING} {message}'
+    # The agents layout builds main via agents_cells, which never shows a
+    # reply snippet for main (see main_agent_subagent).
     narrow = _content_lines(layout.build_narrow(view, 80, _r))
     wide = _content_lines(layout.build_wide(view, _tick(), 140, _r))
-    assert any(message in line for line in narrow)
-    assert any(message in line for line in wide)
+    assert not any(message in line for line in wide)
+    assert not any(message in line for line in narrow)
 
 
 def test_main_row_waiting_while_showing_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,20 +364,20 @@ def test_main_only_empty_name_column_omits_name_label(monkeypatch: pytest.Monkey
     view = _activity_view(monkeypatch, MainActivity(), AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True))
     view = _labelled(view)
     spec = layout.build_wide(view, _tick(), 210, _r)
+    # The agents layout labels the identity block 'agent' (no separate name label).
     assert not any('name' in labels for labels in _label_rows(spec))
-    assert any('tok' in labels for labels in _label_rows(spec))
+    assert any('agent' in labels for labels in _label_rows(spec))
     for line in layout.render_layout(spec, _r):
         plain = strip_ansi(line)
-        assert superscript('name') + superscript('tok') not in plain
         assert superscript('name') not in plain
 
 
-def test_named_cohort_keeps_name_label(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_named_cohort_keeps_agent_label(monkeypatch: pytest.MonkeyPatch) -> None:
     _inject(monkeypatch, [_make_sub()])
     view = _view()
     view = _labelled(view)
     spec = layout.build_wide(view, _tick(), 210, _r)
-    assert any('name' in labels for labels in _label_rows(spec))
+    assert any('agent' in labels for labels in _label_rows(spec))
 
 
 def _assert_no_touching_labels(spec: layout.LayoutSpec) -> None:

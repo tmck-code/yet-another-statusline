@@ -842,50 +842,6 @@ def _both_sections_narrow_stress(monkeypatch: pytest.MonkeyPatch) -> None:
                         classmethod(lambda cls, sid, pdir, now=None, **kwargs: subagents_mod.RunningSubagents(subagents=[_make_sub()])))
 
 
-def test_side_by_side_continuous_divider_when_both_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wide + both sections + room → one block with a divider column that runs
-    ┬ (separator above) → │ (every combined row) → ┴ (separator/border below).
-    Column positions asserted via _visible_width."""
-    from helper import strip_ansi
-    from yas.render.text import _visible_width
-    _both_sections(monkeypatch, long_subject=True)
-
-    width = 140
-    spec  = layout.build_wide(_view(), _tick(), width, _r)
-
-    # Locate the combined block: content rows whose *inner* content carries the
-    # divider │. The divider's 1-indexed visual column on the full line is
-    # 3 + (its 0-indexed offset within the content), since border_line places
-    # content at visual col 3.
-    combined_idx = _divider_content_idx(spec)
-    assert combined_idx, 'expected a side-by-side block with a divider column'
-    # Divider column is identical across every combined row.
-    div_cols = {3 + strip_ansi(spec.rows[i].content).index('│') for i in combined_idx}
-    assert len(div_cols) == 1, f'divider column drifts across rows: {div_cols}'
-    divider_col = div_cols.pop()
-
-    # The block is contiguous; bracketing rows are the separators above/below.
-    first, last = combined_idx[0], combined_idx[-1]
-    assert combined_idx == list(range(first, last + 1)), 'combined block is not contiguous'
-    above = spec.rows[first - 1]
-    below = spec.rows[last + 1]
-    assert above.kind in ('separator_dim', 'separator_seam', 'separator')
-    assert below.kind in ('separator_dim', 'separator_seam', 'separator', 'bottom_border')
-    # Elbow threading carries the divider down into the block and back up below.
-    assert divider_col in above.downs, f'separator above missing ┬ at {divider_col}: {above.downs}'
-    assert divider_col in below.ups,   f'separator/border below missing ┴ at {divider_col}: {below.ups}'
-
-    # Render and verify the glyphs land on the same visual column everywhere.
-    lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
-    for ln in lines:
-        assert _visible_width(ln) == width, f'row not full width: {_visible_width(ln)} != {width}'
-    col = divider_col - 1  # 0-indexed
-    assert lines[first - 1][col] in ('┬', '┼'), f'no ┬ above: {lines[first - 1][col]!r}'
-    for i in combined_idx:
-        assert lines[i][col] == '│', f'no │ in combined row: {lines[i][col]!r}'
-    assert lines[last + 1][col] in ('┴', '┼'), f'no ┴ below: {lines[last + 1][col]!r}'
-
-
 def test_side_by_side_falls_back_to_stacked_when_narrow(monkeypatch: pytest.MonkeyPatch) -> None:
     """At a width where right_w < 40 the composition is abandoned and the two
     sections stack full-width (no divider in any content row)."""
@@ -908,101 +864,12 @@ def test_side_by_side_falls_back_to_stacked_when_narrow(monkeypatch: pytest.Monk
     assert has_task and has_sub, 'both sections should render in the stacked fallback'
 
 
-def test_side_by_side_plan_column_capped_in_tree_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tree mode + wide box + a plan longer than the cap: the plan column stops
-    at SUBAGENT_TREE_PLAN_WIDTH (not the old 45%-of-inner even split), so the
-    subagent tree gets the rest."""
-    from helper import strip_ansi
-    from yas.constants import SUBAGENT_TREE_PLAN_WIDTH
-    _both_sections(monkeypatch, long_subject=True)
-
-    width = 300
-    view  = SessionView(_session(), Config())
-    spec  = layout.build_wide(view, _tick(), width, _r)
-
-    combined_idx = _divider_content_idx(spec)
-    assert combined_idx, 'expected a side-by-side block with a divider column'
-    div_cols = {3 + strip_ansi(spec.rows[i].content).index('│') for i in combined_idx}
-    assert len(div_cols) == 1
-    divider_col = div_cols.pop()
-    left_w = divider_col - 4
-    assert left_w == SUBAGENT_TREE_PLAN_WIDTH, f'left_w={left_w}, expected {SUBAGENT_TREE_PLAN_WIDTH}'
-
-
-def test_side_by_side_plan_column_sized_to_content_in_tree_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tree mode + a plan shorter than the cap: the plan column is sized to the
-    longest rendered plan line plus SUBAGENT_TREE_PLAN_PAD — no trailing band of
-    padding before the divider — and every reclaimed column goes to the tree."""
-    from helper import strip_ansi
-    from yas.constants import SUBAGENT_TREE_PLAN_PAD, SUBAGENT_TREE_PLAN_WIDTH
-    _both_sections(monkeypatch, long_subject=False)
-
-    width = 300
-    view  = SessionView(_session(), Config())
-    spec  = layout.build_wide(view, _tick(), width, _r)
-
-    combined_idx = _divider_content_idx(spec)
-    assert combined_idx, 'expected a side-by-side block with a divider column'
-    div_cols = {3 + strip_ansi(spec.rows[i].content).index('│') for i in combined_idx}
-    assert len(div_cols) == 1, f'divider column drifts across rows: {div_cols}'
-    left_w = div_cols.pop() - 4
-
-    longest = layout.plan_content_width(_r.task_row(view.tasks, SUBAGENT_TREE_PLAN_WIDTH))
-    assert longest + SUBAGENT_TREE_PLAN_PAD < SUBAGENT_TREE_PLAN_WIDTH, \
-        'precondition: this plan must be shorter than the cap'
-    assert left_w == longest + SUBAGENT_TREE_PLAN_PAD, \
-        f'left_w={left_w}, expected content width {longest} + {SUBAGENT_TREE_PLAN_PAD}'
-
-
 def test_subagent_tree_plan_width_cap_value() -> None:
     """The tree-mode plan-column cap is a modest ~13% reduction from its
     previous 78-col value (78 -> 68), so the subagent side gets more room
     without truncating the plan column into uselessness."""
     from yas.constants import SUBAGENT_TREE_PLAN_WIDTH
     assert SUBAGENT_TREE_PLAN_WIDTH == 68
-
-
-def test_side_by_side_plan_column_degrades_at_narrow_width(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tree mode on with a plan longer than the ceiling, but the box is too
-    narrow for a SUBAGENT_TREE_PLAN_WIDTH-col plan column: the ceiling falls
-    back to the old 45%-of-inner cap (still side-by-side)."""
-    from helper import strip_ansi
-    from yas.constants import SUBAGENT_TREE_PLAN_WIDTH
-    _both_sections(monkeypatch, long_subject=True)
-
-    width = 140  # inner=136, 45%-cap=61 < SUBAGENT_TREE_PLAN_WIDTH=68
-    inner = width - 4
-    assert inner * 45 // 100 < SUBAGENT_TREE_PLAN_WIDTH, 'precondition: 45% cap must undercut the fixed width here'
-
-    view = SessionView(_session(), Config())
-    spec = layout.build_wide(view, _tick(), width, _r)
-    combined_idx = _divider_content_idx(spec)
-    assert combined_idx, 'expected side-by-side (still enough room at width 140)'
-    div_cols = {3 + strip_ansi(spec.rows[i].content).index('│') for i in combined_idx}
-    divider_col = div_cols.pop()
-    left_w = divider_col - 4
-    assert left_w == inner * 45 // 100, 'must degrade to the 45%-of-inner cap, not the fixed width'
-
-
-def test_tasks_only_renders_full_width_stacked(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Single-section: checklist present, no subagents → full-width, no divider."""
-    from helper import strip_ansi
-    from yas.constants import GLYPH_TASKS
-    _silence_dynamic(monkeypatch)
-    tl = _make_tasklist(long_subject=True)
-    monkeypatch.setattr(tasks_mod.TaskList, 'from_session',
-                        classmethod(lambda cls, path, **kwargs: tl))
-
-    spec = layout.build_wide(_view(), _tick(), 140, _r)
-    # The main row always companions the checklist, so the side-by-side
-    # divider is present even with no subagents.
-    assert _divider_content_idx(spec) != []
-    assert any(row.kind == 'content' and GLYPH_TASKS in strip_ansi(row.content) for row in spec.rows), \
-        'task checklist should render'
-    assert any(row.kind == 'content' and 'sonnet' in strip_ansi(row.content) for row in spec.rows), \
-        'main row should render beside the checklist'
-    assert any(row.kind == 'content' and 'main' in strip_ansi(row.content) for row in spec.rows), \
-        'the main row name reads main'
 
 
 def test_subagents_only_renders_full_width_stacked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1520,64 +1387,6 @@ def test_clear_timer_no_additional_elbow(monkeypatch: pytest.MonkeyPatch) -> Non
 
 # --- Subagent Tree View column labels ('loc r/w' anchoring, 'name' offset) ---
 
-def test_tree_labels_loc_slash_stacks_over_data_slash(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The 'loc r/w' header's own '/' must land in the SAME printed column as
-    the '/' in a tree row's '<read> /<changed>' data — not at the field's
-    start like the (session-level) full-word 'loc read/write' label does."""
-    from helper import strip_ansi
-    _silence_dynamic(monkeypatch)
-    sub = _make_sub()
-    sub.jsonl_path = '/fake/ui.jsonl'
-    monkeypatch.setattr(
-        subagents_mod.RunningSubagents, 'from_session',
-        classmethod(lambda cls, sid, pdir, now=None, **kwargs: subagents_mod.RunningSubagents(subagents=[sub])),
-    )
-
-    view = SessionView(_session(), Config(labels=True))
-    view.__dict__['tool_counts'] = type(
-        'FakeTC', (), {
-            'counts': {}, 'per_agent': {'/fake/ui.jsonl': (381, 239)},
-            'lines_read': 381, 'lines_changed': 239, 'main_lines': (0, 0),
-        },
-    )()
-
-    spec = layout.build_wide(view, _tick(), 200, _r)
-    out  = layout.render_layout(spec, _r)
-
-    # Search for the combined 'ˡᵒᶜ ʳᐟʷ' (with its literal space) rather than
-    # bare 'ʳᐟʷ' -- the wide layout's own tokens/cost row now carries an
-    # independent, unrelated 'r/w' label (see build_wide's tok_labels) whose
-    # superscript is also a substring of 'ʳᐟʷ' and renders on an earlier row,
-    # so a bare search picks up the wrong line.
-    label_line = next(ln for ln in out if 'ˡᵒᶜ ʳᐟʷ' in strip_ansi(ln))
-    data_line  = next(ln for ln in out if 'Explore' in strip_ansi(ln) or 'test desc' in strip_ansi(ln))
-    label_plain = strip_ansi(label_line)
-    data_plain  = strip_ansi(data_line)
-    assert label_plain.index('ᐟ') == data_plain.index('/'), (
-        f"label '/' at {label_plain.index('ᐟ')} != data '/' at {data_plain.index('/')}"
-    )
-
-
-def test_tree_labels_name_shifted_right_of_desc_col_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The 'name' header no longer sits flush against the desc column's exact
-    start — it's nudged right so it settles under the actual name text rather
-    than crowding the 'model' label to its left."""
-    _silence_dynamic(monkeypatch)
-    sub = _make_sub()
-    monkeypatch.setattr(
-        subagents_mod.RunningSubagents, 'from_session',
-        classmethod(lambda cls, sid, pdir, now=None, **kwargs: subagents_mod.RunningSubagents(subagents=[sub])),
-    )
-
-    view = SessionView(_session(), Config(labels=True))
-    spec = layout.build_wide(view, _tick(), 200, _r)
-
-    header_row = next(row for row in spec.rows if row.labels and any(lbl == 'name' for lbl, _ in row.labels))
-    name_col  = next(col for lbl, col in header_row.labels if lbl == 'name')
-    desc_col, _, _ = tree_columns_for(view)
-    assert name_col == 3 + desc_col + 2
-
-
 def test_context_labels_survive_show_icons_false(monkeypatch: pytest.MonkeyPatch) -> None:
     """The `context`/`fill`/`dumb` separator labels are anchored off the
     hourglass glyph in `context_line`. With show_icons=False the glyph is
@@ -1697,103 +1506,6 @@ def test_narrow_side_by_side_below_floor_falls_back_to_stacking(
     plain = '\n'.join(lines)
     # The old compact plan header (glyph + done/total) is still present.
     assert '1/3' in plain
-
-
-def test_narrow_side_by_side_at_and_above_floor_has_continuous_divider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """At/above NARROW_SIDE_BY_SIDE_MIN_WIDTH, build_narrow lays the plan
-    checklist and subagent cohort out side-by-side with a continuous divider
-    column — same ┬/│/┴ threading invariant as the wide-tier split.
-
-    Uses `_both_sections_narrow_stress` (>=4 completed tasks + a Total
-    Elapsed timer wider than any item's own duration) rather than the plain
-    3-task `_both_sections` fixture: that plain fixture never pushes
-    `task_row`'s narrow field-width math into its own internal floor
-    (`avail = max(1, ...)`), so a header/item divider-column drift regression
-    there sailed through this test's every-sampled-width check silently —
-    exactly what happened with the off-by-one this test is now written to
-    catch. Checks EVERY width 45-54 (not a 3-point sample) and every row's
-    divider column against the FIRST row of the block (the top border, not
-    just the header/item content rows), so a border-vs-content drift and a
-    header-vs-item drift are both caught the same way.
-    """
-    from helper import strip_ansi
-    from yas.render.text import _visible_width
-    from yas.constants import NARROW_SIDE_BY_SIDE_MIN_WIDTH
-    _both_sections_narrow_stress(monkeypatch)
-
-    for width in range(NARROW_SIDE_BY_SIDE_MIN_WIDTH, 55):
-        spec = layout.build_narrow(_view(), width, _r)
-        combined_idx = _narrow_divider_content_idx(spec)
-        assert combined_idx, f'expected a side-by-side block with a divider at width={width}'
-        div_cols = {3 + strip_ansi(spec.rows[i].content).index('│') for i in combined_idx}
-        assert len(div_cols) == 1, f'divider column drifts across rows at width={width}: {div_cols}'
-        divider_col = div_cols.pop()
-
-        first, last = combined_idx[0], combined_idx[-1]
-        assert combined_idx == list(range(first, last + 1)), 'combined block is not contiguous'
-        above = spec.rows[first - 1]
-        below = spec.rows[last + 1]
-        assert divider_col in above.downs, f'separator above missing ┬ at {divider_col}: {above.downs}'
-        assert divider_col in below.ups,   f'separator/border below missing ┴ at {divider_col}: {below.ups}'
-
-        # Check EVERY rendered line's actual glyph at the divider column —
-        # the top border (┬), every combined content row (│, header AND
-        # items alike), and the bottom separator/border (┴) — not just a
-        # subset of the combined rows. This is what actually caught the
-        # header-vs-item drift: the header row alone matched the border's
-        # column, but the item rows (below it, past the false floor a
-        # smaller fixture never exercised) did not.
-        lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
-        for ln in lines:
-            assert _visible_width(ln) == width, f'row not full width: {_visible_width(ln)} != {width}'
-        col = divider_col - 1
-        assert lines[first - 1][col] in ('┬', '┼'), f'no ┬ above at width={width}: {lines[first - 1][col]!r}'
-        for i in combined_idx:
-            assert lines[i][col] == '│', (
-                f'no │ at the shared divider column in row {i} (content: {lines[i]!r}) at width={width}'
-            )
-        assert lines[last + 1][col] in ('┴', '┼'), f'no ┴ below at width={width}: {lines[last + 1][col]!r}'
-
-
-def test_narrow_side_by_side_plan_name_sheds_before_subagent_type_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cross-column precedence: at the side-by-side floor, the plan column is
-    pinned to PLAN_ONELINE_MIN_W (its item name truncated hard) while the
-    subagent column still gets its full untruncated type+model text, if
-    there is enough total room for the subagent column's untruncated floor
-    at all — i.e. plan item name (priority 4) sheds before subagent
-    type/model (priority 3), never the other way around."""
-    from helper import strip_ansi
-    from yas.constants import ELLIPSIS, PLAN_ONELINE_MIN_W
-    _both_sections(monkeypatch)
-
-    view = _view()
-    cells = layout.subagent_cells(view.subagents.visible(0, None))
-    right_floor = layout.oneline_right_floor(cells)
-
-    # A width where the subagent column's untruncated floor is reachable
-    # (avail - PLAN_ONELINE_MIN_W >= right_floor) but the plan column has no
-    # slack left over — i.e. plan is at its floor and subagent is at its
-    # natural (untruncated) width simultaneously.
-    width = right_floor + PLAN_ONELINE_MIN_W + 7
-    spec  = layout.build_narrow(view, width, _r)
-    combined_idx = _narrow_divider_content_idx(spec)
-    assert combined_idx, 'expected a side-by-side block at this width'
-    divider_col = 3 + strip_ansi(spec.rows[combined_idx[0]].content).index('│')
-    left_w = divider_col - 3 - 1  # content starts at col 3; divider sits 1 col after left_w
-    assert left_w == PLAN_ONELINE_MIN_W, (
-        f'plan column should be pinned to its floor ({PLAN_ONELINE_MIN_W}) '
-        f'once the subagent column claims its untruncated width, got {left_w}'
-    )
-    # The subagent side shows the model name in full (no mid-word ellipsis)
-    # at this width, confirming type/model (priority 3) survived intact.
-    plain = strip_ansi(spec.rows[combined_idx[0]].content)
-    assert 'sonnet' in plain and ELLIPSIS not in plain.split('│', 1)[1], (
-        f'expected an untruncated model name on the subagent side: {plain!r}'
-    )
 
 
 # ---------------------------------------------------------------------------

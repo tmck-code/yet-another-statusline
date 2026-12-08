@@ -684,6 +684,8 @@ SUBAGENT_DISPLAY_CAP      = 6
 
 # Spaces before the shell commands list content; border_line adds one more,
 # so rows start 2 columns in, like the subagent rows.
+SHELL_CPU_WARN_PERCENT = 80.0    # agent CPU column turns to the warning colour at or above this
+SHELL_MEMORY_WARN_MB   = 1024.0  # agent memory column turns to the warning colour at or above this
 SHELL_LIST_INDENT = 1
 SHELL_COL_GAP     = 2  # spaces between the command column and each number column
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
@@ -697,7 +699,7 @@ ACTIVITY_TEXT_CAP = 36
 # most this many seconds after its end_ts before it drops from the cohort
 # entirely, independent of the display-cap eviction below (see
 # layout.select_visible_cohort). This is the default for
-# ``[agents] finished_linger_seconds``, which drives the info layer's cohort
+# ``[agents] finished_display_seconds``, which drives the info layer's cohort
 # horizons as well.
 SUBAGENT_RETENTION_SECONDS = 30
 

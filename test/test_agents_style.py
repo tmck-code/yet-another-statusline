@@ -1,4 +1,4 @@
-"""The `[shell_commands] style = "agents"` layout mode.
+"""The agents layout (every agent row, main included, with shared resource columns).
 
 Main is always the first agent row; every row carries its command preview or
 thinking state plus the shared cpu/mem/time columns. The separate shell
@@ -14,11 +14,11 @@ import pytest
 import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import strip_ansi
-from yas.config import Config, ShellCommandsConfig
+from yas.config import Config
 from yas.constants import ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
-from yas.info.shell_commands import MAIN_AGENT_ID, RunningShellCommands
+from yas.info.shell_commands import MAIN_AGENT_ID
 from yas.info.parsecache import TranscriptCache
 from yas.info.toolcounts import ToolCounts
 from yas.render.text import _visible_width
@@ -43,10 +43,9 @@ def build_view(make_view):
         *,
         activity: MainActivity | None = None,
         labels: bool = False,
-        command_mode: str = 'chain',
     ) -> SessionView:
         return make_view(
-            cfg      = Config(labels=labels, shell_commands=ShellCommandsConfig(style='agents', command_mode=command_mode)),
+            cfg      = Config(labels=labels),
             subs     = subs,
             commands = tuple(cmds),
             now      = NOW,
@@ -155,23 +154,6 @@ def test_agents_style_falls_back_to_the_first_command_in_the_chain(
     assert '&&' not in row
 
 
-def test_agents_style_always_gathers_in_current_mode(make_view) -> None:
-    seen: dict[str, str] = {}
-
-    def fake_from_session(cls, sid, transcript, cfg, **kw):
-        seen['mode'] = cfg.command_mode
-        return RunningShellCommands()
-
-    view = make_view(
-        cfg=Config(shell_commands=ShellCommandsConfig(style='agents', command_mode='chain')),
-        now=NOW,
-        shell_from_session=fake_from_session,
-    )
-    assert view.shell_commands.count == 0
-    assert seen['mode'] == 'current'
-
-
-
 def test_thinking_subagent_shows_zero_resources_and_timer(monkeypatch: pytest.MonkeyPatch, renderer, build_view, make_sub, make_shell_command) -> None:
     subs = [make_sub('worker-a', thinking_s=27)]
     lines = _lines(build_view(subs, (make_shell_command('make dev'),)), 160, renderer)
@@ -232,7 +214,7 @@ def test_parent_running_a_command_is_not_waiting(monkeypatch: pytest.MonkeyPatch
     parent = make_sub('orchestrator', commands=(('cargo build', 95),))
     parent.last_activity = ('tool_use', 'Bash', {'command': 'cargo build'})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
-    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),), command_mode='current')
+    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),))
     row = _agent_line(_lines(view, 160, renderer), 'orchestrator')
     assert 'Bash[cargo build]' in row
     assert 'waiting' not in row

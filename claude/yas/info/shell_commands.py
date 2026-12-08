@@ -22,7 +22,7 @@ from yas.info import bash_inflight
 from yas.info.parsecache import fold_file
 
 if TYPE_CHECKING:
-    from yas.config import ShellCommandsConfig
+    from yas.config import ResourceUsageConfig
     from yas.info.parsecache import TranscriptCache
 
 FIXTURE_ENV = 'YAS_SHELL_COMMANDS_FIXTURE'
@@ -60,12 +60,12 @@ class ShellCommand:
     elapsed_s:       float
     cpu_percent:     float | None
     rss_kb:          int
-    display_command: str = ''  # the live process to show when command_mode = "current"
-    live_command:    str = ''  # the live process / first command, regardless of command_mode
+    display_command: str = ''  # the live process shown for the command
+    live_command:    str = ''  # the live process / first command, regardless of display
 
     @property
     def shown_command(self) -> str:
-        'Display text: the current process in current mode, else the full chain.'
+        'Display text: the live process, else the full chain.'
         return self.display_command or self.command
 
     @property
@@ -152,7 +152,7 @@ class RunningShellCommands:
         cls,
         session_id: str,
         transcript_path: str | None,
-        cfg: ShellCommandsConfig,
+        cfg: ResourceUsageConfig,
         now: float | None = None,
         table: list[ProcEntry] | None = None,
         self_pid: int | None = None,
@@ -168,7 +168,7 @@ class RunningShellCommands:
         cls,
         session_id: str,
         transcript_path: str | None,
-        cfg: ShellCommandsConfig,
+        cfg: ResourceUsageConfig,
         now: float | None,
         table: list[ProcEntry] | None,
         self_pid: int | None,
@@ -202,13 +202,12 @@ class RunningShellCommands:
         if not found:
             return cls()
 
-        mode = cfg.cpu.mode
-        current_mode = getattr(cfg, 'command_mode', 'chain') == 'current'
+        mode = 'average' if cfg.cpu == 'average' else 'current'
         targets: list[tuple[ProcEntry, list[ProcEntry], str]] = []
         for entry, cmd, tree in found:
             current = select_current_process(tree, entry.pid)
             live = current.argv if current is not None else first_command(cmd)
-            if current is not None and current_mode:
+            if current is not None:
                 targets.append((current, subtree(current.pid, by_pid, kids), live))
             else:
                 targets.append((entry, tree, live))
@@ -226,7 +225,7 @@ class RunningShellCommands:
                 elapsed_s=target.elapsed_s,
                 cpu_percent=cpu,
                 rss_kb=sum(t.rss_kb for t in stats_tree),
-                display_command=_sanitize(' '.join(live.split())) if current_mode else '',
+                display_command=_sanitize(' '.join(live.split())),
                 live_command=_sanitize(' '.join(live.split())),
             ))
         return cls(commands=tuple(out))
@@ -453,7 +452,7 @@ def cpu_percents(
     session_id: str,
     now: float,
 ) -> list[float | None]:
-    if mode != 'current':
+    if mode == 'average':
         return [cpu / e.elapsed_s * 100 if e.elapsed_s > 0 else None for e, cpu in items]
 
     path = shell_cpu_cache_path(session_id)

@@ -1045,8 +1045,8 @@ class RunningSubagents:
         return f'RunningSubagents(subagents={self.subagents!r})'
 
     # Cohort grace: seconds after the last end_ts before a fully-Done section
-    # retires. Default only: ``[agents] finished_linger_seconds`` overrides it
-    # (and FINISHED_LINGER_SECONDS) via visible(linger_seconds=). Matches FINISHED_LINGER_SECONDS (and constants.
+    # retires. Default only: ``[agents] finished_display_seconds`` overrides it
+    # (and FINISHED_DISPLAY_SECONDS) via visible(linger_seconds=). Matches FINISHED_DISPLAY_SECONDS (and constants.
     # SUBAGENT_RETENTION_SECONDS at the layout layer) so a fully-done cohort
     # doesn't retire on a shorter horizon than a lingering member of a still-
     # dirty cohort would.
@@ -1068,7 +1068,7 @@ class RunningSubagents:
     # the layout's own retention horizon would. It is a MAXIMUM, not a
     # guarantee — cap_tree_groups still evicts finished rows early (oldest
     # end_ts first) whenever live members need the room.
-    FINISHED_LINGER_SECONDS = 30
+    FINISHED_DISPLAY_SECONDS = 30
     # Terminal-signal skew: how far a transcript write may postdate a terminal
     # status/end_ts and still be attributed to clock skew between the writer of
     # the signal and the writer of the transcript. Beyond it, the write is
@@ -1514,7 +1514,7 @@ class RunningSubagents:
             if sub.end_ts > 0:
                 # Done member: a fully-clean cohort retires on
                 # COHORT_GRACE_SECONDS; a done member sitting inside a
-                # still-dirty cohort lingers for FINISHED_LINGER_SECONDS so it
+                # still-dirty cohort lingers for FINISHED_DISPLAY_SECONDS so it
                 # doesn't vanish mid-turn while a sibling is still working.
                 # The two constants are equal by design (both 30s by default, matching
                 # the layout layer's SUBAGENT_RETENTION_SECONDS) but this is
@@ -1523,7 +1523,7 @@ class RunningSubagents:
                 if linger_seconds is not None:
                     horizon = linger_seconds
                 else:
-                    horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_LINGER_SECONDS
+                    horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_DISPLAY_SECONDS
                 return now - sub.end_ts > horizon
             # Still-running (end_ts == 0): no terminal signal at all, so
             # silence alone under an hour is not evidence it is dead -- it
@@ -1607,7 +1607,7 @@ def _conclusively_retired(
     Returns True when ALL of:
     - status is terminal (in _TERMINAL_STATUSES)
     - end_ts > 0 (authoritative completion signal received)
-    - now - end_ts > max(FINISHED_LINGER_SECONDS, COHORT_GRACE_SECONDS) + TERMINAL_SKEW_SECONDS
+    - now - end_ts > max(FINISHED_DISPLAY_SECONDS, COHORT_GRACE_SECONDS) + TERMINAL_SKEW_SECONDS
       (the agent ended long enough ago to survive clock-skew reconciliation and
       cohort-retirement grace periods combined)
     - now - mtime > ABANDONED_HORIZON_SECONDS + TERMINAL_SKEW_SECONDS (the transcript
@@ -1627,7 +1627,7 @@ def _conclusively_retired(
         status in _TERMINAL_STATUSES
         and end_ts > 0
         and now - end_ts > (
-            max(RunningSubagents.FINISHED_LINGER_SECONDS, RunningSubagents.COHORT_GRACE_SECONDS)
+            max(RunningSubagents.FINISHED_DISPLAY_SECONDS, RunningSubagents.COHORT_GRACE_SECONDS)
             if linger_seconds is None else linger_seconds
         ) + RunningSubagents.TERMINAL_SKEW_SECONDS
         and now - mtime > RunningSubagents.ABANDONED_HORIZON_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS

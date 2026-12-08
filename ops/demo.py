@@ -210,7 +210,12 @@ def _subagent_content_block(spec: object) -> dict[str, object] | None:
         if head == 'text' and isinstance(body, str):
             return {'type': 'text', 'text': body}
         if isinstance(body, dict):
-            return {'type': 'tool_use', 'name': str(head), 'input': body}
+            block: dict[str, object] = {'type': 'tool_use', 'name': str(head), 'input': body}
+            if body.get('run_in_background'):
+                # An unresolved background Bash call needs an id to be tracked
+                # in flight (the agent then renders as waiting on a shell).
+                block['id'] = 'toolu_demo_bg_' + re.sub(r'\W+', '_', str(body.get('command', '')))[:24]
+            return block
     return None
 
 
@@ -1065,91 +1070,6 @@ class ScenarioConfig:
     main_lines: tuple[int, int] | None = None
 
 
-_SHELL_SUBAGENTS: list[tuple[object, ...]] = [
-    ('explore',         'Search codebase - looking for token tracking', 3_200,   420, ('Bash', {'command': 'grep -rn "billed_in" claude/'})),
-    ('general-purpose', 'Fix sparkline - update bucket algorithm',      8_700, 1_850, ('Read', {'file_path': 'claude/statusline_command.py'})),
-]
-
-_SHELL_COMMANDS: list[tuple[str, int, float, float, bool]] = [
-    ('make demo/img',                                              600,  300.0,  120.0, False),
-    ('tail -f /var/log/very/long/path/to/application/output/' * 2 + 'server.log', 40, 0.5, 3_600.0, True),
-    ('uv run pytest -q',                                         3_072,   40.0,   95.0, False),
-]
-
-_SHELL_LONG_COMMANDS: list[tuple[str, int, float, float, bool]] = [
-    ('cd /home/user/dev/project/.scratch/feat-section-taxonomy/reanalyse/w2 && '
-     "jq -c '.[]' results.json | ./run.sh --tracks 54 --out /tmp/reanalysed.json | tail -3", 27, 12.0, 282.0, False),
-    ('make demo/img', 600, 300.0, 120.0, False),
-]
-
-_SHELL_LONG_SUBAGENTS: list[tuple[object, ...]] = [
-    ('explore', 'Search codebase - looking for token tracking', 3_200, 420,
-     ('Bash', {'command': 'jq -c ".[]" results.json; ./run.sh | tail -3'})),
-    ('general-purpose', 'Fix sparkline - update bucket algorithm', 8_700, 1_850, ('Read', {'file_path': 'claude/statusline_command.py'})),
-]
-
-
-_MAIN_ROW_SUBAGENTS: list[tuple[object, ...]] = [
-    ('explore', 'Search codebase - looking for token tracking', 3_200, 420,
-     ('Bash', {'command': 'grep -rn "billed_in" claude/'}), None, None, None, (120, 8)),
-    ('general-purpose', 'Fix sparkline - update bucket algorithm', 8_700, 1_850,
-     ('Read', {'file_path': 'claude/statusline_command.py'}), None, None, None, (340, 56)),
-]
-
-_USAGE_SUBAGENTS: list[tuple[object, ...]] = [
-    ('explore', 'Build the release binary', 4_100, 600, ('Bash', {'command': 'cargo build --release --workspace'})),
-    ('general-purpose', 'Fix sparkline - update bucket algorithm', 8_700, 1_850, ('Read', {'file_path': 'claude/statusline_command.py'})),
-]
-
-# The first command is run by the first subagent above (matched by its text); the second by the main thread.
-_USAGE_COMMANDS: list[tuple[str, int, float, float, bool]] = [
-    ('cargo build --release --workspace', 900, 240.0, 95.0, False),
-    ('make demo/img',                     600, 300.0, 120.0, False),
-]
-
-
-_SHELL_BADGE_TOML = '''
-[shell_commands]
-enabled = true
-style = "badge"
-position = "right"
-cpu = { mode = "average", warn_percent = 150 }
-memory = { warn_mb = 2048 }
-'''
-
-_SHELL_LIST_TOML = '''
-[shell_commands]
-enabled = true
-style = "list"
-position = "below"
-max_items = 2
-max_command_width = 40
-elapsed = { enabled = true }
-cpu = { enabled = true, mode = "average", warn_percent = 150 }
-memory = { enabled = true, warn_mb = 2048 }
-'''
-
-_SHELL_SIDE_TOML = '''
-[shell_commands]
-enabled = true
-style = "list"
-position = "right"
-max_items = 2
-max_command_width = 40
-elapsed = { enabled = true }
-cpu = { enabled = true, mode = "average", warn_percent = 150 }
-memory = { enabled = true, warn_mb = 2048 }
-'''
-
-_AGENTS_TOML = '''
-[shell_commands]
-enabled = true
-style = "agents"
-position = "right"
-cpu = { enabled = true, mode = "average", warn_percent = 150 }
-memory = { enabled = true, warn_mb = 2048 }
-'''
-
 
 _AGENTS_SUBAGENTS: list[tuple[object, ...]] = [
     ('worker', 'Gate PR 266 review findings', 4_300, 900,
@@ -1208,6 +1128,21 @@ _AGENTS_MANY_COMMANDS: list[tuple[str, int, float, float, bool]] = [
     ('cargo clippy --workspace --all-targets', 640, 210.0, 120.0, False),
 ]
 
+_BG_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Serve the docs preview', 2_100, 500,
+     ('Bash', {'command': 'npm run docs:serve', 'run_in_background': True}),
+     5, None, [('completed', 5)], None, 214),
+    ('worker', 'Gate PR 266 review findings', 4_300, 900,
+     ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 397),
+    ('explore', 'Search codebase - looking for token tracking', 3_200, 420,
+     ('text', 'Found the tracker'), 10, None, [('completed', 10)], None, 120),
+]
+
+_BG_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    ('gate.sh -s 500 make test', 1_200, 200.0, 397.0, False),
+]
+
 _AGENTS_WAITING_SUBAGENTS: list[tuple[object, ...]] = [
     ('worker', 'Gate PR 266 review findings', 4_300, 900,
      ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 47),
@@ -1225,17 +1160,6 @@ _AGENTS_WAITING_TREE_SUBAGENTS: list[tuple[object, ...]] = [
      ('Bash', {'command': 'gate.sh -s 500 make test'}), None, 1, None, None, 47),
 ]
 
-_AGENTS_CURRENT_TOML = '''
-[shell_commands]
-enabled = true
-style = "agents"
-command_mode = "current"
-cpu = { enabled = true, mode = "average", warn_percent = 150 }
-memory = { enabled = true, warn_mb = 2048 }
-'''
-
-_CURRENT_SIDE_TOML = _SHELL_SIDE_TOML + 'command_mode = "current"\n'
-
 _CURRENT_CHAIN = (
     'cd /home/freman/dev/audiovis/.claude/worktrees/fix-mandala-drop-iterations-floor; '
     'export TEST_CPUS=2 RUST_DEVSHELL_ID=; '
@@ -1252,6 +1176,8 @@ _CURRENT_SUBAGENTS: list[tuple[object, ...]] = [
     ('worker', 'Boundary + lanes refactor', 2_600, 700,
      ('Bash', {'command': "sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'"}), None, None, None, None, 376),
 ]
+
+_AVG_CPU_TOML = '\n[agents.resource_usage]\ncpu = "average"\n'
 
 _CURRENT_COMMANDS: list[tuple[str, int, float, float, bool]] = [
     ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
@@ -1279,9 +1205,6 @@ _FALLBACK_CHILDREN: dict[str, list[str]] = {
     _CURRENT_CHAIN: [],
 }
 
-# The -80/-140/-200/-300 shell-commands scenarios fill the terminal instead of stopping at max_width.
-_SHELL_WIDE_TOML = '[layout]\nfull_width = true\nlabels = true\n'
-_SHELL_WIDTHS = (('', None, ''), ('-80', 80, ''), ('-140', 140, _SHELL_WIDE_TOML), ('-200', 200, _SHELL_WIDE_TOML), ('-300', 300, _SHELL_WIDE_TOML))
 
 
 def _subagent_bash_commands(subagents: list[tuple[object, ...]]) -> set[str]:
@@ -1973,87 +1896,6 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
     ),
     *(
         ScenarioConfig(
-            # Regular layout: the always-present main row replaces the old
-            # badge/side section; main carries the command + resource columns.
-            name           = f'shell-commands-badge{suffix}',
-            subagents      = _SHELL_SUBAGENTS,
-            shell_commands = _SHELL_COMMANDS,
-            columns        = cols,
-            yas_toml       = layout_toml + _SHELL_BADGE_TOML,
-        )
-        for suffix, cols, layout_toml in _SHELL_WIDTHS
-    ),
-    *(
-        ScenarioConfig(
-            # Same suppression in list style: only the main row's activity and
-            # resource columns remain (no standalone command list).
-            name           = f'shell-commands-list{suffix}',
-            shell_commands = _SHELL_COMMANDS,
-            columns        = cols,
-            yas_toml       = layout_toml + _SHELL_LIST_TOML,
-        )
-        for suffix, cols, layout_toml in _SHELL_WIDTHS
-    ),
-    ScenarioConfig(
-        # Regular (non-agents) layout: main is the first row and carries its
-        # own LOC pair, alongside two subagents with their own LOC.
-        name           = 'main-row-with-subagents-160',
-        subagents      = _MAIN_ROW_SUBAGENTS,
-        shell_commands = _SHELL_COMMANDS,
-        main_lines     = (420, 65),
-        columns        = 160,
-        yas_toml       = _SHELL_BADGE_TOML,
-    ),
-    ScenarioConfig(
-        # Regular layout with no subagents: the section is the main row only;
-        # the standalone shell list is suppressed.
-        name           = 'main-row-only-80',
-        shell_commands = _SHELL_COMMANDS[:2],
-        main_lines     = (180, 12),
-        columns        = 80,
-        yas_toml       = _SHELL_LIST_TOML,
-    ),
-    ScenarioConfig(
-        # Subagents present, list below: the list block is closed by a divider like the no-subagent list.
-        name           = 'shell-commands-list-subagents-200',
-        subagents      = _SHELL_SUBAGENTS,
-        shell_commands = _SHELL_COMMANDS,
-        columns        = 200,
-        yas_toml       = _SHELL_WIDE_TOML + _SHELL_LIST_TOML,
-    ),
-    *(
-        ScenarioConfig(
-            # No side list in the regular layout: main + subagents only.
-            name           = f'shell-commands-side{suffix}',
-            subagents      = _SHELL_SUBAGENTS,
-            shell_commands = _SHELL_COMMANDS,
-            columns        = cols,
-            yas_toml       = layout_toml + _SHELL_SIDE_TOML,
-        )
-        for suffix, cols, layout_toml in _SHELL_WIDTHS
-    ),
-    *(
-        ScenarioConfig(
-            # A running Bash command owned by a subagent shows on that subagent's row (cpu / mem / time);
-            # the main-thread command stays in the shell commands section.
-            name           = f'subagent-resource-usage{suffix}',
-            subagents      = _USAGE_SUBAGENTS,
-            shell_commands = _USAGE_COMMANDS,
-            columns        = cols,
-            yas_toml       = layout_toml + _SHELL_SIDE_TOML,
-        )
-        for suffix, cols, layout_toml in (_SHELL_WIDTHS[0], _SHELL_WIDTHS[3])
-    ),
-    ScenarioConfig(
-        # Wide terminal: the command grows into the free space and the subagent side keeps its natural width.
-        name           = 'shell-commands-side-long-300',
-        subagents      = _SHELL_LONG_SUBAGENTS,
-        shell_commands = _SHELL_LONG_COMMANDS,
-        columns        = 300,
-        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _SHELL_SIDE_TOML,
-    ),
-    *(
-        ScenarioConfig(
             # Agents style: main is the first row, every row carries its own
             # command preview plus the cpu/mem/time columns.
             name           = f'agent-main-and-subagents{suffix}',
@@ -2062,9 +1904,9 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
             shell_children = _AGENTS_CHILDREN,
             cache_anchor_secs_ago = 289.0,
             columns        = cols,
-            yas_toml       = layout_toml + _AGENTS_TOML,
+            yas_toml       = layout_toml,
         )
-        for suffix, cols, layout_toml in (('', 160, ''), ('-80', 80, ''))
+        for suffix, cols, layout_toml in (('', 160, _AVG_CPU_TOML), ('-80', 80, _AVG_CPU_TOML))
     ),
     ScenarioConfig(
         # Main thinking (no main command) while the subagents run commands.
@@ -2075,7 +1917,7 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         thinking_secs_ago = 12,
         cache_anchor_secs_ago = 289.0,
         columns        = 160,
-        yas_toml       = _AGENTS_TOML,
+        yas_toml       = _AVG_CPU_TOML,
     ),
     *(
         ScenarioConfig(
@@ -2086,9 +1928,9 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
             shell_children = _AGENTS_CHILDREN,
             cache_anchor_secs_ago = 289.0,
             columns        = cols,
-            yas_toml       = layout_toml + _AGENTS_TOML,
+            yas_toml       = layout_toml,
         )
-        for subdir_suffix, cols, layout_toml in (('-160', 160, ''), ('-80', 80, ''))
+        for subdir_suffix, cols, layout_toml in (('-160', 160, _AVG_CPU_TOML), ('-80', 80, _AVG_CPU_TOML))
     ),
     ScenarioConfig(
         # Aggregation: one subagent owns two commands -> summed cpu/mem,
@@ -2099,7 +1941,7 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         shell_children = _AGENTS_CHILDREN,
         cache_anchor_secs_ago = 289.0,
         columns        = 200,
-        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _AGENTS_TOML,
+        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _AVG_CPU_TOML,
     ),
     ScenarioConfig(
         # command_mode = "current": the long `;`/`|` chain is replaced by the
@@ -2110,7 +1952,7 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         shell_children = _CURRENT_CHILDREN,
         cache_anchor_secs_ago = 289.0,
         columns        = 160,
-        yas_toml       = _AGENTS_CURRENT_TOML,
+        yas_toml       = _AVG_CPU_TOML,
     ),
     ScenarioConfig(
         # Same agents style with no live child left for the long chain: the
@@ -2122,7 +1964,7 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         shell_children = _FALLBACK_CHILDREN,
         cache_anchor_secs_ago = 289.0,
         columns        = 160,
-        yas_toml       = _AGENTS_CURRENT_TOML,
+        yas_toml       = _AVG_CPU_TOML,
     ),
     ScenarioConfig(
         # Main has no command of its own and a top-level worker is running:
@@ -2133,28 +1975,18 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         shell_children = _AGENTS_CHILDREN,
         cache_anchor_secs_ago = 289.0,
         columns        = 160,
-        yas_toml       = _AGENTS_TOML,
+        yas_toml       = _AVG_CPU_TOML,
     ),
     ScenarioConfig(
-        # Default resource layout: a nested orchestrator with no command of its
-        # own waits on a worker, showing (waiting) plus 0% / 0M / timer.
-        name           = 'shell-commands-waiting-200',
-        subagents      = _AGENTS_WAITING_TREE_SUBAGENTS,
-        shell_commands = _AGENTS_WAITING_COMMANDS,
+        # Default config baseline: main runs a background shell, one worker
+        # waits on a background shell, one runs a foreground Bash with cpu/mem,
+        # and one finished agent is still inside the 30 s display window.
+        name           = 'agents-background-commands',
+        subagents      = _BG_SUBAGENTS,
+        shell_commands = _BG_COMMANDS,
+        shell_children = _AGENTS_CHILDREN,
         cache_anchor_secs_ago = 289.0,
-        columns        = 200,
-        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _SHELL_SIDE_TOML,
-    ),
-    ScenarioConfig(
-        # Same rewrite in the default subagent-resource layout: each subagent
-        # row shows the live child process, not the whole Bash chain.
-        name           = 'shell-commands-current-process-200',
-        subagents      = _CURRENT_SUBAGENTS,
-        shell_commands = _CURRENT_COMMANDS,
-        shell_children = _CURRENT_CHILDREN,
-        cache_anchor_secs_ago = 289.0,
-        columns        = 200,
-        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _CURRENT_SIDE_TOML,
+        columns        = 160,
     ),
 ]
 

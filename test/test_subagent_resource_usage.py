@@ -9,8 +9,8 @@ import pytest
 import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import iso_ts, strip_ansi
-from yas.config import AgentsConfig, Config, ResourceUsageConfig, ShellCommandsConfig
-from yas.constants import CLR_WARN, ICON_TERMINAL, SHELL_COL_GAP
+from yas.config import AgentsConfig, Config, ResourceUsageConfig
+from yas.constants import CLR_WARN, SHELL_COL_GAP
 from yas.info import SessionView
 from yas.info.bash_inflight import fold_line, inflight
 from yas.info.parsecache import TranscriptCache
@@ -160,11 +160,10 @@ def make_sub(make_subagent):
 def build_view(make_view):
     def make(
         subs, cmds, *, labels: bool = False,
-        agents: AgentsConfig | None = None, shell: ShellCommandsConfig | None = None,
+        agents: AgentsConfig | None = None,
     ) -> SessionView:
         cfg = Config(
             labels=labels,
-            shell_commands=shell or ShellCommandsConfig(style='list', position='below'),
             agents=agents or AgentsConfig(),
         )
         return make_view(cfg=cfg, subs=subs, commands=tuple(cmds), now=NOW)
@@ -205,24 +204,9 @@ def test_shell_section_hidden_when_all_processes_are_owned(build_view, make_sub,
     assert view.shell_commands.count == 0
 
 
-def test_disabled_resource_usage_keeps_processes_in_shell_section(owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(enabled=False))
-    view = owned_view(agents=agents)
-    assert view.shell_commands.count == 2
-    assert view.subagent_usage == {}
-
-
 def test_disabled_resource_usage_keeps_the_running_bash_call_on_the_agent_row(renderer, owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(enabled=False))
+    agents = AgentsConfig(resource_usage=ResourceUsageConfig(cpu='disabled', memory='disabled', elapsed='disabled'))
     rows = _agent_rows(_build(owned_view(agents=agents), 200, renderer))
-    own = next(r for r in rows if 'a1' in r)
-    assert 'Bash[' in own
-    assert 'thinking' not in own
-
-
-def test_disabled_shell_commands_keeps_the_running_bash_call_on_the_agent_row(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(enabled=False, style='list', position='below')
-    rows = _agent_rows(_build(owned_view(shell=shell), 200, renderer))
     own = next(r for r in rows if 'a1' in r)
     assert 'Bash[' in own
     assert 'thinking' not in own
@@ -521,8 +505,8 @@ def test_columns_align_across_rows(width: int, renderer, build_view, make_sub, m
         assert rows[0].index('3%') < rows[0].index('Bash[')
         assert rows[1].index('250%') < rows[1].index('Bash[')
     else:
-        assert rows[0].index('Bash[') < rows[0].index('3%')
-        assert rows[1].index('Bash[') < rows[1].index('250%')
+        assert rows[0].rstrip().endswith('1:39')
+        assert rows[1].rstrip().endswith('1:06:30')
 
 
 @pytest.mark.parametrize('width', (80, 140, 200))
@@ -531,10 +515,11 @@ def test_all_content_rows_keep_the_same_visible_width(width: int, renderer, owne
     assert len(_block_widths(spec)) == 1
 
 
-def test_warn_colour_uses_shell_thresholds(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(cpu=ShellCommandsConfig().cpu._replace(warn_percent=10.0))
-    own = next(c for c in _contents(_build(owned_view(shell=shell), 140, renderer)) if 'a1' in strip_ansi(c))
-    assert f'{CLR_WARN}12%' in own
+def test_warn_colour_uses_shell_thresholds(renderer, build_view, make_sub, make_shell_command) -> None:
+    sub = make_sub('a1', [('sleep 30', NOW - 21)])
+    cmd = make_shell_command('sleep 30', elapsed=20, cpu=90.0, rss_kb=100 * 1024)
+    own = next(c for c in _contents(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in strip_ansi(c))
+    assert f'{CLR_WARN}90%' in own
 
 
 def test_labels_are_painted_over_the_columns(renderer, owned_view) -> None:
@@ -547,11 +532,11 @@ def test_labels_are_painted_over_the_columns(renderer, owned_view) -> None:
     # (border column - 3 is the content offset)
     assert data[cols['time'] - 3 + len('time') - 1] == '0'
     assert data[cols['cpu'] - 3 + len('cpu') - 1] == '%'
-    assert cols['cpu'] < cols['mem'] < cols['time'] < cols['log']
+    assert cols['agent'] < cols['cpu'] < cols['mem'] < cols['time']
 
 
 def test_disabled_columns_are_omitted_with_their_labels(renderer, owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(memory=False, elapsed=False))
+    agents = AgentsConfig(resource_usage=ResourceUsageConfig(memory='disabled', elapsed='disabled'))
     spec = _build(owned_view(labels=True, agents=agents), 200, renderer)
     names = set(next(dict(row.labels) for row in spec.rows if any(n == 'cpu' for n, _ in row.labels)))
     assert {'agent', 'cpu'} <= names
@@ -570,10 +555,7 @@ def test_command_mode_current_rewrites_subagent_activity(renderer, build_view, m
         rss_kb=100 * 1024,
         display_command='cargo test --test all generator::',
     )
-    shell = ShellCommandsConfig(
-        style='list', position='below', command_mode='current',
-    )
-    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd], shell=shell), 140, renderer)) if 'a1' in r)
+    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in r)
     assert 'Bash[cargo test --test all generator::]' in row
     assert 'gate.sh make test' not in row
     assert '12%' in row and '100M' in row
@@ -588,8 +570,7 @@ def test_default_rows_prefer_the_live_child_even_with_command_mode_chain(
     chain = 'gate.sh make test | tail -4'
     sub = make_sub('a1', [(chain, NOW - 21)])
     cmd = make_shell_command(chain, elapsed=20, cpu=12.0, live_command='make test')
-    shell = ShellCommandsConfig(style='list', position='below', command_mode='chain')
-    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd], shell=shell), 140, renderer)) if 'a1' in r)
+    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in r)
     assert 'Bash[make test]' in row
     assert 'gate.sh make test' not in row
     assert '12%' in row
@@ -680,8 +661,7 @@ def test_activity_column_truncates_to_make_room(renderer, build_view, make_sub, 
 
 
 def test_regular_section_keeps_owned_columns_and_drops_the_shell_block(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(style='list', position='right')
-    view = owned_view(labels=True, shell=shell)
+    view = owned_view(labels=True)
     spec = _build(view, 200, renderer)
     assert len(_block_widths(spec)) == 1
     plain = [strip_ansi(c) for c in _contents(spec)]
@@ -698,21 +678,11 @@ def test_columns_omitted_when_the_row_would_fall_below_its_minimum(renderer, own
 def test_plan_gap_matches_shell_section(renderer) -> None:
     plan = renderer.agent_usage_plan(
         {'a1': AgentUsage(cpu_percent=12.0, rss_kb=100 * 1024, elapsed_s=20)},
-        ShellCommandsConfig(), ResourceUsageConfig(), labelled=False,
+        ResourceUsageConfig(), labelled=False,
     )
     assert plan is not None
     assert plan.width == SHELL_COL_GAP + _visible_width(strip_ansi(plan.cells['a1']))
     assert strip_ansi(plan.cells['a1']) == '12%  100M  0:20'
-
-
-@pytest.mark.parametrize('width', (80, 140, 200))
-def test_badge_style_keeps_columns_and_draws_no_badge(width: int, renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(style='badge', position='right')
-    spec = _build(owned_view(shell=shell), width, renderer)
-    own = next(strip_ansi(c) for c in _contents(spec) if 'a1' in strip_ansi(c))
-    assert '12%' in own
-    assert not any(ICON_TERMINAL in strip_ansi(c) for c in _contents(spec))
-    assert len(_block_widths(spec)) == 1
 
 
 def test_main_inflight_reads_the_main_transcript(tmp_path: Path) -> None:

@@ -112,7 +112,7 @@ class SessionView:
             self.session.session_id,
             self.session.workspace.project_dir,
             cache=self.parse_cache,
-            linger_seconds=self.cfg.agents.finished_linger_seconds,
+            linger_seconds=self.cfg.agents.finished_display_seconds,
         )
 
     @cached_property
@@ -131,8 +131,6 @@ class SessionView:
 
     @cached_property
     def _shell_all(self) -> RunningShellCommands:
-        if not self.cfg.shell_commands.enabled:
-            return RunningShellCommands()
         # A live session always has a transcript on disk; without one (example
         # payloads, tests) the live process table must not be consulted.
         if not self.session.transcript_path or not os.path.isfile(self.session.transcript_path):
@@ -140,9 +138,7 @@ class SessionView:
         return RunningShellCommands.from_session(
             self.session.session_id,
             self.session.transcript_path,
-            self.cfg.shell_commands._replace(
-                command_mode=self.cfg.shell_commands.effective_command_mode,
-            ),
+            self.cfg.agents.resource_usage,
             cache=self.parse_cache,
         )
 
@@ -150,8 +146,6 @@ class SessionView:
     def _shell_split(self) -> ShellSplit:
         'Main-thread commands, and the resource usage of the processes each running subagent owns.'
         every = self._shell_all
-        if not self.cfg.agents.resource_usage.enabled or not self.cfg.shell_commands.enabled:
-            return ShellSplit(every, {}, attributed=False)
         if not every:
             return ShellSplit(every, {})
         owners = {s.agent_id: s.bash_inflight for s in self._raw_subagents.subagents
@@ -177,8 +171,6 @@ class SessionView:
         `[agents].resource_usage` columns also stay meaningful between tool
         calls, not only while a process is alive.
         """
-        if not self.cfg.agents.resource_usage.enabled:
-            return {}
         usage = dict(self._shell_split.usage)
         for sub in self.subagents.subagents:
             if sub.agent_id in usage or sub.status != 'running':

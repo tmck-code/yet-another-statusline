@@ -48,7 +48,7 @@ LIVENESS  = RunningSubagents.LIVENESS_WINDOW_SECONDS     # 30
 GRACE     = RunningSubagents.COHORT_GRACE_SECONDS         # 30
 JANITOR   = RunningSubagents.JANITOR_HORIZON_SECONDS      # 60
 ABANDONED = RunningSubagents.ABANDONED_HORIZON_SECONDS    # 1800
-LINGER    = RunningSubagents.FINISHED_LINGER_SECONDS      # 30
+LINGER    = RunningSubagents.FINISHED_DISPLAY_SECONDS      # 30
 
 
 def _sub(
@@ -350,7 +350,7 @@ def test_finished_linger_matches_layout_retention() -> None:
 
 
 def test_cohort_grace_matches_finished_linger() -> None:
-    """COHORT_GRACE_SECONDS and FINISHED_LINGER_SECONDS are deliberately the
+    """COHORT_GRACE_SECONDS and FINISHED_DISPLAY_SECONDS are deliberately the
     same 120 s window. _retired() picks exactly one of the two per candidate
     (never both), so raising one does not compound with the other into a
     longer effective visibility window."""
@@ -359,7 +359,7 @@ def test_cohort_grace_matches_finished_linger() -> None:
 
 def test_all_done_cohort_visible_at_120s_not_240s() -> None:
     """Regression: an all-Done cohort must retire at COHORT_GRACE_SECONDS
-    (120 s), not at COHORT_GRACE_SECONDS + FINISHED_LINGER_SECONDS (240 s).
+    (120 s), not at COHORT_GRACE_SECONDS + FINISHED_DISPLAY_SECONDS (240 s).
     The two horizons are a select (all_done ? GRACE : LINGER), not a sum."""
     last_prompt_ts = NOW - 130.0
     sub = _sub(first_timestamp=NOW - 125.0, mtime=NOW - 125.0, end_ts=NOW - (GRACE - 1))
@@ -686,7 +686,7 @@ def test_conclusively_retired_predicate_old_agent_old_mtime(tmp_home: Path) -> N
 
     now = 3_000_000.0
     # Agent ended very long ago
-    end_ts = now - (RunningSubagents.FINISHED_LINGER_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS + 1000)
+    end_ts = now - (RunningSubagents.FINISHED_DISPLAY_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS + 1000)
     # Mtime very old too
     mtime = now - (RunningSubagents.ABANDONED_HORIZON_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS + 1000)
     status = 'completed'

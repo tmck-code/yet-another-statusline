@@ -838,3 +838,108 @@ def test_existing_phrases_survive_under_force_color(uninstall_env):
     # selection phrases instead, matching the pattern used above (~line 459-460).
     assert 'private uv-managed 3.15' not in combined
     assert 'CPython 3.15' not in combined
+
+
+_OLD_TOML = '''[appearance]
+theme = "nord"
+
+[shell_commands]
+git = "git status"
+
+[shell_commands.extra]
+x = 1
+
+[agents]
+tree_max_height = 5
+finished_linger_seconds = 30
+resource_usage = true
+
+[layout]
+max_width = 200
+'''
+
+
+def _run_migrate_removed_keys(tmp_path: Path, toml: str, runs: int = 1) -> list[str]:
+    config_dir = tmp_path / 'claude_config'
+    config_dir.mkdir()
+    toml_path = config_dir / 'yas.toml'
+    toml_path.write_text(toml)
+    func = _source_bash_func('migrate_removed_keys')
+    script = f'''
+fail() {{ printf 'FAIL: %s\\n' "$*" >&2; return 1; }}
+C_DIM=''; C_GREEN=''; C_RESET=''; DRY_RUN=0
+CLAUDE_CONFIG_DIR="{config_dir}"
+PYTHON_BIN="{sys.executable}"
+{func}
+migrate_removed_keys
+'''
+    snapshots = []
+    for _ in range(runs):
+        result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        snapshots.append(toml_path.read_text())
+    return snapshots
+
+
+def test_migrate_removed_keys_comments_out_and_stays_valid(tmp_path: Path):
+    tomllib = pytest.importorskip('tomllib')
+    first, second = _run_migrate_removed_keys(tmp_path, _OLD_TOML, runs=2)
+    data = tomllib.loads(first)
+    assert 'shell_commands' not in data
+    assert data['agents'] == {'tree_max_height': 5}
+    assert data['layout']['max_width'] == 200
+    assert '# [shell_commands]' in first
+    assert '# [shell_commands.extra]' in first
+    assert '# git = "git status"' in first
+    assert '# finished_linger_seconds = 30' in first
+    assert '# resource_usage = true' in first
+    assert 'renamed to finished_display_seconds' in first
+    assert first.count('# yas:') == 4
+    assert 'resource_usage now takes cpu/memory/elapsed strings' in first
+    assert second == first
+
+
+def test_migrate_removed_keys_adjacent_keys_each_get_own_note(tmp_path: Path):
+    tomllib = pytest.importorskip('tomllib')
+    src = '[agents]\nfinished_linger_seconds = 30\nresource_usage = true\ntree_max_height = 4\n'
+    out, again = _run_migrate_removed_keys(tmp_path, src, runs=2)
+    lines = out.splitlines()
+    i = lines.index('# finished_linger_seconds = 30')
+    assert lines[i - 1].startswith('# yas: finished_linger_seconds renamed')
+    assert lines[i + 1].startswith('# yas: resource_usage now takes cpu/memory/elapsed strings')
+    assert lines[i + 2] == '# resource_usage = true'
+    assert tomllib.loads(out)['agents'] == {'tree_max_height': 4}
+    assert again == out
+
+
+def test_migrate_removed_keys_old_resource_usage_table(tmp_path: Path):
+    tomllib = pytest.importorskip('tomllib')
+    src = '[agents]\ntree_max_height = 3\n\n[agents.resource_usage]\nenabled = true\ncpu = true\n\n[layout]\nmax_width = 100\n'
+    out, again = _run_migrate_removed_keys(tmp_path, src, runs=2)
+    data = tomllib.loads(out)
+    assert data['agents'] == {'tree_max_height': 3}
+    assert '# [agents.resource_usage]' in out
+    assert '# enabled = true' in out
+    assert data['layout']['max_width'] == 100
+    assert again == out
+
+
+def test_migrate_removed_keys_old_inline_and_dotted(tmp_path: Path):
+    tomllib = pytest.importorskip('tomllib')
+    src = 'shell_commands.a = "x"\n\n[agents]\nresource_usage = { enabled = true }\n'
+    (out,) = _run_migrate_removed_keys(tmp_path, src)
+    data = tomllib.loads(out)
+    assert 'shell_commands' not in data
+    assert data['agents'] == {}
+    assert '# resource_usage = { enabled = true }' in out
+
+
+@pytest.mark.parametrize('src', [
+    '[agents]\ntree_max_height = 5\nfinished_display_seconds = 30\n'
+    'resource_usage = { cpu = "average", memory = "current", elapsed = "enabled" }\n',
+    '[agents]\ntree_max_height = 5\n\n[agents.resource_usage]\n'
+    'cpu = "current"\nmemory = "disabled"\nelapsed = "enabled"\n',
+])
+def test_migrate_removed_keys_leaves_valid_config_untouched(tmp_path: Path, src: str):
+    (out,) = _run_migrate_removed_keys(tmp_path, src)
+    assert out == src
