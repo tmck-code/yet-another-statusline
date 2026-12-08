@@ -112,6 +112,7 @@ class SessionView:
             self.session.session_id,
             self.session.workspace.project_dir,
             cache=self.parse_cache,
+            linger_seconds=self.cfg.agents.finished_linger_seconds,
         )
 
     @cached_property

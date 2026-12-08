@@ -1,5 +1,6 @@
 """Per-subagent resource columns: ownership matching, shell section split, row display."""
 import json
+import os
 import time
 from pathlib import Path
 
@@ -227,15 +228,243 @@ def test_disabled_shell_commands_keeps_the_running_bash_call_on_the_agent_row(re
     assert 'thinking' not in own
 
 
-def test_finished_agent_with_a_stale_background_call_retires(make_subagent) -> None:
-    # A background Bash call stays in `bash_inflight` forever, so it must not
-    # pin a Done agent's row after its normal retirement horizon.
-    sub = make_subagent(
-        'worker', now=NOW, end_ts=NOW - 1000, mtime_ago=1000,
-        bash_inflight=(('sleep 99999', NOW - 2000),),
-    )
-    cohort = subagents_mod.RunningSubagents(subagents=[sub])
-    assert cohort.visible(NOW, None) == []
+# ---- background shells that outlive the agent's turn -----------------------
+
+SESSION = 'sess'
+PROJECT = '/home/u/p'
+
+
+def _bg_result(tid: str, task_id: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'user', 'timestamp': iso_ts(ts),
+        'message': {'content': [{'type': 'tool_result', 'tool_use_id': tid, 'content': f'moved to the background (ID: {task_id})'}]},
+        'toolUseResult': {'backgroundTaskId': task_id, 'backgroundOutputPath': f'/tmp/{task_id}.output'},
+    })
+
+
+def _shell_notice(tid: str, task_id: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'attachment', 'timestamp': iso_ts(ts),
+        'attachment': {'type': 'queued_command', 'prompt': (
+            f'<task-notification><task-id>{task_id}</task-id><tool-use-id>{tid}</tool-use-id>'
+            '<status>completed</status><summary>Background command finished</summary></task-notification>'
+        )},
+    })
+
+
+def _agent_notice(task_id: str, status: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': iso_ts(ts),
+        'content': f'<task-notification><task-id>{task_id}</task-id><status>{status}</status><summary>s</summary></task-notification>',
+    })
+
+
+class _Session:
+    'A temp session with agent transcripts and top-level agent notifications.'
+
+    def __init__(self, home: Path) -> None:
+        self.dir = home / '.claude' / 'projects' / '-home-u-p'
+        self.sdir = self.dir / SESSION / 'subagents'
+        self.sdir.mkdir(parents=True)
+        self.notices: list[str] = []
+
+    def agent(self, name: str, lines: list[str], mtime: float, parent: str = '') -> None:
+        meta = {'agentType': 'general-purpose', 'description': name}
+        if parent:
+            meta['parentAgentId'] = parent
+        (self.sdir / f'agent-{name}.meta.json').write_text(json.dumps(meta))
+        path = self.sdir / f'agent-{name}.jsonl'
+        path.write_text('\n'.join(lines) + '\n')
+        os.utime(path, (mtime, mtime))
+
+    def notify(self, name: str, status: str, ts: float) -> None:
+        self.notices.append(_agent_notice(name, status, ts))
+        (self.dir / f'{SESSION}.jsonl').write_text('\n'.join(self.notices) + '\n')
+
+    def scan(self, now: float):
+        return subagents_mod.RunningSubagents.from_session(SESSION, PROJECT, now=now)
+
+
+def _by_name(cohort, name: str):
+    return next(s for s in cohort.subagents if s.agent_id == f'agent-{name}')
+
+
+def _shell_lines(now: float, *, notice: bool) -> list[str]:
+    lines = [_use('tb', 'sleep 99999', now - 100, bg=True), _bg_result('tb', 'b7k81xf43', now - 99)]
+    if notice:
+        lines.append(_shell_notice('tb', 'b7k81xf43', now - 20))
+    return lines
+
+
+def test_shell_completion_notice_removes_the_background_call() -> None:
+    plain = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51))
+    done = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), _shell_notice('t1', 'b1', 60))
+    assert [c for c, _ in plain] == ['sleep 5']
+    assert done == ()
+
+
+def test_shell_notice_for_another_task_keeps_the_call() -> None:
+    calls = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), _shell_notice('t2', 'b2', 60))
+    assert len(calls) == 1
+
+
+def test_shell_notice_matches_by_task_id_when_the_tool_use_id_differs() -> None:
+    notice = _shell_notice('other', 'b1', 60)
+    assert _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), notice) == ()
+
+
+def test_completed_agent_with_an_unresolved_shell_is_waiting(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=False), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.end_ts, sub.waiting) == ('running', 0.0, True)
+    assert cohort.with_activity(now).subagents[0].last_activity[0] == 'waiting'
+
+
+def test_completed_agent_whose_shell_finished_is_finished_and_lingers(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=True), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+    assert sub.end_ts > 0
+    assert cohort.visible(now, None) == [sub]
+    assert cohort.visible(now + 31, None) == []
+
+
+def _plain_result(tid: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'user', 'timestamp': iso_ts(ts),
+        'message': {'content': [{'type': 'tool_result', 'tool_use_id': tid, 'content': 'ok'}]},
+        'toolUseResult': {'stdout': 'ok', 'stderr': ''},
+    })
+
+
+def _blob(tid: str, command: str, ts: float) -> str:
+    'An api-request-blob record repeating an earlier assistant tool_use.'
+    return json.dumps({
+        'type': 'api-request-blob', 'timestamp': iso_ts(ts),
+        'message': {'id': f'm-{tid}', 'content': [{
+            'type': 'tool_use', 'id': tid, 'name': 'Bash', 'input': {'command': command},
+        }]},
+    })
+
+
+def _stop(name: str, key: str, target: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'assistant', 'timestamp': iso_ts(ts),
+        'message': {'id': f'm-stop-{target}', 'content': [{
+            'type': 'tool_use', 'id': f'stop-{target}', 'name': name, 'input': {key: target},
+        }]},
+    })
+
+
+def _timeout_lines(now: float) -> list[str]:
+    'A foreground call moved to the background after a timeout: no run_in_background flag.'
+    return [_use('tt', 'make slow', now - 300), _bg_result('tt', 'b3h4ds94t', now - 120), _blob('tt', 'make slow', now - 119)]
+
+
+def test_blob_after_a_result_does_not_resurrect_a_finished_call() -> None:
+    calls = _flight(_use('t1', 'ls', 50), _plain_result('t1', 51), _blob('t1', 'ls', 52))
+    assert calls == ()
+
+
+def test_timeout_moved_shell_stays_in_flight_until_its_notice() -> None:
+    lines = [_use('tt', 'make slow', 50), _bg_result('tt', 'b3h4ds94t', 51), _blob('tt', 'make slow', 52)]
+    assert [c for c, _ in _flight(*lines)] == ['make slow']
+    assert _flight(*lines, _shell_notice('other', 'b3h4ds94t', 60)) == ()
+
+
+@pytest.mark.parametrize(('tool', 'key'), (('TaskStop', 'task_id'), ('KillShell', 'shell_id')))
+def test_stop_tool_clears_the_background_call(tool: str, key: str) -> None:
+    lines = [_use('tt', 'make slow', 50), _bg_result('tt', 'b1', 51)]
+    assert _flight(*lines, _stop(tool, key, 'b1', 60)) == ()
+    assert len(_flight(*lines, _stop(tool, key, 'b2', 60))) == 1
+
+
+def test_background_call_outlasts_non_background_calls_when_truncated() -> None:
+    state: dict = {}
+    fold_line(state, _use('bg', 'sleep 9', 1, bg=True))
+    for n in range(60):
+        fold_line(state, _use(f'f{n}', f'echo {n}', 2 + n))
+    assert 'bg' in state and len(state) == 50
+
+
+def test_timeout_moved_shell_makes_a_finished_agent_waiting_then_finished(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _timeout_lines(now), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('running', True)
+    s.agent('a1', [*_timeout_lines(now), _shell_notice('tt', 'b3h4ds94t', now - 20)], mtime=now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+
+
+def test_task_stop_makes_the_waiting_agent_finished(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', [*_timeout_lines(now), _stop('TaskStop', 'task_id', 'b3h4ds94t', now - 5)], mtime=now - 5)
+    s.notify('a1', 'completed', now - 5)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+
+
+def test_finished_agent_with_only_stale_foreground_calls_is_not_revived(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    lines = [_use('t1', 'ls', now - 100), _plain_result('t1', now - 99), _blob('t1', 'ls', now - 98)]
+    s.agent('a1', lines, mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting, sub.bash_inflight) == ('completed', False, ())
+
+
+def test_finished_orchestrator_stays_visible_and_finished_above_a_waiting_worker(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('orch', [_use('tx', 'true', now - 200), _plain_result('tx', now - 199)], mtime=now - 100)
+    s.agent('work', _shell_lines(now, notice=False), mtime=now - 100, parent='orch')
+    s.notify('orch', 'completed', now - 100)
+    s.notify('work', 'completed', now - 100)
+    cohort = s.scan(now)
+    orch, work = _by_name(cohort, 'orch'), _by_name(cohort, 'work')
+    assert (orch.status, orch.waiting) == ('completed', False)
+    assert (work.status, work.waiting) == ('running', True)
+    acts = {x.agent_id: x.last_activity[0] for x in cohort.with_activity(now).subagents}
+    assert acts['agent-work'] == 'waiting' and acts['agent-orch'] != 'waiting'
+    assert {x.agent_id for x in cohort.visible(now, None, linger_seconds=30)} == {'agent-orch', 'agent-work'}
+    assert {x.agent_id for x in cohort.visible(now, now - 1000, linger_seconds=30)} == {'agent-orch', 'agent-work'}
+
+
+def test_abandoned_horizon_still_retires_an_unresolved_shell(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    old = now - 2000
+    s.agent('a1', [_use('tb', 'sleep 99999', old - 100, bg=True), _bg_result('tb', 'b1', old - 99)], mtime=old)
+    s.notify('a1', 'completed', old)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+    assert cohort.visible(now, None) == []
+
+
+@pytest.mark.parametrize('status', ('killed', 'failed', 'stopped'))
+def test_non_completed_terminal_status_with_a_shell_still_retires(tmp_home: Path, status: str) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=False), mtime=now - 40)
+    s.notify('a1', status, now - 40)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == (status, False)
+    assert cohort.visible(now, None) == []
 
 
 def test_finished_subagent_does_not_own_processes(build_view, make_sub, make_shell_command) -> None:

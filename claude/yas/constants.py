@@ -696,8 +696,10 @@ ACTIVITY_TEXT_CAP = 36
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort
 # entirely, independent of the display-cap eviction below (see
-# layout.select_visible_cohort).
-SUBAGENT_RETENTION_SECONDS = 120
+# layout.select_visible_cohort). This is the default for
+# ``[agents] finished_linger_seconds``, which drives the info layer's cohort
+# horizons as well.
+SUBAGENT_RETENTION_SECONDS = 30
 
 # Tree-single rows: the description/activity text columns are now the
 # ELASTIC side of the layout — they truncate first as the terminal narrows,

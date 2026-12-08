@@ -1266,3 +1266,26 @@ def test_agents_unknown_key_is_reported(tmp_path: Path) -> None:
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert 'agents.tree_max_hieght' in cfg.errors
     assert cfg.agents.tree_max_height == config.DEFAULT_TREE_MAX_HEIGHT
+
+
+def test_agents_finished_linger_seconds_defaults_to_thirty(tmp_path: Path) -> None:
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.finished_linger_seconds == 30
+
+
+@requires_tomllib
+def test_agents_finished_linger_seconds_reads_valid_values(tmp_path: Path) -> None:
+    for raw, want in (('45', 45.0), ('2.5', 2.5)):
+        (tmp_path / 'yas.toml').write_text(f'[agents]\nfinished_linger_seconds = {raw}\n')
+        cfg = config.Config.load(env={}, config_dir=tmp_path)
+        assert cfg.agents.finished_linger_seconds == want
+        assert 'agents.finished_linger_seconds' not in cfg.errors
+
+
+@requires_tomllib
+@pytest.mark.parametrize('bad', ['0', '-5', '"soon"', 'true'])
+def test_agents_finished_linger_seconds_bad_value_falls_back(tmp_path: Path, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\nfinished_linger_seconds = {bad}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.finished_linger_seconds == 30
+    assert 'agents.finished_linger_seconds' in cfg.errors

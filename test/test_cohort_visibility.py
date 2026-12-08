@@ -45,10 +45,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'ops'))
 NOW = 1_000_000.0  # arbitrary fixed epoch
 
 LIVENESS  = RunningSubagents.LIVENESS_WINDOW_SECONDS     # 30
-GRACE     = RunningSubagents.COHORT_GRACE_SECONDS         # 120
+GRACE     = RunningSubagents.COHORT_GRACE_SECONDS         # 30
 JANITOR   = RunningSubagents.JANITOR_HORIZON_SECONDS      # 60
 ABANDONED = RunningSubagents.ABANDONED_HORIZON_SECONDS    # 1800
-LINGER    = RunningSubagents.FINISHED_LINGER_SECONDS      # 120
+LINGER    = RunningSubagents.FINISHED_LINGER_SECONDS      # 30
 
 
 def _sub(
@@ -115,7 +115,7 @@ def test_pre_turn_agent_with_inflight_bash_kept_even_with_stale_end_ts() -> None
     last_prompt_ts = NOW - 10.0
     sub = _sub(
         first_timestamp=NOW - 300.0, mtime=NOW - (LIVENESS + 60),
-        end_ts=NOW - (LIVENESS + 50),
+        end_ts=NOW - (LINGER - 10),
         bash_inflight=(('gate.sh make test', NOW - 100.0),),
     )
     result = _cohort(sub).visible(NOW, last_prompt_ts)
@@ -316,10 +316,10 @@ def test_per_member_retirement_drops_only_long_dead_sibling() -> None:
     assert long_dead not in result
 
 
-def test_finished_member_still_visible_at_119s() -> None:
-    """A finished member of a dirty cohort lingers for the full 2 minutes."""
+def test_finished_member_still_visible_just_inside_linger() -> None:
+    """A finished member of a dirty cohort lingers for the full linger window."""
     last_prompt_ts = NOW - 5.0
-    finished = _sub(first_timestamp=NOW - 4.0, mtime=NOW - 119.0, end_ts=NOW - 119.0,
+    finished = _sub(first_timestamp=NOW - 4.0, mtime=NOW - (LINGER - 1), end_ts=NOW - (LINGER - 1),
                     description='finished')
     live     = _sub(first_timestamp=NOW - 3.0, mtime=NOW - 2.0, end_ts=0.0,
                     description='live')
@@ -329,10 +329,10 @@ def test_finished_member_still_visible_at_119s() -> None:
     assert finished in result
 
 
-def test_finished_member_retired_at_121s() -> None:
+def test_finished_member_retired_just_past_linger() -> None:
     """One second past the linger window the finished member drops out."""
     last_prompt_ts = NOW - 5.0
-    finished = _sub(first_timestamp=NOW - 4.0, mtime=NOW - 121.0, end_ts=NOW - 121.0,
+    finished = _sub(first_timestamp=NOW - 4.0, mtime=NOW - (LINGER + 1), end_ts=NOW - (LINGER + 1),
                     description='finished')
     live     = _sub(first_timestamp=NOW - 3.0, mtime=NOW - 2.0, end_ts=0.0,
                     description='live')
@@ -747,7 +747,7 @@ def test_mispredict_path_re_parse_restores_real_values(
     # We monkeypatch _conclusively_retired to always return True for this agent
     original_retired = __import__('yas.info.subagents', fromlist=['_conclusively_retired'])._conclusively_retired
 
-    def always_retired_for_mispredict(test_now, status, end_ts, mtime):
+    def always_retired_for_mispredict(test_now, status, end_ts, mtime, linger_seconds=None):
         # Always return True for this specific path
         return True
 
@@ -833,3 +833,18 @@ def test_tree_states_scenario_shows_four_states(tmp_path: Path) -> None:
         f'logic or the scenario\'s subagents list in ops/demo.py.\n'
         f'--- rendered output ---\n{plain}'
     )
+
+
+def test_visible_linger_seconds_overrides_class_default() -> None:
+    """An explicit linger_seconds drives the finished-member horizon."""
+    finished = _sub(first_timestamp=NOW - 4.0, mtime=NOW - 100.0, end_ts=NOW - 100.0, description='finished')
+    live     = _sub(first_timestamp=NOW - 3.0, mtime=NOW - 2.0, end_ts=0.0, description='live')
+    cohort = _cohort(finished, live)
+
+    assert finished not in cohort.visible(NOW, NOW - 5.0)
+    assert finished in cohort.visible(NOW, NOW - 5.0, linger_seconds=200.0)
+    assert finished not in cohort.visible(NOW, NOW - 5.0, linger_seconds=50.0)
+
+
+def test_default_linger_is_thirty_seconds() -> None:
+    assert LINGER == GRACE == SUBAGENT_RETENTION_SECONDS == 30

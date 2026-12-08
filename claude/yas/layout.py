@@ -245,11 +245,12 @@ def select_visible_cohort(
     cap: int,
     *,
     now: float | None = None,
+    retention: float = SUBAGENT_RETENTION_SECONDS,
 ) -> list[RunningSubagent]:
     """Apply retention, cascade-clear, then the display cap to a raw cohort.
 
     Retention: a terminal (non-running) row drops outright once
-    ``SUBAGENT_RETENTION_SECONDS`` have passed since its ``end_ts`` — a
+    ``retention`` seconds have passed since its ``end_ts`` — a
     maximum, not a guarantee; the cap below can still evict it sooner.
 
     Cascade clear: once a parent reaches any terminal status, every
@@ -271,7 +272,7 @@ def select_visible_cohort(
     visible_subs = [
         sub for sub in visible_subs
         if not subagent_is_terminal(subagent_status(sub))
-        or now - sub.end_ts <= SUBAGENT_RETENTION_SECONDS
+        or now - sub.end_ts <= retention
     ]
 
     by_id: dict[str, RunningSubagent] = {}
@@ -1153,8 +1154,10 @@ def build_narrow(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_linger_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_linger_seconds,
+    )
     spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
     if pill_pct:
         rows: list[RowSpec] = [
@@ -1318,8 +1321,10 @@ def build_medium(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_linger_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_linger_seconds,
+    )
     rows: list[RowSpec] = [top_row, content_row, sep_row]
     if tasks.is_visible():
         for line in r.task_row(tasks, width - 4):
@@ -2148,8 +2153,10 @@ def build_wide(
         pending_ups = ()
 
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, subagent_cap(view))
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_linger_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_linger_seconds,
+    )
 
     agents_style = agents_mode(view)
     if agents_style:

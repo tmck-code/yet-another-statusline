@@ -44,6 +44,7 @@ from yas.constants import (
     DEFAULT_SHOW_TOKENS_OVER_TIME,
     DEFAULT_TRANSCRIPT_CACHE,
     SUBAGENT_DISPLAY_CAP,
+    SUBAGENT_RETENTION_SECONDS,
     config_path,
 )
 from yas.themes import THEMES
@@ -69,6 +70,13 @@ def _parse_toml_pos_int(raw: object, origin: str) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError('expected an integer')
     return _parse_pos_int(raw, origin)
+
+
+def _parse_toml_pos_number(raw: object, origin: str) -> float:
+    'A TOML integer or float > 0; booleans and strings are rejected.'
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError('expected a number')
+    return _parse_pos_float(raw, origin)
 
 
 def _parse_nonneg_int(raw: object, origin: str) -> int:
@@ -677,10 +685,12 @@ class AgentsConfig(NamedTuple):
     resource_usage:  ResourceUsageConfig = ResourceUsageConfig()
     # Max rows in the agent section, counting the main row.
     tree_max_height: int = DEFAULT_TREE_MAX_HEIGHT
+    # Seconds a finished subagent stays visible after it ends.
+    finished_linger_seconds: float = float(SUBAGENT_RETENTION_SECONDS)
 
 
 DEFAULT_AGENTS = AgentsConfig()
-AGENTS_KEYS = ('resource_usage', 'tree_max_height')
+AGENTS_KEYS = ('resource_usage', 'tree_max_height', 'finished_linger_seconds')
 RESOURCE_USAGE_KEYS = ('enabled', 'cpu', 'memory', 'elapsed')
 
 
@@ -710,7 +720,14 @@ def _parse_agents(raw: object, errors: list[str], debug: list[str]) -> AgentsCon
     tree_max_height = _resolve(
         'agents.tree_max_height', [('toml', raw['tree_max_height'])] if 'tree_max_height' in raw else [],
         _parse_toml_pos_int, DEFAULT_TREE_MAX_HEIGHT, errors, debug)
-    return AgentsConfig(resource_usage=resource_usage, tree_max_height=tree_max_height)
+    finished_linger_seconds = _resolve(
+        'agents.finished_linger_seconds',
+        [('toml', raw['finished_linger_seconds'])] if 'finished_linger_seconds' in raw else [],
+        _parse_toml_pos_number, DEFAULT_AGENTS.finished_linger_seconds, errors, debug)
+    return AgentsConfig(
+        resource_usage=resource_usage, tree_max_height=tree_max_height,
+        finished_linger_seconds=finished_linger_seconds,
+    )
 
 
 class Config:

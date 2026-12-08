@@ -237,4 +237,8 @@
 # tree_max_height = 7
 #   Max rows in the agent section, counting the main row (integer > 0). Whole
 #   parent+children groups are dropped, oldest first, to fit. Default 7 (main + 6).
+# finished_linger_seconds = 30
+#   Seconds a finished subagent stays in the agent tree after it ends (number > 0).
+#   It is a maximum: rows can still be dropped sooner to fit tree_max_height.
+#   Default 30.
 #   Unknown keys in [agents] are reported as errors.

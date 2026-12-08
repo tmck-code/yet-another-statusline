@@ -313,6 +313,10 @@ resource_usage = { enabled = true, cpu = true, memory = true, elapsed = true }
   shows, counting the main row. Whole parent+children groups are dropped, oldest
   first, to fit. A bad value falls back to the default and is reported as
   `agents.tree_max_height`; unknown `[agents]` keys are reported as `agents.<key>`.
+- `finished_linger_seconds` (number > 0, default 30) is how long a finished
+  subagent stays in the agent tree after it ends. It is a maximum: rows can still
+  be dropped sooner to fit `tree_max_height`. A bad value falls back to the default
+  and is reported as `agents.finished_linger_seconds`.
 - Number formats and warn colours come from `[shell_commands]`
   (`cpu.warn_percent`, `memory.warn_mb`).
 - On narrow layouts the columns are omitted when the subagent row would drop below

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from yas.constants import PARSE_FOLD_VERSION, _sanitize, last_prompt_path, projects_dir, subagent_is_terminal, subagent_status
-from yas.info.bash_inflight import fold_line as bash_fold_line, inflight as bash_inflight
+from yas.info.bash_inflight import fold_line as bash_fold_line, has_background as bash_has_background, inflight as bash_inflight
 from yas.info.parsecache import fold_file
 
 if TYPE_CHECKING:
@@ -927,7 +927,7 @@ class RunningSubagent:
         'model', 'cache_read_in', 'total_input', 'last_activity', 'end_ts',
         'mtime', 'agent_id', 'jsonl_path', 'parent_id', 'spawn_depth',
         'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts', 'bash_inflight',
-        'last_activity_ts', 'log_text',
+        'last_activity_ts', 'log_text', 'waiting', 'bg_shell',
     )
 
     def __init__(
@@ -955,6 +955,8 @@ class RunningSubagent:
         bash_inflight:   tuple[tuple[str, float], ...] = (),  # (normalised command, tool_use ts) of Bash calls still running
         last_activity_ts: float = 0.0,  # ts of the first line of the current activity (thinking start)
         log_text:        str = '',     # pre-formatted log-column text, overriding last_activity
+        waiting:         bool = False,  # turn ended reported `completed`, but a background shell is still live
+        bg_shell:        bool = False,  # an unresolved background shell is in `bash_inflight`
     ) -> None:
         self.agent_type      = agent_type
         self.description      = description
@@ -978,6 +980,8 @@ class RunningSubagent:
         self.bash_inflight    = bash_inflight
         self.last_activity_ts = last_activity_ts
         self.log_text         = log_text
+        self.waiting          = waiting
+        self.bg_shell         = bg_shell
         # Per-run start anchor for duration display: the start of the CURRENT
         # run, not the agent's original spawn. Equals first_timestamp when
         # unset (never-resumed agents, and callers like info/workflows.py
@@ -997,7 +1001,7 @@ class RunningSubagent:
             self.jsonl_path, self.parent_id, self.spawn_depth,
             self.status, self.run_count, self.is_fork, self.resumed,
             self.run_start_ts, self.bash_inflight, self.last_activity_ts,
-            self.log_text,
+            self.log_text, self.waiting, self.bg_shell,
         )
 
     __hash__ = None  # type: ignore[assignment]
@@ -1041,11 +1045,12 @@ class RunningSubagents:
         return f'RunningSubagents(subagents={self.subagents!r})'
 
     # Cohort grace: seconds after the last end_ts before a fully-Done section
-    # retires. Matches FINISHED_LINGER_SECONDS (and constants.
+    # retires. Default only: ``[agents] finished_linger_seconds`` overrides it
+    # (and FINISHED_LINGER_SECONDS) via visible(linger_seconds=). Matches FINISHED_LINGER_SECONDS (and constants.
     # SUBAGENT_RETENTION_SECONDS at the layout layer) so a fully-done cohort
     # doesn't retire on a shorter horizon than a lingering member of a still-
     # dirty cohort would.
-    COHORT_GRACE_SECONDS = 120
+    COHORT_GRACE_SECONDS = 30
     # Janitor horizon: total-silence threshold to sweep a dirty cohort (no end_turn);
     # also the recency-window fallback when no prompt-marker is available
     JANITOR_HORIZON_SECONDS = 60
@@ -1063,7 +1068,7 @@ class RunningSubagents:
     # the layout's own retention horizon would. It is a MAXIMUM, not a
     # guarantee — cap_tree_groups still evicts finished rows early (oldest
     # end_ts first) whenever live members need the room.
-    FINISHED_LINGER_SECONDS = 120
+    FINISHED_LINGER_SECONDS = 30
     # Terminal-signal skew: how far a transcript write may postdate a terminal
     # status/end_ts and still be attributed to clock skew between the writer of
     # the signal and the writer of the transcript. Beyond it, the write is
@@ -1080,6 +1085,7 @@ class RunningSubagents:
         now: float | None = None,
         *,
         cache: TranscriptCache | None = None,
+        linger_seconds: float | None = None,
     ) -> RunningSubagents:
         if not session_id or not project_dir:
             return cls()
@@ -1256,7 +1262,7 @@ class RunningSubagents:
                 # Decide whether to use totals_only mode: when cache is available,
                 # the agent is conclusively retired, and not yet cached as terminal.
                 use_totals_only = False
-                if cache is not None and _conclusively_retired(now, status, end_ts, mtime):
+                if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
                     if not cache.is_terminal(str(jsonl), st):
                         use_totals_only = True
                         totals_only_ids[jsonl.stem] = boundary_ts
@@ -1266,9 +1272,10 @@ class RunningSubagents:
                     _EMPTY_PARSE if walk is None else _parse_result(walk, use_totals_only)
                 )
                 bash_calls = bash_inflight(walk.get('bash', {})) if walk is not None else ()
+                bg_shell = walk is not None and bash_has_background(walk.get('bash', {}))
 
                 # Mark as terminal in cache if conclusively retired.
-                if cache is not None and _conclusively_retired(now, status, end_ts, mtime):
+                if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
                     cache.mark_terminal(str(jsonl))
 
                 if meta_model:
@@ -1318,11 +1325,34 @@ class RunningSubagents:
                     run_start_ts    = run_start_ts,
                     bash_inflight   = bash_calls,
                     last_activity_ts = last_activity_ts,
+                    bg_shell        = bg_shell,
                 ))
         except OSError:
             pass
+        cls._revive_waiting(subagents, now)
         subagents.sort(key=lambda s: s.first_timestamp)
         return cls(subagents=subagents, totals_only_ids=totals_only_ids)
+
+    @classmethod
+    def _revive_waiting(cls, subs: list[RunningSubagent], now: float) -> None:
+        '''Turn a `completed` agent that holds a background shell back into a running one.
+
+        Claude Code reports `completed` when an agent's turn ends, even while
+        it waits on a background shell. Only the agent that holds the shell is
+        revived (`bg_shell`: an unresolved background entry, dropped once the
+        shell's own completion notice or a TaskStop is seen). Its parents are
+        not marked waiting; `_live_ancestors` keeps them visible, shown as
+        finished. Only `completed` is revived (never killed/failed/stopped), and
+        only while its transcript is within ABANDONED_HORIZON_SECONDS.
+        '''
+        for sub in subs:
+            if (
+                sub.status == 'completed' and sub.end_ts > 0 and sub.bg_shell
+                and now - sub.mtime <= cls.ABANDONED_HORIZON_SECONDS
+            ):
+                sub.status = 'running'
+                sub.end_ts = 0.0
+                sub.waiting = True
 
     @classmethod
     def _live_ancestors(cls, subs: list[RunningSubagent], now: float) -> set[int]:
@@ -1340,7 +1370,12 @@ class RunningSubagents:
                 by_id[sub.agent_id.removeprefix('agent-')] = sub
         ancestors: set[int] = set()
         for sub in subs:
-            if sub.end_ts > 0 or now - sub.mtime > cls.LIVENESS_WINDOW_SECONDS:
+            if sub.end_ts > 0:
+                continue
+            # A waiting shell holder is silent by design, so it stays live for
+            # the whole revival horizon rather than the short writing window.
+            window = cls.ABANDONED_HORIZON_SECONDS if sub.waiting else cls.LIVENESS_WINDOW_SECONDS
+            if now - sub.mtime > window:
                 continue
             parent = by_id.get(sub.parent_id) if sub.parent_id else None
             # The membership guard also terminates on a parent_id cycle.
@@ -1380,6 +1415,8 @@ class RunningSubagents:
                 out.append(clone)
                 continue
             waiting_since = waiting_starts.get(id(sub))
+            if waiting_since is None and sub.waiting:
+                waiting_since = sub.mtime
             if waiting_since is not None and u is None and subagent_status(sub) == 'running':
                 clone = copy.copy(sub)
                 clone.last_activity = ('waiting', '', {})
@@ -1401,7 +1438,9 @@ class RunningSubagents:
             out.append(sub)
         return RunningSubagents(out, self.totals_only_ids)
 
-    def visible(self, now: float, last_prompt_ts: float | None) -> list[RunningSubagent]:
+    def visible(
+        self, now: float, last_prompt_ts: float | None, linger_seconds: float | None = None,
+    ) -> list[RunningSubagent]:
         '''Compute the turn-scoped cohort visible in the statusline.
 
         When last_prompt_ts is provided (from the prompt-boundary hook), an
@@ -1420,10 +1459,11 @@ class RunningSubagents:
 
         After computing candidates, retirement rules apply:
         - If all candidates are Done (end_ts > 0): hide once
-          now - max(end_ts) > COHORT_GRACE_SECONDS (120 s clean-retire).
+          now - max(end_ts) > COHORT_GRACE_SECONDS (30 s clean-retire by default).
         - Otherwise (dirty cohort): hide once every member's transcript has
           been silent for JANITOR_HORIZON_SECONDS (60 s janitor sweep).
         '''
+        live_parents = self._live_ancestors(self.subagents, now)
         if last_prompt_ts is not None:
             # Turn-scoped membership (Tasks 3.2 + 3.3), plus the supervising-
             # parent keep: a parent blocked in a long wait loop writes nothing
@@ -1432,7 +1472,6 @@ class RunningSubagents:
             # one with an in-flight Bash call) is also kept regardless of mtime:
             # a long tool call / thinking block can be transcript-silent for
             # far longer than the liveness window.
-            live_parents = self._live_ancestors(self.subagents, now)
             candidates = [
                 sub for sub in self.subagents
                 if sub.first_timestamp >= last_prompt_ts
@@ -1445,6 +1484,7 @@ class RunningSubagents:
             candidates = [
                 sub for sub in self.subagents
                 if now - sub.mtime <= self.JANITOR_HORIZON_SECONDS
+                or id(sub) in live_parents
                 or _agent_has_live_signal(sub)
             ]
 
@@ -1467,16 +1507,23 @@ class RunningSubagents:
             # as live would pin the row forever.
             if sub.bash_inflight and sub.end_ts == 0:
                 return False
+            # A finished ancestor stays (shown finished) while a descendant
+            # is live, so the tree stays connected.
+            if sub.end_ts > 0 and id(sub) in live_parents:
+                return False
             if sub.end_ts > 0:
                 # Done member: a fully-clean cohort retires on
                 # COHORT_GRACE_SECONDS; a done member sitting inside a
                 # still-dirty cohort lingers for FINISHED_LINGER_SECONDS so it
                 # doesn't vanish mid-turn while a sibling is still working.
-                # The two constants are equal by design (both 120s, matching
+                # The two constants are equal by design (both 30s by default, matching
                 # the layout layer's SUBAGENT_RETENTION_SECONDS) but this is
                 # a select, not a sum: a candidate never accumulates both
                 # horizons, so raising one doesn't compound with the other.
-                horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_LINGER_SECONDS
+                if linger_seconds is not None:
+                    horizon = linger_seconds
+                else:
+                    horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_LINGER_SECONDS
                 return now - sub.end_ts > horizon
             # Still-running (end_ts == 0): no terminal signal at all, so
             # silence alone under an hour is not evidence it is dead -- it
@@ -1552,7 +1599,9 @@ class RunningSubagents:
         return parse_transcript(jsonl, resume_after)
 
 
-def _conclusively_retired(now: float, status: str, end_ts: float, mtime: float) -> bool:
+def _conclusively_retired(
+    now: float, status: str, end_ts: float, mtime: float, linger_seconds: float | None = None,
+) -> bool:
     '''Conservative predicate: True only when an agent is provably permanently done.
 
     Returns True when ALL of:
@@ -1577,9 +1626,9 @@ def _conclusively_retired(now: float, status: str, end_ts: float, mtime: float) 
     return (
         status in _TERMINAL_STATUSES
         and end_ts > 0
-        and now - end_ts > max(
-            RunningSubagents.FINISHED_LINGER_SECONDS,
-            RunningSubagents.COHORT_GRACE_SECONDS,
+        and now - end_ts > (
+            max(RunningSubagents.FINISHED_LINGER_SECONDS, RunningSubagents.COHORT_GRACE_SECONDS)
+            if linger_seconds is None else linger_seconds
         ) + RunningSubagents.TERMINAL_SKEW_SECONDS
         and now - mtime > RunningSubagents.ABANDONED_HORIZON_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS
     )
