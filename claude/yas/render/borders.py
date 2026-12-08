@@ -97,38 +97,181 @@ def _overlay_labels(chars: list[str], fills: list[bool], labels: tuple[tuple[str
       never shifted.
 
     A column a label writes is itself marked non-fill, so a later label in
-    the same call is confined to whatever run remains — it shrinks, shifts,
-    or drops against an already-placed label exactly as it would against an
-    elbow. Labels are processed in the given order, so anchors should be
-    left-to-right. Placement is a pure function of the run's fixed boundaries
-    and the label's own text, so it is deterministic and never jitters as
-    surrounding widths change by one column.
+    the same call is confined to whatever run remains. Anchors should be
+    left-to-right. Placement is two-pass:
+
+    1. **Anchored** (`_place_at_anchor`): a label that fits whole (or as its
+       abbreviation) starting exactly at its own anchor column, with a fill
+       column to spare from every placed label, is written there.
+    2. **Displaced** (`_place_displaced`): every other label (including one
+       that would touch a placed label at its anchor) takes the full-form
+       position closest to its anchor on either side of an elbow, keeping
+       one fill column from every placed label, or else an ellipsis shrink
+       that also keeps the gap, or is dropped.
+
+    Two labels are therefore never adjacent: a border cell always separates
+    them. A gap is never made by truncating a label.
     """
-    n = len(chars)
+    placed = [False] * len(chars)
+    deferred: list[tuple[str, int]] = []
     for text, start_col in labels:
-        idx = start_col - 1
-        if idx < 0 or idx >= n or not fills[idx]:
-            continue  # anchor itself isn't on a fill column -> drop
-        # Contiguous fill run containing the anchor.
-        run_start = idx
-        while run_start - 1 >= 0 and fills[run_start - 1]:
-            run_start -= 1
-        run_end = idx
-        while run_end + 1 < n and fills[run_end + 1]:
-            run_end += 1
-        run_len = run_end - run_start + 1
-        out = _fit_label(text, run_len)
-        if out is None:
-            continue  # nothing readable fits this run; drop it
-        length = len(out)
-        # Shift left just enough to fit, never past the run's start and
-        # never past the anchor (the label must still cover its column).
-        start = min(idx, run_end - length + 1)
-        start = max(start, run_start)
-        for offset, g in enumerate(out):
-            i = start + offset
-            chars[i] = g
-            fills[i] = False  # claim the column so later labels yield to it
+        if not _place_at_anchor(chars, fills, placed, text, start_col - 1):
+            deferred.append((text, start_col))
+    for text, start_col in deferred:
+        _place_displaced(chars, fills, placed, text, start_col - 1)
+
+
+def _claim(chars: list[str], fills: list[bool], placed: list[bool], out: str, start: int) -> None:
+    for offset, g in enumerate(out):
+        chars[start + offset] = g
+        fills[start + offset] = False  # claim the column so later labels yield to it
+        placed[start + offset] = True
+
+
+def _gap_run(fills: list[bool], placed: list[bool], run: tuple[int, int]) -> tuple[int, int]:
+    """`run` trimmed by one column on each side that touches a placed label,
+    so a label written inside it keeps a fill column from its neighbour.
+    May be empty (start > end).
+    """
+    start, end = run
+    if start - 1 >= 0 and placed[start - 1]:
+        start += 1
+    if end + 1 < len(placed) and placed[end + 1]:
+        end -= 1
+    return start, end
+
+
+def _place_at_anchor(chars: list[str], fills: list[bool], placed: list[bool], text: str, idx: int) -> bool:
+    """Write `text` (whole, or its abbreviation) starting exactly at `idx` if
+    it fits there and keeps a fill column from every placed label. Returns
+    whether it was placed.
+    """
+    if idx < 0 or idx >= len(fills) or not fills[idx]:
+        return False
+    room = _fill_run(fills, idx)[1] - idx + 1
+    out = _fit_label(text, room) if _fits_whole(text, room) else None
+    if out is None:
+        return False
+    end = idx + len(out)
+    if (idx > 0 and placed[idx - 1]) or (end < len(placed) and placed[end]):
+        return False
+    _claim(chars, fills, placed, out, idx)
+    return True
+
+
+def _reach(fills: list[bool], anchor: int, span: int, start: int, size: int) -> int | None:
+    """How far a window of `size` columns at `start` is from `anchor`, or
+    `None` if it is not an allowed home for the label. Windows covering a fill
+    anchor are 0 away; a window starting right of a fill anchor must start
+    inside the label's nominal span (`span` columns from the anchor) with at
+    most one elbow in between. An
+    anchor on a lone elbow (fill on both sides) allows windows on either side,
+    at most `size` columns away. Anything else is not allowed.
+    """
+    end = start + size - 1
+    if fills[anchor]:
+        if start <= anchor <= end:
+            return 0
+        past = anchor < start < anchor + span and fills[anchor:start].count(False) <= 1
+        return start - anchor if past else None
+    lone = 0 < anchor < len(fills) - 1 and fills[anchor - 1] and fills[anchor + 1]
+    dist = anchor - end if end < anchor else start - anchor
+    return dist if lone and 0 < dist <= size else None
+
+
+def _best_start(fills: list[bool], placed: list[bool], anchor: int, span: int, size: int, right_first: bool) -> int | None:
+    """Start of the all-fill window of `size` columns nearest `anchor` (see
+    `_reach`) that keeps one fill column from every placed label. Ties go to
+    the smaller shift from the anchor, then to the right of the anchor when
+    `right_first`, else the left. `None` if there is no such window.
+    """
+    n = len(fills)
+    best: tuple[int, int, int, int] | None = None
+    for s in range(max(0, anchor - 2 * size), min(n - size, anchor + span + size) + 1):
+        if not all(fills[s:s + size]):
+            continue
+        if ((s > 0 and placed[s - 1]) or (s + size < n and placed[s + size])):
+            continue
+        reach = _reach(fills, anchor, span, s, size)
+        if reach is None:
+            continue
+        key = (reach, abs(s - anchor), 0 if (s > anchor) == right_first else 1, s)
+        if best is None or key < best:
+            best = key
+    return None if best is None else best[3]
+
+
+def _place_displaced(chars: list[str], fills: list[bool], placed: list[bool], text: str, anchor: int) -> None:
+    """Place a label that cannot sit at its anchor. Tries the full text and
+    its abbreviation; the window closest to the anchor (`_reach`; at most the
+    form's own width away from a lone-elbow anchor) wins; windows keeping a
+    fill column from placed labels are required (labels never touch). A tie going right of the anchor when the label's
+    nominal span crosses a non-fill column (an elbow), else left. With no
+    whole window, falls back to an ellipsis shrink in the anchor's run, else
+    drops.
+    """
+    span = len(superscript(text))
+    if not 0 <= anchor < len(fills):
+        return
+    right_first = not all(fills[anchor:anchor + span])
+    forms = [superscript(text)]
+    if LABEL_ABBREVIATIONS.get(text):
+        forms.append(superscript(LABEL_ABBREVIATIONS[text]))
+    found = [(s, f) for f in forms if (s := _best_start(fills, placed, anchor, span, len(f), right_first)) is not None]
+    if found:
+        start, form = min(found, key=lambda sf: abs(sf[0] - anchor))
+        _claim(chars, fills, placed, form, start)
+        return
+    idx = _slide_off_elbow(fills, anchor)
+    if idx is None:
+        return  # anchor isn't on (or beside) a fill column -> drop
+    run = _fill_run(fills, idx)
+    run_start, run_end = _gap_run(fills, placed, run)
+    if run_end < run_start:
+        return
+    if _fits_whole(text, run[1] - run[0] + 1) and not _fits_whole(text, run_end - run_start + 1):
+        return  # whole only without the gap: drop rather than truncate for it
+    out = _fit_label(text, run_end - run_start + 1)
+    if out is None:
+        return  # nothing readable fits this run; drop it
+    # Shift left just enough to fit, never past the run's start and never
+    # past the anchor (the label covers its column).
+    start = max(min(max(idx, run_start), run_end - len(out) + 1), run_start)
+    _claim(chars, fills, placed, out, start)
+
+
+def _fill_run(fills: list[bool], idx: int) -> tuple[int, int]:
+    'Inclusive (start, end) of the contiguous fill run containing `idx`.'
+    n = len(fills)
+    run_start = idx
+    while run_start - 1 >= 0 and fills[run_start - 1]:
+        run_start -= 1
+    run_end = idx
+    while run_end + 1 < n and fills[run_end + 1]:
+        run_end += 1
+    return run_start, run_end
+
+
+def _slide_off_elbow(fills: list[bool], idx: int) -> int | None:
+    """Anchor index to use, or `None` to drop. A fill anchor is used as is. An
+    anchor on a lone non-fill column (an elbow, with fill on both sides) slides
+    one column right so the label starts just past the elbow; any wider
+    non-fill region (session id, pill) still drops the label.
+    """
+    n = len(fills)
+    if idx < 0 or idx >= n:
+        return None
+    if fills[idx]:
+        return idx
+    if 0 < idx < n - 1 and fills[idx - 1] and fills[idx + 1]:
+        return idx + 1
+    return None
+
+
+def _fits_whole(text: str, run_len: int) -> bool:
+    'True if `text` (or its abbreviation) fits `run_len` columns with no ellipsis shrink.'
+    abbrev = LABEL_ABBREVIATIONS.get(text, '')
+    return len(superscript(text)) <= run_len or (bool(abbrev) and len(superscript(abbrev)) <= run_len)
 
 
 class BorderRenderer:

@@ -1,4 +1,4 @@
-"""The `[shell_commands] style = "agents"` layout mode.
+"""The agents layout (every agent row, main included, with shared resource columns).
 
 Main is always the first agent row; every row carries its command preview or
 thinking state plus the shared cpu/mem/time columns. The separate shell
@@ -14,12 +14,13 @@ import pytest
 import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import strip_ansi
-from yas.config import Config, ShellCommandsConfig
+from yas.config import Config
 from yas.constants import ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
-from yas.info.shell_commands import MAIN_AGENT_ID, RunningShellCommands
+from yas.info.shell_commands import MAIN_AGENT_ID
 from yas.info.parsecache import TranscriptCache
+from yas.info.toolcounts import ToolCounts
 from yas.render.text import _visible_width
 from yas.renderer import Renderer
 from yas.tokens import TickRecord, TokenLog
@@ -42,10 +43,9 @@ def build_view(make_view):
         *,
         activity: MainActivity | None = None,
         labels: bool = False,
-        command_mode: str = 'chain',
     ) -> SessionView:
         return make_view(
-            cfg      = Config(labels=labels, shell_commands=ShellCommandsConfig(style='agents', command_mode=command_mode)),
+            cfg      = Config(labels=labels),
             subs     = subs,
             commands = tuple(cmds),
             now      = NOW,
@@ -77,6 +77,13 @@ def test_main_is_always_first_and_present_without_subagents(monkeypatch: pytest.
     main = _agent_line(lines, 'main')
     assert 'main' in main
     assert {_visible_width(line) for line in lines} == {width}
+
+
+def test_main_row_shows_its_own_loc_pair(renderer, build_view) -> None:
+    view = build_view([])
+    view.__dict__['tool_counts'] = ToolCounts(main_lines=(1234, 56))
+    main = _agent_line(_lines(view, 160, renderer), 'main')
+    assert '1.23K' in main and '56' in main
 
 
 @pytest.mark.parametrize('width', (50, 70, 140))
@@ -143,25 +150,8 @@ def test_agents_style_falls_back_to_the_first_command_in_the_chain(
         chain, background=False, elapsed=95, cpu=12.0, rss_kb=6 * 1024,
     )
     row = _agent_line(_lines(build_view([make_sub('worker-a')], (cmd,)), 160, renderer), 'main')
-    assert 'Bash[cd /home/u/audiovis/.claude/worktrees/feat-mandala-promotion]' in row
+    assert 'Bash[cd /home/u/audiovis/.claude/worktree…]' in row
     assert '&&' not in row
-
-
-def test_agents_style_always_gathers_in_current_mode(make_view) -> None:
-    seen: dict[str, str] = {}
-
-    def fake_from_session(cls, sid, transcript, cfg, **kw):
-        seen['mode'] = cfg.command_mode
-        return RunningShellCommands()
-
-    view = make_view(
-        cfg=Config(shell_commands=ShellCommandsConfig(style='agents', command_mode='chain')),
-        now=NOW,
-        shell_from_session=fake_from_session,
-    )
-    assert view.shell_commands.count == 0
-    assert seen['mode'] == 'current'
-
 
 
 def test_thinking_subagent_shows_zero_resources_and_timer(monkeypatch: pytest.MonkeyPatch, renderer, build_view, make_sub, make_shell_command) -> None:
@@ -204,7 +194,7 @@ def test_orchestrator_waiting_on_a_running_child_shows_zero_resources_and_timer(
     parent.last_activity = ('text', 'dispatched the workers', {})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
     row = _agent_line(_lines(build_view([parent, child], ()), 160, renderer), 'orchestrator')
-    assert '✻ Waiting…' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '0:47' in row
 
@@ -215,7 +205,7 @@ def test_main_waiting_on_a_top_level_subagent_shows_zero_resources_and_timer(
 ) -> None:
     child = make_sub('worker', start_ago=63)
     row = _agent_line(_lines(build_view([child], ()), 160, renderer), 'main')
-    assert '✻ Waiting…' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '1:03' in row
 
@@ -224,10 +214,10 @@ def test_parent_running_a_command_is_not_waiting(monkeypatch: pytest.MonkeyPatch
     parent = make_sub('orchestrator', commands=(('cargo build', 95),))
     parent.last_activity = ('tool_use', 'Bash', {'command': 'cargo build'})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
-    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),), command_mode='current')
+    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),))
     row = _agent_line(_lines(view, 160, renderer), 'orchestrator')
     assert 'Bash[cargo build]' in row
-    assert '✻ Waiting…' not in row
+    assert 'waiting' not in row
 
 
 def test_running_agent_with_no_live_command_falls_back_to_thinking(monkeypatch: pytest.MonkeyPatch, renderer, build_view, make_sub) -> None:
@@ -238,7 +228,7 @@ def test_running_agent_with_no_live_command_falls_back_to_thinking(monkeypatch: 
     sub.last_activity = ('tool_use', 'Bash', {'command': 'cargo test'})
     lines = _lines(build_view([sub]), 160, renderer)
     row = _agent_line(lines, 'worker-a')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert '0%' in row and '0M' in row
     assert re.search(r'0:0[1-3]', row)
 
@@ -298,7 +288,7 @@ def test_thinking_is_not_masked_by_an_owned_background_bash_process(
     sub = make_sub('worker-a', commands=(('cargo build', 95),), thinking_s=27)
     cmds = (make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024),)
     row = _agent_line(_lines(build_view([sub], cmds), 160, renderer), 'worker-a')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     # The process still drives the resource columns.
     assert '12%' in row and '100M' in row
@@ -376,7 +366,7 @@ def test_main_thinking_is_not_masked_by_an_owned_background_bash_process(
     )
     cmds = (make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024),)
     row = _agent_line(_lines(build_view([], cmds, activity=activity), 160, renderer), 'main')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     # The owned process still drives the resource columns (and their timers).
     assert '12%' in row and '100M' in row and '1:35' in row

@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.10.0'
+VERSION    = '0.11.0'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -113,6 +113,14 @@ def projects_dir() -> Path:
 
 def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
+
+
+# Default auto-compact window (tokens) per model context-window size. The host
+# payload does not carry it. Sizes absent here default to the full window.
+AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
+    1_000_000: 400_000,
+}
+AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 
 MIN_WIDTH    = 40
@@ -372,7 +380,7 @@ GLYPH_PLUGINS       = '\uf1e6' # nf-fa-plug         (plugins label)
 GLYPH_HELPER        = '\uf4cd' # nf-mdi-star_circle (5h rate-limit helper)
 ICON_TOK_RATE       = '\U000f18a7'  # nf-md gauge         (t/m rate label)
 GLYPH_MODEL         = '\U000f08b9' # nf-md-monitor-dashboard
-GLYPH_THINKING      = '\U000f1a53' # nf-md-brain
+GLYPH_THINKING      = '\U000f09d1' # nf-md-brain
 GLYPH_LINES_READ    = '\uf441'  # nf-oct-eye
 GLYPH_LINES_CHANGED = '\uf448'  # nf-oct-pencil
 GLYPH_TASKS         = '\U000f08a8'  # nf-md-clipboard-check-outline (Task Row marker)
@@ -384,6 +392,9 @@ GLYPH_TRASH         = '\U000f0a7a' # nf-md-trash_can     (git deleted count)
 GLYPH_RENAMED       = '\U000f1031' # nf-md-file_move     (git renamed count)
 GLYPH_CONTINUATION  = '└'  # U+2514 BOX DRAWINGS LIGHT UP AND RIGHT
 GLYPH_REPLYING      = '\U000f0189'  # nf-md-message  (replying state)
+GLYPH_WAITING       = '\U000f04b2'  # nf-md-sleep (waiting state)
+GLYPH_TOOL          = '\U000f05b7'  # nf-md-wrench     (tool-call state)
+GLYPH_MCP           = '\U000f109b'  # nf-md-api        (MCP tool-call state)
 GLYPH_HOURGLASS     = '\uf253' # nf-fa-hourglass_half (subagent context size)
 GLYPH_PIE           = '\uf200' # nf-fa-pie_chart     (subagent session share)
 GLYPH_CONFIG_WARN   = '\u26a0' # U+26A0 WARNING SIGN (config-error row marker)
@@ -466,7 +477,6 @@ LABEL_ABBREVIATIONS: dict[str, str] = {
 # maps to exactly ONE ASCII char so visible width \u2014 and therefore the
 # hand-tuned border/elbow column math \u2014 is preserved.
 ASCII_GLYPHS: dict[str, str] = {
-    '✻':                '*',  # agent thinking/waiting status marker
     ICON_COST:          '$',
     ICON_TOK_RATE:      '~',
     GLYPH_MODEL:        '@',
@@ -487,6 +497,9 @@ ASCII_GLYPHS: dict[str, str] = {
     GLYPH_TRASH:        '-',
     GLYPH_RENAMED:      '>',
     GLYPH_REPLYING:     ':',
+    GLYPH_WAITING:      '.',
+    GLYPH_TOOL:         '>',
+    GLYPH_MCP:          '@',
     GLYPH_HOURGLASS:    'H',
     GLYPH_PIE:          '%',
     GLYPH_CACHE:        '~',
@@ -602,6 +615,9 @@ UNICODE_PUA: dict[str, str] = {
     GLYPH_TRASH:        '⌫',  # trash-can
     GLYPH_RENAMED:      '⇄',  # file-move
     GLYPH_REPLYING:     '»',  # message
+    GLYPH_WAITING:      '☾',  # sleep
+    GLYPH_TOOL:         '⌥',  # wrench
+    GLYPH_MCP:          '⇌',  # api
     GLYPH_HOURGLASS:    '⧖',  # hourglass
     GLYPH_PIE:          '◕',  # pie-chart
     GLYPH_CACHE:        '↻',  # cache
@@ -668,19 +684,24 @@ SUBAGENT_DISPLAY_CAP      = 6
 
 # Spaces before the shell commands list content; border_line adds one more,
 # so rows start 2 columns in, like the subagent rows.
+SHELL_CPU_WARN_PERCENT = 80.0    # agent CPU column turns to the warning colour at or above this
+SHELL_MEMORY_WARN_MB   = 1024.0  # agent memory column turns to the warning colour at or above this
 SHELL_LIST_INDENT = 1
 SHELL_COL_GAP     = 2  # spaces between the command column and each number column
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
 SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
 
-AGENT_THINKING_TEXT = '✻ Thinking…'
-AGENT_WAITING_TEXT  = '✻ Waiting…'
+# Max visible columns of any variable activity text (tool arg, reply line,
+# Bash command) before it is cut and suffixed with an ellipsis.
+ACTIVITY_TEXT_CAP = 36
 
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort
 # entirely, independent of the display-cap eviction below (see
-# layout.select_visible_cohort).
-SUBAGENT_RETENTION_SECONDS = 120
+# layout.select_visible_cohort). This is the default for
+# ``[agents] finished_display_seconds``, which drives the info layer's cohort
+# horizons as well.
+SUBAGENT_RETENTION_SECONDS = 30
 
 # Tree-single rows: the description/activity text columns are now the
 # ELASTIC side of the layout — they truncate first as the terminal narrows,

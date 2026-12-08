@@ -1,5 +1,6 @@
 """Per-subagent resource columns: ownership matching, shell section split, row display."""
 import json
+import os
 import time
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import pytest
 import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import iso_ts, strip_ansi
-from yas.config import AgentsConfig, Config, ResourceUsageConfig, ShellCommandsConfig
+from yas.config import AgentsConfig, Config, ResourceUsageConfig
 from yas.constants import CLR_WARN, SHELL_COL_GAP
 from yas.info import SessionView
 from yas.info.bash_inflight import fold_line, inflight
@@ -159,11 +160,10 @@ def make_sub(make_subagent):
 def build_view(make_view):
     def make(
         subs, cmds, *, labels: bool = False,
-        agents: AgentsConfig | None = None, shell: ShellCommandsConfig | None = None,
+        agents: AgentsConfig | None = None,
     ) -> SessionView:
         cfg = Config(
             labels=labels,
-            shell_commands=shell or ShellCommandsConfig(style='list', position='below'),
             agents=agents or AgentsConfig(),
         )
         return make_view(cfg=cfg, subs=subs, commands=tuple(cmds), now=NOW)
@@ -204,38 +204,251 @@ def test_shell_section_hidden_when_all_processes_are_owned(build_view, make_sub,
     assert view.shell_commands.count == 0
 
 
-def test_disabled_resource_usage_keeps_processes_in_shell_section(owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(enabled=False))
-    view = owned_view(agents=agents)
-    assert view.shell_commands.count == 2
-    assert view.subagent_usage == {}
-
-
 def test_disabled_resource_usage_keeps_the_running_bash_call_on_the_agent_row(renderer, owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(enabled=False))
+    agents = AgentsConfig(resource_usage=ResourceUsageConfig(cpu='disabled', memory='disabled', elapsed='disabled'))
     rows = _agent_rows(_build(owned_view(agents=agents), 200, renderer))
     own = next(r for r in rows if 'a1' in r)
     assert 'Bash[' in own
-    assert '(thinking)' not in own
+    assert 'thinking' not in own
 
 
-def test_disabled_shell_commands_keeps_the_running_bash_call_on_the_agent_row(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(enabled=False, style='list', position='below')
-    rows = _agent_rows(_build(owned_view(shell=shell), 200, renderer))
-    own = next(r for r in rows if 'a1' in r)
-    assert 'Bash[' in own
-    assert '(thinking)' not in own
+# ---- background shells that outlive the agent's turn -----------------------
+
+SESSION = 'sess'
+PROJECT = '/home/u/p'
 
 
-def test_finished_agent_with_a_stale_background_call_retires(make_subagent) -> None:
-    # A background Bash call stays in `bash_inflight` forever, so it must not
-    # pin a Done agent's row after its normal retirement horizon.
-    sub = make_subagent(
-        'worker', now=NOW, end_ts=NOW - 1000, mtime_ago=1000,
-        bash_inflight=(('sleep 99999', NOW - 2000),),
-    )
-    cohort = subagents_mod.RunningSubagents(subagents=[sub])
-    assert cohort.visible(NOW, None) == []
+def _bg_result(tid: str, task_id: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'user', 'timestamp': iso_ts(ts),
+        'message': {'content': [{'type': 'tool_result', 'tool_use_id': tid, 'content': f'moved to the background (ID: {task_id})'}]},
+        'toolUseResult': {'backgroundTaskId': task_id, 'backgroundOutputPath': f'/tmp/{task_id}.output'},
+    })
+
+
+def _shell_notice(tid: str, task_id: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'attachment', 'timestamp': iso_ts(ts),
+        'attachment': {'type': 'queued_command', 'prompt': (
+            f'<task-notification><task-id>{task_id}</task-id><tool-use-id>{tid}</tool-use-id>'
+            '<status>completed</status><summary>Background command finished</summary></task-notification>'
+        )},
+    })
+
+
+def _agent_notice(task_id: str, status: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': iso_ts(ts),
+        'content': f'<task-notification><task-id>{task_id}</task-id><status>{status}</status><summary>s</summary></task-notification>',
+    })
+
+
+class _Session:
+    'A temp session with agent transcripts and top-level agent notifications.'
+
+    def __init__(self, home: Path) -> None:
+        self.dir = home / '.claude' / 'projects' / '-home-u-p'
+        self.sdir = self.dir / SESSION / 'subagents'
+        self.sdir.mkdir(parents=True)
+        self.notices: list[str] = []
+
+    def agent(self, name: str, lines: list[str], mtime: float, parent: str = '') -> None:
+        meta = {'agentType': 'general-purpose', 'description': name}
+        if parent:
+            meta['parentAgentId'] = parent
+        (self.sdir / f'agent-{name}.meta.json').write_text(json.dumps(meta))
+        path = self.sdir / f'agent-{name}.jsonl'
+        path.write_text('\n'.join(lines) + '\n')
+        os.utime(path, (mtime, mtime))
+
+    def notify(self, name: str, status: str, ts: float) -> None:
+        self.notices.append(_agent_notice(name, status, ts))
+        (self.dir / f'{SESSION}.jsonl').write_text('\n'.join(self.notices) + '\n')
+
+    def scan(self, now: float):
+        return subagents_mod.RunningSubagents.from_session(SESSION, PROJECT, now=now)
+
+
+def _by_name(cohort, name: str):
+    return next(s for s in cohort.subagents if s.agent_id == f'agent-{name}')
+
+
+def _shell_lines(now: float, *, notice: bool) -> list[str]:
+    lines = [_use('tb', 'sleep 99999', now - 100, bg=True), _bg_result('tb', 'b7k81xf43', now - 99)]
+    if notice:
+        lines.append(_shell_notice('tb', 'b7k81xf43', now - 20))
+    return lines
+
+
+def test_shell_completion_notice_removes_the_background_call() -> None:
+    plain = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51))
+    done = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), _shell_notice('t1', 'b1', 60))
+    assert [c for c, _ in plain] == ['sleep 5']
+    assert done == ()
+
+
+def test_shell_notice_for_another_task_keeps_the_call() -> None:
+    calls = _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), _shell_notice('t2', 'b2', 60))
+    assert len(calls) == 1
+
+
+def test_shell_notice_matches_by_task_id_when_the_tool_use_id_differs() -> None:
+    notice = _shell_notice('other', 'b1', 60)
+    assert _flight(_use('t1', 'sleep 5', 50, bg=True), _bg_result('t1', 'b1', 51), notice) == ()
+
+
+def test_completed_agent_with_an_unresolved_shell_is_waiting(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=False), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.end_ts, sub.waiting) == ('running', 0.0, True)
+    assert cohort.with_activity(now).subagents[0].last_activity[0] == 'waiting'
+
+
+def test_completed_agent_whose_shell_finished_is_finished_and_lingers(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=True), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+    assert sub.end_ts > 0
+    assert cohort.visible(now, None) == [sub]
+    assert cohort.visible(now + 31, None) == []
+
+
+def _plain_result(tid: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'user', 'timestamp': iso_ts(ts),
+        'message': {'content': [{'type': 'tool_result', 'tool_use_id': tid, 'content': 'ok'}]},
+        'toolUseResult': {'stdout': 'ok', 'stderr': ''},
+    })
+
+
+def _blob(tid: str, command: str, ts: float) -> str:
+    'An api-request-blob record repeating an earlier assistant tool_use.'
+    return json.dumps({
+        'type': 'api-request-blob', 'timestamp': iso_ts(ts),
+        'message': {'id': f'm-{tid}', 'content': [{
+            'type': 'tool_use', 'id': tid, 'name': 'Bash', 'input': {'command': command},
+        }]},
+    })
+
+
+def _stop(name: str, key: str, target: str, ts: float) -> str:
+    return json.dumps({
+        'type': 'assistant', 'timestamp': iso_ts(ts),
+        'message': {'id': f'm-stop-{target}', 'content': [{
+            'type': 'tool_use', 'id': f'stop-{target}', 'name': name, 'input': {key: target},
+        }]},
+    })
+
+
+def _timeout_lines(now: float) -> list[str]:
+    'A foreground call moved to the background after a timeout: no run_in_background flag.'
+    return [_use('tt', 'make slow', now - 300), _bg_result('tt', 'b3h4ds94t', now - 120), _blob('tt', 'make slow', now - 119)]
+
+
+def test_blob_after_a_result_does_not_resurrect_a_finished_call() -> None:
+    calls = _flight(_use('t1', 'ls', 50), _plain_result('t1', 51), _blob('t1', 'ls', 52))
+    assert calls == ()
+
+
+def test_timeout_moved_shell_stays_in_flight_until_its_notice() -> None:
+    lines = [_use('tt', 'make slow', 50), _bg_result('tt', 'b3h4ds94t', 51), _blob('tt', 'make slow', 52)]
+    assert [c for c, _ in _flight(*lines)] == ['make slow']
+    assert _flight(*lines, _shell_notice('other', 'b3h4ds94t', 60)) == ()
+
+
+@pytest.mark.parametrize(('tool', 'key'), (('TaskStop', 'task_id'), ('KillShell', 'shell_id')))
+def test_stop_tool_clears_the_background_call(tool: str, key: str) -> None:
+    lines = [_use('tt', 'make slow', 50), _bg_result('tt', 'b1', 51)]
+    assert _flight(*lines, _stop(tool, key, 'b1', 60)) == ()
+    assert len(_flight(*lines, _stop(tool, key, 'b2', 60))) == 1
+
+
+def test_background_call_outlasts_non_background_calls_when_truncated() -> None:
+    state: dict = {}
+    fold_line(state, _use('bg', 'sleep 9', 1, bg=True))
+    for n in range(60):
+        fold_line(state, _use(f'f{n}', f'echo {n}', 2 + n))
+    assert 'bg' in state and len(state) == 50
+
+
+def test_timeout_moved_shell_makes_a_finished_agent_waiting_then_finished(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _timeout_lines(now), mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('running', True)
+    s.agent('a1', [*_timeout_lines(now), _shell_notice('tt', 'b3h4ds94t', now - 20)], mtime=now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+
+
+def test_task_stop_makes_the_waiting_agent_finished(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', [*_timeout_lines(now), _stop('TaskStop', 'task_id', 'b3h4ds94t', now - 5)], mtime=now - 5)
+    s.notify('a1', 'completed', now - 5)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+
+
+def test_finished_agent_with_only_stale_foreground_calls_is_not_revived(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    lines = [_use('t1', 'ls', now - 100), _plain_result('t1', now - 99), _blob('t1', 'ls', now - 98)]
+    s.agent('a1', lines, mtime=now - 12)
+    s.notify('a1', 'completed', now - 12)
+    sub = _by_name(s.scan(now), 'a1')
+    assert (sub.status, sub.waiting, sub.bash_inflight) == ('completed', False, ())
+
+
+def test_finished_orchestrator_stays_visible_and_finished_above_a_waiting_worker(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('orch', [_use('tx', 'true', now - 200), _plain_result('tx', now - 199)], mtime=now - 100)
+    s.agent('work', _shell_lines(now, notice=False), mtime=now - 100, parent='orch')
+    s.notify('orch', 'completed', now - 100)
+    s.notify('work', 'completed', now - 100)
+    cohort = s.scan(now)
+    orch, work = _by_name(cohort, 'orch'), _by_name(cohort, 'work')
+    assert (orch.status, orch.waiting) == ('completed', False)
+    assert (work.status, work.waiting) == ('running', True)
+    acts = {x.agent_id: x.last_activity[0] for x in cohort.with_activity(now).subagents}
+    assert acts['agent-work'] == 'waiting' and acts['agent-orch'] != 'waiting'
+    assert {x.agent_id for x in cohort.visible(now, None, linger_seconds=30)} == {'agent-orch', 'agent-work'}
+    assert {x.agent_id for x in cohort.visible(now, now - 1000, linger_seconds=30)} == {'agent-orch', 'agent-work'}
+
+
+def test_abandoned_horizon_still_retires_an_unresolved_shell(tmp_home: Path) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    old = now - 2000
+    s.agent('a1', [_use('tb', 'sleep 99999', old - 100, bg=True), _bg_result('tb', 'b1', old - 99)], mtime=old)
+    s.notify('a1', 'completed', old)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == ('completed', False)
+    assert cohort.visible(now, None) == []
+
+
+@pytest.mark.parametrize('status', ('killed', 'failed', 'stopped'))
+def test_non_completed_terminal_status_with_a_shell_still_retires(tmp_home: Path, status: str) -> None:
+    now = time.time()
+    s = _Session(tmp_home)
+    s.agent('a1', _shell_lines(now, notice=False), mtime=now - 40)
+    s.notify('a1', status, now - 40)
+    cohort = s.scan(now)
+    sub = _by_name(cohort, 'a1')
+    assert (sub.status, sub.waiting) == (status, False)
+    assert cohort.visible(now, None) == []
 
 
 def test_finished_subagent_does_not_own_processes(build_view, make_sub, make_shell_command) -> None:
@@ -292,8 +505,8 @@ def test_columns_align_across_rows(width: int, renderer, build_view, make_sub, m
         assert rows[0].index('3%') < rows[0].index('Bash[')
         assert rows[1].index('250%') < rows[1].index('Bash[')
     else:
-        assert rows[0].index('Bash[') < rows[0].index('3%')
-        assert rows[1].index('Bash[') < rows[1].index('250%')
+        assert rows[0].rstrip().endswith('1:39')
+        assert rows[1].rstrip().endswith('1:06:30')
 
 
 @pytest.mark.parametrize('width', (80, 140, 200))
@@ -302,10 +515,11 @@ def test_all_content_rows_keep_the_same_visible_width(width: int, renderer, owne
     assert len(_block_widths(spec)) == 1
 
 
-def test_warn_colour_uses_shell_thresholds(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(cpu=ShellCommandsConfig().cpu._replace(warn_percent=10.0))
-    own = next(c for c in _contents(_build(owned_view(shell=shell), 140, renderer)) if 'a1' in strip_ansi(c))
-    assert f'{CLR_WARN}12%' in own
+def test_warn_colour_uses_shell_thresholds(renderer, build_view, make_sub, make_shell_command) -> None:
+    sub = make_sub('a1', [('sleep 30', NOW - 21)])
+    cmd = make_shell_command('sleep 30', elapsed=20, cpu=90.0, rss_kb=100 * 1024)
+    own = next(c for c in _contents(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in strip_ansi(c))
+    assert f'{CLR_WARN}90%' in own
 
 
 def test_labels_are_painted_over_the_columns(renderer, owned_view) -> None:
@@ -318,11 +532,11 @@ def test_labels_are_painted_over_the_columns(renderer, owned_view) -> None:
     # (border column - 3 is the content offset)
     assert data[cols['time'] - 3 + len('time') - 1] == '0'
     assert data[cols['cpu'] - 3 + len('cpu') - 1] == '%'
-    assert cols['cpu'] < cols['mem'] < cols['time'] < cols['log']
+    assert cols['agent'] < cols['cpu'] < cols['mem'] < cols['time']
 
 
 def test_disabled_columns_are_omitted_with_their_labels(renderer, owned_view) -> None:
-    agents = AgentsConfig(resource_usage=ResourceUsageConfig(memory=False, elapsed=False))
+    agents = AgentsConfig(resource_usage=ResourceUsageConfig(memory='disabled', elapsed='disabled'))
     spec = _build(owned_view(labels=True, agents=agents), 200, renderer)
     names = set(next(dict(row.labels) for row in spec.rows if any(n == 'cpu' for n, _ in row.labels)))
     assert {'agent', 'cpu'} <= names
@@ -341,10 +555,7 @@ def test_command_mode_current_rewrites_subagent_activity(renderer, build_view, m
         rss_kb=100 * 1024,
         display_command='cargo test --test all generator::',
     )
-    shell = ShellCommandsConfig(
-        style='list', position='below', command_mode='current',
-    )
-    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd], shell=shell), 140, renderer)) if 'a1' in r)
+    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in r)
     assert 'Bash[cargo test --test all generator::]' in row
     assert 'gate.sh make test' not in row
     assert '12%' in row and '100M' in row
@@ -359,8 +570,7 @@ def test_default_rows_prefer_the_live_child_even_with_command_mode_chain(
     chain = 'gate.sh make test | tail -4'
     sub = make_sub('a1', [(chain, NOW - 21)])
     cmd = make_shell_command(chain, elapsed=20, cpu=12.0, live_command='make test')
-    shell = ShellCommandsConfig(style='list', position='below', command_mode='chain')
-    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd], shell=shell), 140, renderer)) if 'a1' in r)
+    row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 140, renderer)) if 'a1' in r)
     assert 'Bash[make test]' in row
     assert 'gate.sh make test' not in row
     assert '12%' in row
@@ -395,7 +605,7 @@ def test_thinking_is_not_masked_by_an_owned_background_bash_process(
     sub.last_activity_ts = NOW - 27
     cmd = make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024)
     row = next(r for r in _agent_rows(_build(build_view([sub], [cmd]), 200, renderer)) if 'a1' in r)
-    assert '(thinking)' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     assert '12%' in row and '100M' in row
 
@@ -415,7 +625,7 @@ def test_waiting_parent_row_shows_waiting_and_zero_resources(renderer, build_vie
     child.first_timestamp = NOW - 47
     child.run_start_ts = NOW - 47
     row = next(r for r in _agent_rows(_build(build_view([parent, child], []), 140, renderer)) if 'a1' in r)
-    assert '(waiting)' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '0:47' in row
 
@@ -429,14 +639,14 @@ def test_parent_running_a_command_is_not_marked_waiting(renderer, build_view, ma
     view = build_view([parent, child], [make_shell_command('sleep 30', elapsed=20)])
     assert 'waiting' not in view.subagents.subagents[0].last_activity[0]
     row = next(r for r in _agent_rows(_build(view, 140, renderer)) if 'a1' in r)
-    assert '(waiting)' not in row
+    assert 'waiting' not in row
 
 
 def test_no_columns_reserved_without_an_owned_process(renderer, build_view, make_sub, make_shell_command) -> None:
     rows = _agent_rows(_build(build_view([make_sub('a1'), make_sub('a2')], [make_shell_command('make demo')]), 140, renderer))
     # With no live process the rows are processing/thinking: they get the
     # thinking activity and the zero-resource columns, not a stale Bash label.
-    assert all('(thinking)' in r for r in rows)
+    assert all('thinking' in r for r in rows)
     assert all('0%' in r and '0M' in r for r in rows)
 
 
@@ -450,14 +660,13 @@ def test_activity_column_truncates_to_make_room(renderer, build_view, make_sub, 
     assert rows[0].index('0:20') < rows[0].index('Bash[')
 
 
-def test_side_section_is_balanced_and_keeps_owned_columns(renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(style='list', position='right')
-    view = owned_view(labels=True, shell=shell)
+def test_regular_section_keeps_owned_columns_and_drops_the_shell_block(renderer, owned_view) -> None:
+    view = owned_view(labels=True)
     spec = _build(view, 200, renderer)
     assert len(_block_widths(spec)) == 1
     plain = [strip_ansi(c) for c in _contents(spec)]
-    assert any('a1' in p and '12%' in p and '│' in p for p in plain)
-    assert any('shell commands (1)' in p or 'make demo' in p for p in plain)
+    assert any('a1' in p and '12%' in p for p in plain)
+    assert not any('shell commands' in p for p in plain)
 
 
 def test_columns_omitted_when_the_row_would_fall_below_its_minimum(renderer, owned_view) -> None:
@@ -469,20 +678,11 @@ def test_columns_omitted_when_the_row_would_fall_below_its_minimum(renderer, own
 def test_plan_gap_matches_shell_section(renderer) -> None:
     plan = renderer.agent_usage_plan(
         {'a1': AgentUsage(cpu_percent=12.0, rss_kb=100 * 1024, elapsed_s=20)},
-        ShellCommandsConfig(), ResourceUsageConfig(), labelled=False,
+        ResourceUsageConfig(), labelled=False,
     )
     assert plan is not None
     assert plan.width == SHELL_COL_GAP + _visible_width(strip_ansi(plan.cells['a1']))
     assert strip_ansi(plan.cells['a1']) == '12%  100M  0:20'
-
-
-@pytest.mark.parametrize('width', (80, 140, 200))
-def test_badge_sits_right_of_the_columns_on_the_first_row(width: int, renderer, owned_view) -> None:
-    shell = ShellCommandsConfig(style='badge', position='right')
-    spec = _build(owned_view(shell=shell), width, renderer)
-    own = next(strip_ansi(c) for c in _contents(spec) if 'a1' in strip_ansi(c))
-    assert own.index('12%') < own.index('\uf120')
-    assert len(_block_widths(spec)) == 1
 
 
 def test_main_inflight_reads_the_main_transcript(tmp_path: Path) -> None:

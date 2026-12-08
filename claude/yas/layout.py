@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import copy
 import time
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
-from yas.config import Config, ShellCommandsConfig
+from yas.config import Config
 from yas.constants import (
     _ANSI_RE,
-    AGENT_THINKING_TEXT,
-    AGENT_WAITING_TEXT,
     BOX_H,
     BOX_H_DASH4,
     BOX_V,
     BOX_V_DASH4,
     SHELL_COL_GAP,
-    SHELL_LIST_INDENT,
     CLR_WARN,
     CLR_WHITE_BRT,
     DEFAULT_SOFT_LIMIT,
@@ -25,20 +22,15 @@ from yas.constants import (
     GLYPH_HOURGLASS,
     GLYPH_RENAMED,
     GLYPH_WF_DIVIDER,
-    NARROW_SIDE_BY_SIDE_MIN_WIDTH,
-    PLAN_ONELINE_MIN_W,
     PLUGINS_TRAILING_MAX_W,
     RESET,
     SUBAGENT_DESC_FLOOR,
-    SUBAGENT_DISPLAY_CAP,
     SUBAGENT_NAME_MAX,
     SUBAGENT_ONELINE_MIN_W,
     SUBAGENT_RETENTION_SECONDS,
     SUBAGENT_STATS_ACTIVITY_GAP,
     subagent_is_terminal,
     subagent_status,
-    SUBAGENT_TREE_PLAN_PAD,
-    SUBAGENT_TREE_PLAN_WIDTH,
     TOKENS_COST_MIN_WIDTH,
     TOPROW_JUSTIFY_OUTER_CAP,
     TOOL_COUNTS_LABEL,
@@ -51,21 +43,19 @@ from yas.constants import (
 from yas.info import SessionView, _fmt_elapsed_clock
 from yas.info.shell_commands import MAIN_AGENT_ID, AgentUsage
 from yas.info.subagents import (
-    BASH_TOOL_NAMES,
     RunningSubagent,
     cap_tree_groups,
     read_last_prompt_ts,
     tree_order_full,
 )
 from yas.render.metrics import (
-    subagent_cluster_field_offsets,
     subagent_cluster_width,
     subagent_dur_str,
     subagent_type_label,
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer, UsagePlan
+from yas.renderer import Renderer, UsagePlan, agent_status_text
 from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, fmt_tok_fixed
 from yas.tokens import TickRecord
 
@@ -238,16 +228,23 @@ def zip_columns(
     return rows
 
 
+def subagent_cap(view: SessionView) -> int:
+    """Subagent rows allowed below main: `[agents] tree_max_height` counts the
+    main row, which every agent section renders first."""
+    return max(1, view.cfg.agents.tree_max_height - 1)
+
+
 def select_visible_cohort(
     visible_subs: list[RunningSubagent],
     cap: int,
     *,
     now: float | None = None,
+    retention: float = SUBAGENT_RETENTION_SECONDS,
 ) -> list[RunningSubagent]:
     """Apply retention, cascade-clear, then the display cap to a raw cohort.
 
     Retention: a terminal (non-running) row drops outright once
-    ``SUBAGENT_RETENTION_SECONDS`` have passed since its ``end_ts`` — a
+    ``retention`` seconds have passed since its ``end_ts`` — a
     maximum, not a guarantee; the cap below can still evict it sooner.
 
     Cascade clear: once a parent reaches any terminal status, every
@@ -269,7 +266,7 @@ def select_visible_cohort(
     visible_subs = [
         sub for sub in visible_subs
         if not subagent_is_terminal(subagent_status(sub))
-        or now - sub.end_ts <= SUBAGENT_RETENTION_SECONDS
+        or now - sub.end_ts <= retention
     ]
 
     by_id: dict[str, RunningSubagent] = {}
@@ -386,12 +383,28 @@ def tree_desc_content_width(cells: list[tuple[RunningSubagent, str, int]]) -> in
     return max((_visible_width(sub.description or '') for sub, _, _ in cells), default=0)
 
 
+def tree_duration_width(cells: list[tuple[RunningSubagent, str, int]]) -> int:
+    """Widest duration string across a tree cohort's visible rows.
+
+    `subagent_dur_str` is not fixed-width: it rolls from ``M:SS`` to
+    ``H:MM:SS`` at one hour, so a long-running agent's timer is two columns
+    wider than a fresh child's. Rendering each row's duration at its own
+    width pushes that row's elbow/name (and every column after it) two
+    columns right, which is exactly the ragged tree the cohort-wide value
+    prevents. `subagent_row` right-justifies every row's duration to this
+    measured width.
+    """
+    now = time.time()
+    return max((_visible_width(subagent_dur_str(sub, now)) for sub, _, _ in cells), default=0)
+
+
 def tree_columns(
     cells: list[tuple[RunningSubagent, str, int]],
     width: int,
     *,
     cluster_full_w: int = 0,
     model_w: int = 0,
+    dur_w: int = 0,
 ) -> tuple[int, int, int]:
     """Compute the (desc_col, stats_col, activity_col) anchors for tree-single rows.
 
@@ -420,6 +433,10 @@ def tree_columns(
     accounted for; past that, the description is held at its floor and the
     cluster starts shedding fields instead (see the "anchored" branch of
     `Renderer.subagent_row`).
+
+    ``dur_w`` is the cohort-wide duration-field width (see
+    `tree_duration_width`); when supplied, every row's front field is measured
+    at that width, matching the right-justified timer `subagent_row` paints.
     """
     now      = time.time()
     desc_col = 0
@@ -437,10 +454,10 @@ def tree_columns(
         # field after the name, where X is the run-state marker/separator
         # glyph (0 when model_w is 0, e.g. an empty cohort) — keep all of it
         # in lockstep with `subagent_row`'s own front_w formula.
-        dur_w      = _visible_width(subagent_dur_str(sub, now))
+        row_dur_w  = dur_w or _visible_width(subagent_dur_str(sub, now))
         model_gap  = 3 if model_w else 0  # ' X ' marker/separator ahead of the model field
         name_w     = min(_visible_width(subagent_type_label(sub)), SUBAGENT_NAME_MAX)
-        front_w    = dur_w + 1 + name_w + model_gap + model_w  # dur + ' ' + type + marker + model
+        front_w    = row_dur_w + 1 + name_w + model_gap + model_w  # dur + ' ' + type + marker + model
         desc_col   = max(desc_col, prefix_w + front_w + 1)  # +1: leading space of ' · '
 
     # Everything after `desc_col + 3` (the ' · ' before the description) is up
@@ -512,7 +529,18 @@ def tree_model_width(cells: list[tuple[RunningSubagent, str, int]]) -> int:
     return max((_visible_width(model_display(sub.model)) for sub, _, _ in cells), default=0)
 
 
-def tree_lines_width(cells: list[tuple[RunningSubagent, str, int]], per_agent: dict[str, tuple[int, int]]) -> int:
+def lines_for(view: SessionView, sub: RunningSubagent) -> tuple[int, int] | None:
+    """Self-scoped read/changed pair for one row, main thread included."""
+    if sub.agent_id == MAIN_AGENT_ID:
+        return view.tool_counts.main_lines
+    return view.tool_counts.per_agent.get(sub.jsonl_path)
+
+
+def tree_lines_width(
+    cells: list[tuple[RunningSubagent, str, int]],
+    per_agent: dict[str, tuple[int, int]],
+    main_lines: tuple[int, int] = (0, 0),
+) -> int:
     """Widest `fmt_tok` string any cohort row's read/changed count needs.
 
     Passed to `Renderer.subagent_row` as `tree_lines_w` so the Lines Read/
@@ -525,7 +553,7 @@ def tree_lines_width(cells: list[tuple[RunningSubagent, str, int]], per_agent: d
     """
     widths = []
     for sub, _, _ in cells:
-        pair = per_agent.get(sub.jsonl_path)
+        pair = main_lines if sub.agent_id == MAIN_AGENT_ID else per_agent.get(sub.jsonl_path)
         if pair is None:
             continue
         read, changed = pair
@@ -633,11 +661,16 @@ def build_workflow_rows(
             left_count   = (len(agents) + 1) // 2  # ceil: left column gets the extra agent
             left_agents  = agents[:left_count]
             right_agents = agents[left_count:]
+            dur_w        = tree_duration_width([(a, '', 0) for a in agents])
             for i in range(len(left_agents)):
-                left_raw = r.subagent_row(left_agents[i], half_w, twoline=True, session_inout=0)
+                left_raw = r.subagent_row(
+                    left_agents[i], half_w, twoline=True, session_inout=0, tree_dur_w=dur_w,
+                )
                 left_lines = [f'{ln}{" " * max(0, half_w - _visible_width(ln))}' for ln in left_raw.split('\n')]
                 if i < len(right_agents):
-                    right_raw = r.subagent_row(right_agents[i], half_w, twoline=True, session_inout=0)
+                    right_raw = r.subagent_row(
+                        right_agents[i], half_w, twoline=True, session_inout=0, tree_dur_w=dur_w,
+                    )
                     right_lines = [f'{ln}{" " * max(0, half_w - _visible_width(ln))}' for ln in right_raw.split('\n')]
                 else:
                     right_lines = [' ' * half_w] * len(left_lines)
@@ -654,8 +687,11 @@ def build_workflow_rows(
         if per_agent:
             agents        = run.agents[-WORKFLOW_AGENT_CAP:]  # most recent, chronological (first_timestamp asc)
             hidden_agents = run.agent_count - len(agents)
+            dur_w = tree_duration_width([(a, '', 0) for a in agents])
             for sub in agents:
-                for line in r.subagent_row(sub, inner, twoline=width > 100, session_inout=0).split('\n'):
+                for line in r.subagent_row(
+                    sub, inner, twoline=width > 100, session_inout=0, tree_dur_w=dur_w,
+                ).split('\n'):
                     out.append(RowSpec('content', content=line))
         out.append(RowSpec('content', content=r.workflow_summary(run, inner, hidden_agents=hidden_agents, show_icons=view.cfg.show_icons)))
     if hidden_runs > 0:
@@ -667,172 +703,6 @@ def build_workflow_rows(
 # malformed command entry must not take the statusline down. Anything else is
 # a real bug and should surface instead of silently emptying the section.
 _SHELL_LAYOUT_ERRORS = (OSError, ValueError, KeyError, TypeError)
-
-SHELL_BADGE_GAP = 3
-SHELL_SIDE_GAP  = 3  # ' │ ' between the subagent and shell commands sections
-SHELL_CLOSED_MIN_RIGHT = 60  # empty columns needed right of a closing divider, else the list is left open
-SHELL_NO_SUB_CMD_FACTOR = 2  # with no subagents the command column may reach this multiple of max_command_width
-SHELL_PROBE_W   = 2000  # width the subagent rows are rendered at to measure their natural width
-
-
-def shell_badge(view: SessionView, r: Renderer) -> str:
-    'Right-end badge for the first subagent row (empty unless style is badge and position is right).'
-    cfg = view.cfg.shell_commands
-    try:
-        sc = view.shell_commands
-        if not cfg.enabled or cfg.style != 'badge' or cfg.position != 'right' or not sc:
-            return ''
-        return r.shell_commands_badge(sc, cfg)
-    except _SHELL_LAYOUT_ERRORS:
-        return ''
-
-
-def scaled_cmd_cfg(cfg: ShellCommandsConfig, factor: int) -> ShellCommandsConfig:
-    'Copy of `cfg` whose command cap is `factor` times larger (the list-with-no-subagents room).'
-    return cfg if factor == 1 else cfg._replace(max_command_width=cfg.max_command_width * factor)
-
-
-def shell_rows(view: SessionView, r: Renderer, inner: int, *, own_badge: bool, labelled: bool = False, cmd_factor: int = 1) -> list[RowSpec]:
-    """Full-width rows for the shell commands section.
-
-    A list always renders here (list + below, and list + right when no side
-    section fits); a badge renders as its own row for position below, or for
-    position right when no subagent row can host it.
-    """
-    cfg = scaled_cmd_cfg(view.cfg.shell_commands, cmd_factor)
-    try:
-        sc = view.shell_commands
-        if not cfg.enabled or not sc:
-            return []
-        if cfg.style == 'list':
-            return [RowSpec('content', content=line) for line in r.shell_commands_list(sc, cfg, inner, header=not labelled)]
-        if cfg.position == 'right' and not own_badge:
-            return []
-        badge = r.shell_commands_badge(sc, cfg)
-        pad = ' ' * max(0, inner - _visible_width(badge))
-        return [RowSpec('content', content=f'{pad}{badge}')]
-    except _SHELL_LAYOUT_ERRORS:
-        return []
-
-
-def shell_closed_rows(
-    view: SessionView, r: Renderer, width: int, fill: float, *, labelled: bool,
-) -> tuple[list[RowSpec], int, list[tuple[str, int]]] | None:
-    """Shell commands list closed off by a `│` right of the block, for a box with no subagent rows.
-
-    Returns (content rows, 1-indexed divider column, border labels) or None when the
-    list does not apply or the less than `SHELL_CLOSED_MIN_RIGHT` columns would stay empty
-    right of the divider; the caller then keeps the full-row list. The block is its
-    natural width with the command capped at `SHELL_NO_SUB_CMD_FACTOR` times
-    `max_command_width`, so the space right of the divider stays empty.
-    """
-    cfg = scaled_cmd_cfg(view.cfg.shell_commands, SHELL_NO_SUB_CMD_FACTOR)
-    inner = width - 4
-    try:
-        sc = view.shell_commands
-        if not cfg.enabled or cfg.style != 'list' or not sc:
-            return None
-        block_w = inner - SHELL_LIST_INDENT
-        lines = r.shell_commands_side(sc, cfg, max_width=block_w, header=not labelled)
-        used = SHELL_LIST_INDENT + _visible_width(lines[0])
-        if inner - used - 2 < SHELL_CLOSED_MIN_RIGHT:
-            return None
-        labels = r.shell_commands_labels(sc, cfg, 3 + SHELL_LIST_INDENT, block_w) if labelled else []
-    except _SHELL_LAYOUT_ERRORS:
-        return None
-    divider_col = 3 + used + 1
-    divider = f'{r.grad_at(divider_col - 1, width, fill=fill)}{BOX_V}{RESET}'
-    indent = ' ' * SHELL_LIST_INDENT
-    rows = [RowSpec('content', content=f'{indent}{line} {divider}{" " * (inner - used - 2)}') for line in lines]
-    return rows, divider_col, labels
-
-
-class ShellSide(NamedTuple):
-    left_w:  int        # columns left for the subagent section
-    right_w: int        # natural width of the shell commands section
-    lines:   list[str]  # shell commands section lines, each right_w wide
-    grow:    bool = False  # command column grew into free space (labels must use the same plan)
-
-
-def subagent_natural_width(probe: Callable[[int], list[str]]) -> int:
-    """Width the subagent rows need with nothing truncated.
-
-    Renders every row through `probe` at `SHELL_PROBE_W` columns, far wider than any
-    row's content, so the oneline/tree renderers lay each field out at its own
-    cohort-measured width and the activity text is not clipped. The widest row's
-    visible width, ignoring trailing padding, is the natural width.
-    """
-    return plan_content_width(probe(SHELL_PROBE_W))
-
-
-def shell_side(
-    view: SessionView, r: Renderer, inner: int, cells: list[tuple[RunningSubagent, str, int]],
-    *, labelled: bool = False, probe: Callable[[int], list[str]] | None = None, usage_w: int = 0,
-) -> ShellSide | None:
-    """Plan the list + right side section, or None when it does not apply or fit.
-
-    The subagent section gets its natural width (see `subagent_natural_width`), never
-    less than max(SUBAGENT_ONELINE_MIN_W, `oneline_right_floor`) so its row never loses
-    name or model to make room. The shell section takes the rest: its command column
-    grows to show as much of each command as fits (a short command set shrinks the
-    shell section and the subagent section takes the spare columns). When both
-    natural widths do not fit, the command stays capped at `max_command_width` and the
-    subagent section is truncated, down to its minimum; below that the list falls back
-    to rows under the subagents. `usage_w` is the width of the per-subagent resource
-    columns, added to both the minimum and the natural width of the subagent section.
-    """
-    cfg = view.cfg.shell_commands
-    try:
-        sc = view.shell_commands
-        if not cfg.enabled or cfg.style != 'list' or cfg.position != 'right' or not sc or not cells:
-            return None
-        left_min = max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(cells)) + usage_w
-        left_nat = max(left_min, subagent_natural_width(probe) + usage_w) if probe else left_min
-        capped = r.shell_commands_side(sc, cfg, header=not labelled)
-        avail = inner - SHELL_SIDE_GAP - left_nat
-        if avail >= _visible_width(capped[0]):
-            lines = r.shell_commands_side(sc, cfg, max_width=avail, header=not labelled, grow=True)
-        else:
-            lines = capped
-    except _SHELL_LAYOUT_ERRORS:
-        return None
-    right_w = _visible_width(lines[0])
-    left_w = inner - SHELL_SIDE_GAP - right_w
-    if left_w < left_min:
-        return None
-    return ShellSide(left_w=left_w, right_w=right_w, lines=lines, grow=lines is not capped)
-
-
-def shell_border_labels(view: SessionView, r: Renderer, start_col: int, max_width: int | None = None, *, grow: bool = False, cmd_factor: int = 1) -> list[tuple[str, int]]:
-    'Separator-row labels for a headerless list (title and number-column names); empty when no list applies.'
-    cfg = scaled_cmd_cfg(view.cfg.shell_commands, cmd_factor)
-    try:
-        sc = view.shell_commands
-        if not cfg.enabled or cfg.style != 'list' or not sc:
-            return []
-        return r.shell_commands_labels(sc, cfg, start_col, max_width, grow=grow)
-    except _SHELL_LAYOUT_ERRORS:
-        return []
-
-
-def shell_side_rows(side: ShellSide, left_lines: list[str], divider_col: int, width: int, fill: float, r: Renderer) -> list[RowSpec]:
-    'Content rows pairing the subagent lines with the shell commands section across a `│` at `divider_col`.'
-    divider = f'{r.grad_at(divider_col - 1, width, fill=fill)}{BOX_V}{RESET}'
-    return [RowSpec('content', content=line)
-            for line in zip_columns(left_lines, side.lines, side.left_w, side.right_w, divider)]
-
-
-def oneline_probe(
-    r: Renderer, cells: list[tuple[RunningSubagent, str, int]], row_w: int, width: int, name_w: int, model_w: int,
-) -> list[str]:
-    'Subagent rows as the narrow/medium tiers render them, at `row_w` content columns inside a `width`-column box.'
-    out: list[str] = []
-    for sub, prefix, depth in cells:
-        out.extend(r.subagent_row(sub, row_w, twoline=width > 100, session_inout=0,
-                                  stats_col=100 if width >= 125 else None,
-                                  tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                  oneline_model_w=model_w).split('\n'))
-    return out
 
 
 def usage_plan(
@@ -852,7 +722,7 @@ def usage_plan(
         ids = {sub.agent_id for sub, _, _ in cells}
         source = view.subagent_usage if usage is None else usage
         picked = {aid: u for aid, u in source.items() if aid in ids}
-        plan = r.agent_usage_plan(picked, view.cfg.shell_commands, view.cfg.agents.resource_usage, labelled=labelled)
+        plan = r.agent_usage_plan(picked, view.cfg.agents.resource_usage, labelled=labelled)
     except _SHELL_LAYOUT_ERRORS:
         return None
     return plan if plan is not None and room - plan.width >= floor else None
@@ -866,17 +736,6 @@ def attach_usage(lines: list[str], sub: RunningSubagent, plan: UsagePlan | None,
     gap = ' ' * SHELL_COL_GAP
     own = plan.cells.get(sub.agent_id, plan.blank)
     return [f'{_fit_column(line, body)}{gap}{own if i == 0 else plan.blank}' for i, line in enumerate(lines)]
-
-
-def badge_width(badge: str) -> int:
-    'Columns a badge takes from the first subagent row (segment plus gap).'
-    return _visible_width(badge) + SHELL_BADGE_GAP if badge else 0
-
-
-def attach_badge(line: str, badge: str, inner: int) -> str:
-    'Pad `line` and append `badge` flush to the right edge of an `inner`-wide row.'
-    gap = max(1, inner - _visible_width(line) - _visible_width(badge))
-    return f'{line}{" " * gap}{badge}'
 
 
 def attach_labels(
@@ -898,55 +757,33 @@ def attach_labels(
         rows.append(RowSpec(kind, ups=ups, labels=labels))
 
 
-def agents_mode(view: SessionView) -> bool:
-    'True when `[shell_commands] style = "agents"` is active.'
-    cfg = view.cfg.shell_commands
-    return bool(cfg.enabled and cfg.style == 'agents')
-
-
-def agent_activity_text(usage: AgentUsage | None, kind: str = '') -> str:
-    'Description text for an agents-style row, keyed first by its activity kind.'
-    if kind == 'thinking':
-        return AGENT_THINKING_TEXT
-    if kind == 'waiting':
-        return AGENT_WAITING_TEXT
-    if usage is None:
-        return ''
-    if usage.command:
-        extra = usage.command_count - 1
-        return f'Bash[{usage.command}]' + (f' +{extra}' if extra > 0 else '')
-    if usage.waiting:
-        return AGENT_WAITING_TEXT
-    if usage.thinking:
-        return AGENT_THINKING_TEXT
-    return ''
-
-
 def _activity_row(sub: RunningSubagent, usage: AgentUsage | None) -> RunningSubagent:
-    """Copy of `sub` with its current activity moved into the description slot.
+    """Copy of `sub` with its status text set in `log_text` (the log column).
 
     `with_activity` has already rewritten `last_activity` from live-process
-    ownership; this only maps that activity to row text. Non-Bash tool calls
-    and text replies stay in the activity/log column even when the agent owns a
-    background Bash process. The description replaces the activity column, so
-    the preview is not shown twice.
+    ownership; `agent_status_text` maps that activity plus live `usage` to the
+    one status string. The description is never touched.
     """
-    kind, name, _inp = sub.last_activity
-    if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
-        return sub
-    if kind == 'text':
-        return sub
-    text = agent_activity_text(usage, kind)
+    text = agent_status_text(sub.last_activity, usage)
     if not text:
         return sub
     clone = copy.copy(sub)
-    clone.description = text
-    clone.last_activity = ('', '', {})
+    clone.log_text = text
     return clone
 
 
-def main_agent_subagent(view: SessionView, usage: AgentUsage | None) -> RunningSubagent:
-    'Synthetic, `subagent_row`-compatible row for the main Claude session.'
+def main_agent_subagent(
+    view: SessionView, usage: AgentUsage | None, *, log_activity: bool = False,
+) -> RunningSubagent:
+    """Synthetic, `subagent_row`-compatible row for the main Claude session.
+
+    The name is `main` in both modes. The status goes through the same
+    `agent_status_text` formatter as a subagent row and lands in `log_text`:
+    a current non-Bash tool call or text reply, else a live Bash command
+    (`Bash[...] +N`), waiting on a live child, or thinking; a stale Bash call
+    still renders `Bash[...]`. A text reply is dropped when a live usage state
+    exists or `log_activity` is False (agents style).
+    """
     activity = view.main_activity
     row = RunningSubagent(
         agent_type       = 'main',
@@ -961,13 +798,10 @@ def main_agent_subagent(view: SessionView, usage: AgentUsage | None) -> RunningS
         agent_id         = MAIN_AGENT_ID,
         status           = 'running',
     )
-    # Share the subagent rule: a current non-Bash tool call stays in the
-    # activity/log column, while a live Bash preview / thinking / waiting fills
-    # the description slot. Main's transcript now carries the same full
-    # `last_activity` tuple as a subagent's. A text reply keeps its previous
-    # main-row treatment (command / thinking / waiting) rather than gaining a
-    # reply snippet, so this change is limited to tool calls.
-    if activity.kind == 'text':
+    live = usage is not None and bool(usage.command or usage.waiting or usage.thinking)
+    if activity.kind == 'text' and (live or not log_activity):
+        # A live command / waiting / thinking state replaces main's reply
+        # snippet; agents style never shows a reply snippet for main.
         row.last_activity = ('', '', {})
     return _activity_row(row, usage)
 
@@ -987,6 +821,16 @@ def agents_cells(
     return cells, usage
 
 
+def regular_agent_cells(
+    view: SessionView, visible_subs: list[RunningSubagent],
+) -> list[tuple[RunningSubagent, str, int]]:
+    """Main first, then the regular subagent section's tree-ordered rows."""
+    return [
+        (main_agent_subagent(view, view.agent_usage.get(MAIN_AGENT_ID), log_activity=True), '', 0),
+        *subagent_cells(visible_subs),
+    ]
+
+
 def agents_rows(
     view: SessionView, r: Renderer, width: int, visible_subs: list[RunningSubagent],
     *, labelled: bool, per_agent: dict[str, tuple[int, int]], twoline: bool,
@@ -1004,23 +848,25 @@ def agents_rows(
         floor=max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(cells)),
         usage=usage,
     )
-    uw = plan.width if plan else 0
+    uw      = plan.width if plan else 0
     model_w = tree_model_width(cells)
-    name_w = oneline_name_width(cells)
+    dur_w   = tree_duration_width(cells)
+    name_w  = oneline_name_width(cells)
     lines: list[str] = []
     if twoline:
-        lines_w = tree_lines_width(cells, per_agent)
+        lines_w = tree_lines_width(cells, per_agent, view.tool_counts.main_lines)
         cluster_w = subagent_cluster_width(lines_w)
         desc_col, stats_col, activity_col = tree_columns(
-            cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w,
+            cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w, dur_w=dur_w,
         )
         for sub, prefix, depth in cells:
             lines.extend(r.subagent_row(
                 sub, inner, twoline=True, session_inout=0, stats_col=stats_col,
                 tree_prefix=prefix, tree_depth=depth, tree_single=True,
                 tree_desc_col=desc_col, tree_activity_col=activity_col,
-                tree_model_w=model_w, tree_lines_w=lines_w,
-                lines=per_agent.get(sub.jsonl_path),
+                tree_model_w=model_w, tree_lines_w=lines_w, tree_dur_w=dur_w,
+                lines=(view.tool_counts.main_lines if sub.agent_id == MAIN_AGENT_ID
+                       else per_agent.get(sub.jsonl_path)),
                 resource=plan.cells.get(sub.agent_id, plan.blank) if plan else '',
                 resource_w=uw,
             ).split('\n'))
@@ -1031,6 +877,7 @@ def agents_rows(
                     sub, inner - uw, twoline=False, session_inout=0,
                     tree_prefix=prefix, tree_depth=depth,
                     oneline_name_w=name_w, oneline_model_w=model_w,
+                    tree_dur_w=dur_w,
                 ).split('\n'),
                 sub, plan, inner,
             ))
@@ -1045,58 +892,43 @@ def agents_rows(
 
 
 def subagent_section_rows(
-    view: SessionView, r: Renderer, width: int, fill: float,
+    view: SessionView, r: Renderer, width: int,
     visible_subs: list[RunningSubagent],
 ) -> tuple[list[RowSpec], int | None]:
-    """Rows for the subagent block, or shell commands when no agent shows.
+    """Rows for the regular agent block: main first, then the visible cohort.
 
-    The badge rides the first subagent row and the resource columns share one
-    plan across the cohort. Returns the 1-indexed divider column when the shell
-    list sits to the right, so the caller can attach the matching elbow to its
-    preceding separator.
+    Main is always present, so this block no longer falls back to the
+    standalone shell commands section. Every row shares one resource-column
+    plan, keeping main and the subagents aligned.
     """
-    if not visible_subs:
-        shell = shell_rows(view, r, width - 4, own_badge=True)
-        return ([*shell, RowSpec('separator_dim')], None) if shell else ([], None)
-
-    cells = subagent_cells(visible_subs)
-    name_w = oneline_name_width(cells)
+    cells   = regular_agent_cells(view, visible_subs)
+    name_w  = oneline_name_width(cells)
     model_w = tree_model_width(cells)
-    badge = shell_badge(view, r)
+    dur_w   = tree_duration_width(cells)
     plan = usage_plan(view, r, cells, labelled=False, room=width - 4,
-                      floor=max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(cells)))
+                      floor=max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(cells)),
+                      usage=view.agent_usage)
     uw = plan.width if plan else 0
-    side = shell_side(view, r, width - 4, cells,
-                      probe=lambda w: oneline_probe(r, cells, w, width, name_w, model_w), usage_w=uw)
-    sub_w = side.left_w if side else width - 4
     sub_lines: list[str] = []
-    for i, (sub, prefix, depth) in enumerate(cells):
-        row_w = sub_w - (badge_width(badge) if i == 0 else 0)
+    for sub, prefix, depth in cells:
         if width > 100:
             cell = plan.cells.get(sub.agent_id, plan.blank) if plan else ''
-            lines = r.subagent_row(sub, row_w, twoline=True, session_inout=0,
+            lines = r.subagent_row(sub, width - 4, twoline=True, session_inout=0,
                                    stats_col=100 if width >= 125 else None,
                                    tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                   oneline_model_w=model_w,
+                                   oneline_model_w=model_w, tree_dur_w=dur_w,
+                                   lines=lines_for(view, sub),
                                    resource=cell, resource_w=uw).split('\n')
         else:
             lines = attach_usage(
-                r.subagent_row(sub, row_w - uw, twoline=False, session_inout=0,
+                r.subagent_row(sub, width - 4 - uw, twoline=False, session_inout=0,
                                stats_col=100 if width >= 125 else None,
                                tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                               oneline_model_w=model_w).split('\n'),
-                sub, plan, row_w)
-        if i == 0 and badge:
-            lines[0] = attach_badge(lines[0], badge, width - 4)
+                               oneline_model_w=model_w, tree_dur_w=dur_w,
+                               lines=lines_for(view, sub)).split('\n'),
+                sub, plan, width - 4)
         sub_lines.extend(lines)
-
-    if side:
-        divider_col = 3 + side.left_w + 1
-        out = shell_side_rows(side, sub_lines, divider_col, width, fill, r)
-        out.append(RowSpec('separator_dim', ups=(divider_col,)))
-        return out, divider_col
     out = [RowSpec('content', content=line) for line in sub_lines]
-    out.extend(shell_rows(view, r, width - 4, own_badge=False))
     out.append(RowSpec('separator_dim'))
     return out, None
 
@@ -1131,8 +963,10 @@ def build_narrow(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
     spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
     if pill_pct:
         rows: list[RowSpec] = [
@@ -1149,94 +983,22 @@ def build_narrow(
             RowSpec('content', content=full),
             RowSpec('separator_dim'),
         ]
-    # Plan + subagent side-by-side (narrow tier). Declarative cross-column
-    # precedence (highest retained first): 1 subagent timer/tokens/LOC,
-    # 2 plan timers/tickboxes/numbers, 3 subagent type/model, 4 plan item
-    # name, 5 remaining subagent fields (activity/log). Both `task_row`
-    # (non-compact) and `subagent_row`'s oneline form already shed their OWN
-    # elastic field (item name; type/model then emergency-ellipsis) ahead of
-    # their own protected fields as their column narrows, and the activity/
-    # log segment (item 5) is opportunistic — it only appears with >=12 cols
-    # of slack past the token field, so at these column widths it is already
-    # absent in practice. What's left to drive here is the split between the
-    # two columns: give the subagent column its untruncated (type+model
-    # visible in full) floor first, so the plan column's item name is what
-    # shrinks under pressure (4 sheds before 3) — matching the required
-    # "plan item name -> subagent type+model" drop order.
-    side_by_side = False
-    tail_ups: tuple[int, ...] = ()
-    agents_style = agents_mode(view)
-    if tasks.is_visible() and visible_subs and not agents_style:
-        inner = width - 4
-        avail = inner - 3  # minus the '  │  '-style one-space-each-side divider
-        cells = subagent_cells(visible_subs)
-        right_floor = oneline_right_floor(cells)
-        if width >= NARROW_SIDE_BY_SIDE_MIN_WIDTH:
-            side_by_side = True
-            plan = usage_plan(view, r, cells, labelled=False, room=avail - PLAN_ONELINE_MIN_W, floor=SUBAGENT_ONELINE_MIN_W)
-            uw = plan.width if plan else 0
-            right_w = min(right_floor + uw, avail - PLAN_ONELINE_MIN_W)
-            right_w = max(right_w, SUBAGENT_ONELINE_MIN_W + uw)
-            left_w  = avail - right_w
-            divider_col = 3 + left_w + 1  # 1-indexed visual column of the │
-            left_lines  = r.task_row(tasks, left_w)
-            name_w  = oneline_name_width(cells)
-            model_w = tree_model_width(cells)
-            right_lines = [
-                line
-                for sub, prefix, depth in cells
-                for line in attach_usage(
-                    r.subagent_row(sub, right_w - uw, twoline=False, session_inout=0,
-                                   tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                   oneline_model_w=model_w).split('\n'),
-                    sub, plan, right_w)
-            ]
-            div_color = r.grad_at(divider_col - 1, width, fill=fill)
-            divider   = f'{div_color}{BOX_V}{RESET}'
-            rows.append(RowSpec('separator_dim', downs=(divider_col,)))
-            for line in zip_columns(left_lines, right_lines, left_w, right_w, divider):
-                rows.append(RowSpec('content', content=line))
-            shell = shell_rows(view, r, inner, own_badge=True)
-            if shell:
-                # Close the divider before the full-width shell rows.
-                rows.append(RowSpec('separator_dim', ups=(divider_col,)))
-                rows.extend(shell)
-                rows.append(RowSpec('separator_dim'))
-            else:
-                tail_ups = (divider_col,)
-
-    if agents_style:
-        if tasks.is_visible():
-            for line in r.task_row(tasks, width - 4, compact=True):
-                rows.append(RowSpec('content', content=line))
-            rows.append(RowSpec('separator_dim'))
-        lines, labels = agents_rows(
-            view, r, width, visible_subs, labelled=view.cfg.labels,
-            per_agent={}, twoline=True,
-        )
-        if labels:
-            attach_labels(rows, labels)
-        rows.extend(RowSpec('content', content=line) for line in lines)
+    if tasks.is_visible():
+        for line in r.task_row(tasks, width - 4, compact=True):
+            rows.append(RowSpec('content', content=line))
         rows.append(RowSpec('separator_dim'))
-    elif not side_by_side:
-        if tasks.is_visible():
-            for line in r.task_row(tasks, width - 4, compact=True):
-                rows.append(RowSpec('content', content=line))
-            rows.append(RowSpec('separator_dim'))
-        section, section_divider_col = subagent_section_rows(view, r, width, fill, visible_subs)
-        if section_divider_col is not None:
-            rows[-1].downs = rows[-1].downs + (section_divider_col,)
-        rows.extend(section)
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent={}, twoline=True,
+    )
+    if labels:
+        attach_labels(rows, labels)
+    rows.extend(RowSpec('content', content=line) for line in lines)
+    rows.append(RowSpec('separator_dim'))
     wf_rows = build_workflow_rows(view, width, r, per_agent=False)
     if wf_rows:
         rows.extend(wf_rows)
-        rows.append(RowSpec('separator_dim', ups=tail_ups))
-        tail_ups = ()
-    if tail_ups:
-        # No workflow rows to close the divider's elbow: fold the closing ┴
-        # into the context line's own leading edge via a bare separator_dim,
-        # matching the wide layout's pending_ups pattern.
-        rows.append(RowSpec('separator_dim', ups=tail_ups))
+        rows.append(RowSpec('separator_dim'))
     rows.append(RowSpec('content', content=line_context))
     rows.append(RowSpec('bottom_border'))
     append_error_row(rows, view.cfg, width, r)
@@ -1300,27 +1062,23 @@ def build_medium(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
     rows: list[RowSpec] = [top_row, content_row, sep_row]
     if tasks.is_visible():
         for line in r.task_row(tasks, width - 4):
             rows.append(RowSpec('content', content=line))
         rows.append(RowSpec('separator_dim'))
-    if agents_mode(view):
-        lines, labels = agents_rows(
-            view, r, width, visible_subs, labelled=view.cfg.labels,
-            per_agent={}, twoline=True,
-        )
-        if labels:
-            attach_labels(rows, labels)
-        rows.extend(RowSpec('content', content=line) for line in lines)
-        rows.append(RowSpec('separator_dim'))
-    else:
-        section, section_divider_col = subagent_section_rows(view, r, width, fill, visible_subs)
-        if section_divider_col is not None:
-            rows[-1].downs = rows[-1].downs + (section_divider_col,)
-        rows.extend(section)
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent={}, twoline=True,
+    )
+    if labels:
+        attach_labels(rows, labels)
+    rows.extend(RowSpec('content', content=line) for line in lines)
+    rows.append(RowSpec('separator_dim'))
     wf_rows = build_workflow_rows(view, width, r, per_agent=False)
     if wf_rows:
         rows.extend(wf_rows)
@@ -1361,7 +1119,6 @@ def build_wide(
     pill_anchor, pill_shift = r._model_anchor_pair(session.model_name) if pill_pct else ((0,0,0), (0,0,0))
 
     skill_display = ','.join(s.split(':', 1)[-1] for s in skills.names)
-    session_inout = view.session_inout
 
     # `plugins_line` is computed ahead of `tokens_cost` below since it is now
     # fed into that row as its trailing column (replacing the old in-row
@@ -1409,6 +1166,7 @@ def build_wide(
         r.context_line(
             ctx, width - 3, soft_limit, state_labels=state_labels,
             state_thresholds=view.cfg.context_thresholds, show_icons=view.cfg.show_icons,
+            model_id=session.model.id,
         )
         if tokens_fits else
         r.context_line_compact(ctx, width - 3, soft_limit)
@@ -2129,261 +1887,29 @@ def build_wide(
         pending_ups = ()
 
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
 
-    agents_style = agents_mode(view)
-    if agents_style:
-        # Agents style: main is always the first row and every row carries its
-        # own command/thinking activity plus the shared cpu/mem/time columns.
-        # There is no separate shell commands section.
-        if tasks.is_visible():
-            plan_labels: list[tuple[str, int]] = [('plan', 3)] if view.cfg.labels else []
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=plan_labels))
-            for line in r.task_row(tasks, width - 4):
-                rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-        lines, labels = agents_rows(
-            view, r, width, visible_subs, labelled=view.cfg.labels,
-            per_agent=view.tool_counts.per_agent, twoline=True,
-        )
-        # Consume the seam slot even when the header/tasks separator directly
-        # above already serves as the section rule (no token rows at this width).
-        attach_labels(rows, labels, kind=sep_kind('separator_dim'), ups=pending_ups)
-        rows.extend(RowSpec('content', content=line) for line in lines)
+    # Agents style: main is always the first row and every row carries its
+    # own command/thinking activity plus the shared cpu/mem/time columns.
+    # There is no separate shell commands section.
+    if tasks.is_visible():
+        plan_labels: list[tuple[str, int]] = [('plan', 3)] if view.cfg.labels else []
+        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=plan_labels))
+        for line in r.task_row(tasks, width - 4):
+            rows.append(RowSpec('content', content=line))
         pending_ups = ()
-
-    # Side-by-side composition (D2/D3/D5/D7): when the wide layout has BOTH a
-    # visible checklist AND >=1 visible subagent, lay the checklist (left) and
-    # the subagent cohort (right) as two columns in one bordered block. The
-    # left column is capped at 45% of the inner width; the right takes the rest.
-    # If the right column would be narrower than 40 cols, fall back to stacking.
-    # `tail_ups` carries the divider's `┴` onto the separator/border below.
-    tail_ups: tuple[int, ...] = ()
-    side_by_side = False
-    if tasks.is_visible() and visible_subs and not agents_style:
-        inner             = width - 4
-        # Size the plan column to its content — the longest rendered plan
-        # line plus SUBAGENT_TREE_PLAN_PAD — so every reclaimed column goes
-        # to the subagent tree instead of a band of trailing padding. `task_row`
-        # right-pads its item rows to the width it is handed, so the content
-        # width is measured off a probe render at the ceiling with trailing
-        # padding stripped (ANSI first, since a trailing RESET follows the pad).
-        # The ceiling is SUBAGENT_TREE_PLAN_WIDTH (a long plan never eats the
-        # whole box) clamped by the 45%-of-inner cap, so a narrow box still
-        # degrades gracefully.
-        plan_ceiling  = min(SUBAGENT_TREE_PLAN_WIDTH, inner * 45 // 100)
-        plan_content  = plan_content_width(r.task_row(tasks, plan_ceiling))
-        left_w        = min(plan_content + SUBAGENT_TREE_PLAN_PAD, plan_ceiling)
-        right_w           = inner - 3 - left_w
-        if right_w >= 40:
-            side_by_side = True
-            divider_col  = 3 + left_w + 1  # 1-indexed visual column of the │
-            left_lines   = r.task_row(tasks, left_w)
-            right_cells  = subagent_cells(visible_subs)
-            right_plan   = usage_plan(view, r, right_cells, labelled=view.cfg.labels,
-                                      room=right_w, floor=SUBAGENT_ONELINE_MIN_W)
-            right_uw     = right_plan.width if right_plan else 0
-            right_model_w = tree_model_width(right_cells)
-            right_lines_w = tree_lines_width(right_cells, view.tool_counts.per_agent)
-            right_cluster_w = subagent_cluster_width(right_lines_w)
-            right_desc_col, right_stats_col, right_activity_col = tree_columns(
-                right_cells, right_w - right_uw, cluster_full_w=right_cluster_w, model_w=right_model_w,
-            )
-            right_lines: list[str] = []
-            for sub, prefix, depth in right_cells:
-                right_lines.extend(r.subagent_row(
-                    sub, right_w, twoline=True, session_inout=session_inout,
-                    stats_col=right_stats_col, tree_prefix=prefix, tree_depth=depth,
-                    tree_single=True, tree_desc_col=right_desc_col,
-                    tree_activity_col=right_activity_col, tree_model_w=right_model_w,
-                    tree_lines_w=right_lines_w,
-                    lines=view.tool_counts.per_agent.get(sub.jsonl_path),
-                    resource=right_plan.cells.get(sub.agent_id, right_plan.blank) if right_plan else '',
-                    resource_w=right_uw).split('\n'))
-            div_color = r.grad_at(divider_col - 1, width, fill=fill)
-            divider   = f'{div_color}{BOX_V}{RESET}'
-            # `plan` over the checklist column, `agent` over the cohort column.
-            sbs_labels: list[tuple[str, int]] = (
-                [('plan', 3), ('agent', divider_col + 10)] if view.cfg.labels else []
-            )
-            if right_plan and view.cfg.labels:
-                right_stats_w = max(0, right_activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
-                sbs_labels.extend(right_plan.labels(divider_col + 2 + right_stats_w))
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, downs=(divider_col,), labels=sbs_labels))
-            for line in zip_columns(left_lines, right_lines, left_w, right_w, divider):
-                rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-            tail_ups    = (divider_col,)
-            # The side-by-side block leaves no room for the shell section
-            # beside it, so render it below. A badge becomes its own row here
-            # rather than disappearing with no subagent row to host it.
-            closed = shell_closed_rows(view, r, width, fill, labelled=view.cfg.labels)
-            shell = shell_rows(view, r, width - 4, own_badge=True, labelled=view.cfg.labels)
-            if closed and shell:
-                closed_rows, closed_col, closed_labels = closed
-                rows.append(RowSpec(sep_kind('separator_dim'), ups=tail_ups, downs=(closed_col,), labels=closed_labels))
-                rows.extend(closed_rows)
-                tail_ups = (closed_col,)
-            elif shell:
-                below = shell_border_labels(view, r, 3 + SHELL_LIST_INDENT, width - 4 - SHELL_LIST_INDENT) if view.cfg.labels else []
-                rows.append(RowSpec(sep_kind('separator_dim'), ups=tail_ups, labels=below))
-                rows.extend(shell)
-                tail_ups = ()
-
-    if not side_by_side and not agents_style:
-        if tasks.is_visible():
-            below_plan_labels: list[tuple[str, int]] = [('plan', 3)] if view.cfg.labels else []
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=below_plan_labels))
-            for line in r.task_row(tasks, width - 4):
-                rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-
-        if visible_subs:
-            sub_labels: list[tuple[str, int]] = [('agent', 11)] if view.cfg.labels else []
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=sub_labels))
-            sub_cells = subagent_cells(visible_subs)
-            wide_model_w = tree_model_width(sub_cells)
-            wide_lines_w = tree_lines_width(sub_cells, view.tool_counts.per_agent)
-            wide_cluster_w = subagent_cluster_width(wide_lines_w)
-            wide_name_w = oneline_name_width(sub_cells)
-
-            def wide_probe(w: int) -> list[str]:
-                desc, stats, act = tree_columns(sub_cells, w, cluster_full_w=wide_cluster_w, model_w=wide_model_w)
-                return [line for sub, prefix, depth in sub_cells for line in r.subagent_row(
-                    sub, w, twoline=width > 100, session_inout=session_inout, stats_col=stats,
-                    tree_prefix=prefix, tree_depth=depth, tree_single=True,
-                    tree_desc_col=desc, tree_activity_col=act,
-                    tree_model_w=wide_model_w, tree_lines_w=wide_lines_w,
-                    oneline_name_w=wide_name_w, oneline_model_w=wide_model_w,
-                    lines=view.tool_counts.per_agent.get(sub.jsonl_path)).split('\n')]
-
-            plan = usage_plan(view, r, sub_cells, labelled=view.cfg.labels, room=width - 4,
-                              floor=max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(sub_cells)))
-            uw = plan.width if plan else 0
-            side = shell_side(view, r, width - 4, sub_cells, labelled=view.cfg.labels, probe=wide_probe, usage_w=uw)
-            inner = side.left_w if side else width - 4
-            side_col = 3 + side.left_w + 1 if side else 0
-            if side:
-                rows[-1].downs = rows[-1].downs + (side_col,)
-                if view.cfg.labels:
-                    rows[-1].labels.extend(shell_border_labels(view, r, side_col + 2, side.right_w, grow=side.grow))
-            model_w = tree_model_width(sub_cells)
-            lines_w = tree_lines_width(sub_cells, view.tool_counts.per_agent)
-            cluster_w = subagent_cluster_width(lines_w)
-            desc_col, stats_col_v, activity_col = tree_columns(
-                sub_cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w,
-            )
-            # Overlay column labels on the section header (the
-            # `separator_dim` row just appended above): 'name' over the
-            # desc column, 'model' over the front-embedded model
-            # field, 'tokens' over the tok field, 'loc r/w' over the lines
-            # column, 'log' over the activity column. Derived from the SAME
-            # anchors and field-offset math the rows themselves use
-            # (desc_col/stats_col_v/activity_col plus
-            # `subagent_cluster_field_offsets`) — never a hardcoded guess, so
-            # the header can't drift from the data it labels.
-            if view.cfg.labels and rows and rows[-1].labels is not None:
-                tok_off, lines_off = subagent_cluster_field_offsets(lines_w)
-                # Model now lives at the tail of the front field
-                # (`desc_col - 1` is where ' · description' starts;
-                # the model field is the `model_w` cols immediately
-                # before that, with a 2-col gap ahead of it).
-                model_col = max(0, desc_col - 1 - model_w) if model_w else desc_col
-                # The tok field is right-justified to width 5
-                # (`fmt_tok_fixed(...).rjust(5)`) at `stats_col_v + tok_off`.
-                # A label's anchor is where its OWN text starts (never a
-                # right edge — `_overlay_labels` only ever shifts a label
-                # LEFT of its anchor to make it fit, never right), so anchor
-                # at the field's start, same as 'model' above.
-                tok_col = 3 + stats_col_v + tok_off
-                # The data row renders the lines field as
-                # '<read> /<changed>' — `lines_w`-wide read, then a
-                # space, then the '/'. Measured against the actual
-                # rendered cluster (not re-derived from the field
-                # widths alone — the tok field's own padding shifts
-                # this by a column the naive arithmetic misses), the
-                # '/' lands at `lines_off + lines_w` inside the stats
-                # cluster. 'loc r/w' has its own '/' at index 5
-                # ('l','o','c',' ','r','/'), so anchoring the label
-                # there — rather than at the field's start like the
-                # full-word form — keeps the two '/'s stacked
-                # regardless of the cohort's measured `lines_w`.
-                loc_slash_col = stats_col_v + lines_off + lines_w
-                loc_col = 3 + loc_slash_col - 5
-                rows[-1].labels.extend([
-                    # +2: nudges 'name' off the desc column's exact
-                    # start so it settles visually under the name
-                    # values rather than flush against 'model'.
-                    ('name', 3 + desc_col + 2),
-                    ('model', 3 + model_col),
-                    # 'tokens' (not the full word) — the tok field's 5-wide
-                    # column sits close enough to 'loc r/w' that the full
-                    # word collides with it and gets dropped by the label
-                    # overlay's run-based fitting; the short form fits its
-                    # own run without stealing 'loc r/w's.
-                    ('tok', tok_col),
-                    ('loc r/w', loc_col),
-                    ('log', 3 + activity_col + uw),
-                ])
-                if plan:
-                    # The resource block now sits immediately after the stats
-                    # cluster (left of the log column), so its labels anchor
-                    # there instead of flush to the row's right edge.
-                    stats_w = max(0, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
-                    rows[-1].labels.extend(plan.labels(3 + stats_w))
-            name_w = oneline_name_width(sub_cells)
-            oneline_model_w = tree_model_width(sub_cells)
-            badge = shell_badge(view, r)
-            sub_lines: list[str] = []
-            for i, (sub, prefix, depth) in enumerate(sub_cells):
-                row_w = inner - (badge_width(badge) if i == 0 else 0)
-                cell = plan.cells.get(sub.agent_id, plan.blank) if plan else ''
-                lines = r.subagent_row(
-                    sub, row_w, twoline=width > 100, session_inout=session_inout,
-                    stats_col=stats_col_v,
-                    tree_prefix=prefix, tree_depth=depth, tree_single=True,
-                    tree_desc_col=desc_col, tree_activity_col=activity_col,
-                    tree_model_w=model_w, tree_lines_w=lines_w,
-                    oneline_name_w=name_w, oneline_model_w=oneline_model_w,
-                    lines=view.tool_counts.per_agent.get(sub.jsonl_path),
-                    resource=cell, resource_w=uw,
-                ).split('\n')
-                if i == 0 and badge:
-                    lines[0] = attach_badge(lines[0], badge, inner)
-                sub_lines.extend(lines)
-            if side:
-                rows.extend(shell_side_rows(side, sub_lines, side_col, width, fill, r))
-                tail_ups = (side_col,)
-            else:
-                rows.extend(RowSpec('content', content=line) for line in sub_lines)
-                closed = shell_closed_rows(view, r, width, fill, labelled=view.cfg.labels)
-                if closed:
-                    closed_rows, closed_col, closed_labels = closed
-                    rows.append(RowSpec(sep_kind('separator_dim'), downs=(closed_col,), labels=closed_labels))
-                    rows.extend(closed_rows)
-                    tail_ups = (closed_col,)
-                else:
-                    shell = shell_rows(view, r, width - 4, own_badge=False, labelled=view.cfg.labels)
-                    if shell and view.cfg.labels:
-                        below = shell_border_labels(view, r, 3 + SHELL_LIST_INDENT, width - 4 - SHELL_LIST_INDENT)
-                        rows.append(RowSpec(sep_kind('separator_dim'), labels=below))
-                    rows.extend(shell)
-            pending_ups = ()
-        else:
-            closed = shell_closed_rows(view, r, width, fill, labelled=view.cfg.labels)
-            shell = shell_rows(view, r, width - 4, own_badge=True, labelled=view.cfg.labels, cmd_factor=SHELL_NO_SUB_CMD_FACTOR)
-            if closed and shell:
-                closed_rows, closed_col, closed_labels = closed
-                rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, downs=(closed_col,), labels=closed_labels))
-                rows.extend(closed_rows)
-                pending_ups = ()
-                tail_ups    = (closed_col,)
-            elif shell:
-                no_sub = shell_border_labels(view, r, 3 + SHELL_LIST_INDENT, width - 4 - SHELL_LIST_INDENT, cmd_factor=SHELL_NO_SUB_CMD_FACTOR) if view.cfg.labels else []
-                rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=no_sub))
-                rows.extend(shell)
-                pending_ups = ()
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent=view.tool_counts.per_agent, twoline=True,
+    )
+    # Consume the seam slot even when the header/tasks separator directly
+    # above already serves as the section rule (no token rows at this width).
+    attach_labels(rows, labels, kind=sep_kind('separator_dim'), ups=pending_ups)
+    rows.extend(RowSpec('content', content=line) for line in lines)
+    pending_ups = ()
 
     # Workflow cohort: each visible run as a header / per-agent rows / summary
     # block, after the subagent cohort and task row. The leading separator
@@ -2396,19 +1922,18 @@ def build_wide(
         # separator above the header or the border below the summary. The dashed
         # bar reads as an internal hint rather than splitting the box in two.
         wf_labels: list[tuple[str, int]] = [('workflow', 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups + tail_ups, labels=wf_labels))
+        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=wf_labels))
         rows.extend(wf_rows)
         pending_ups = ()
-        tail_ups    = ()
 
     if openspec_bars:
         spec_labels: list[tuple[str, int]] = [('specs', 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator'), ups=pending_ups + tail_ups, labels=spec_labels))
+        rows.append(RowSpec(sep_kind('separator'), ups=pending_ups, labels=spec_labels))
         for bar in openspec_bars:
             rows.append(RowSpec('content', content=bar))
         rows.append(RowSpec('bottom_border'))
     else:
-        rows.append(RowSpec('bottom_border', ups=pending_ups + tail_ups))
+        rows.append(RowSpec('bottom_border', ups=pending_ups))
 
     append_error_row(rows, view.cfg, width, r)
     spec.rows = rows

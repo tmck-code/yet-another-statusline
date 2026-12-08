@@ -35,15 +35,27 @@ demo:
 #   DEMO_ONLY=tasks YAS_DEMO_FONT='FiraCode Nerd Font Mono' make demo/img
 # Set SKIP_PNG=1 to skip the PNG conversion step (still requires DEMO_ONLY):
 #   SKIP_PNG=1 DEMO_ONLY=tasks make demo/img
+DEMO_DIR = $(if $(filter subagent-tree-%,$(DEMO_ONLY)),demo/subagents,demo)
+
 demo/img:
 	@uv run python3 ops/demo.py --snapshots demo/
 	@if [ -n "$(DEMO_ONLY)" ] && [ -z "$(SKIP_PNG)" ]; then \
-		case "$(DEMO_ONLY)" in \
-			subagent-tree-*) d=demo/subagents;; \
-			*) d=demo;; \
-		esac; \
-		uv run python3 ops/ansi_png.py $$d/$(DEMO_ONLY).txt $$d/$(DEMO_ONLY).png; \
+		uv run python3 ops/ansi_png.py $(DEMO_DIR)/$(DEMO_ONLY).txt $(DEMO_DIR)/$(DEMO_ONLY).png; \
 	fi
+
+# Same PNG as demo/img, but rendered inside Docker (ops/ansi-png.Dockerfile) so
+# it does not depend on the host's ImageMagick policy or installed fonts.
+# Requires DEMO_ONLY; the scenario text is rendered on the host first.
+#   DEMO_ONLY=tasks make demo/png-docker
+# YAS_DEMO_* env vars (see ops/ansi_png.py) are passed through if set.
+demo/png-docker:
+	@test -n "$(DEMO_ONLY)" || { echo "demo/png-docker: set DEMO_ONLY=<scenario>" >&2; exit 1; }
+	@docker build -q -t yas-ansi-png - < ops/ansi-png.Dockerfile >/dev/null
+	@SKIP_PNG=1 $(MAKE) demo/img
+	@docker run --rm -u "$$(id -u):$$(id -g)" -v "$(CURDIR):/w" -w /w \
+		$$(env | grep -o '^YAS_DEMO_[A-Z]*' | sed 's/^/-e /') \
+		yas-ansi-png python3 ops/ansi_png.py $(DEMO_DIR)/$(DEMO_ONLY).txt $(DEMO_DIR)/$(DEMO_ONLY).png
+	@echo "$(DEMO_DIR)/$(DEMO_ONLY).png"
 
 # Renders one scenario at every max_width in a range into a single gzipped,
 # delimited archive (demo/widths.txt.gz) -- the width sweep used to catch layout

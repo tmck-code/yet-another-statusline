@@ -10,8 +10,8 @@ from yas.info import shell_commands as sc
 from yas.info.shell_commands import ProcEntry, RunningShellCommands, first_command, strip_leading_cd
 
 NOW = 10_000.0
-CFG_AVG = SimpleNamespace(cpu=SimpleNamespace(mode='average'))
-CFG_CUR = SimpleNamespace(cpu=SimpleNamespace(mode='current'))
+CFG_AVG = SimpleNamespace(cpu='average')
+CFG_CUR = SimpleNamespace(cpu='current')
 
 
 def wrapper(cmd: str, shell: str = '/bin/bash') -> str:
@@ -99,14 +99,10 @@ def test_tree_aggregation_and_average_cpu():
         pe(42, 41, 'cc', cpu=20, elapsed=80, rss=300),
     )
     cmd = run(table).commands[0]
-    assert cmd.rss_kb == 600
-    assert cmd.cpu_percent == pytest.approx(50.0)
-    assert cmd.elapsed_s == 100
+    assert cmd.rss_kb == 500                          # busiest child (make) + its cc child
+    assert cmd.cpu_percent == pytest.approx(40 / 90 * 100)
+    assert cmd.elapsed_s == 90
 
-
-CFG_CUR_COMMAND = SimpleNamespace(
-    cpu=SimpleNamespace(mode='average'), command_mode='current',
-)
 
 
 def test_current_mode_first_sample_is_blank_not_the_lifetime_average():
@@ -120,9 +116,9 @@ def test_current_mode_first_sample_is_blank_not_the_lifetime_average():
         'ls backend-rs/migrations | tail -3'
     )
     table = base_table(
-        pe(40, 10, wrapper(chain), cpu=0.2, elapsed=76, rss=67 * 1024),
+        pe(40, 10, wrapper(chain), cpu=0.2, elapsed=76, rss=0),
         pe(41, 40, 'git worktree add .claude/worktrees/feat-mandala-promotion', cpu=0.1, elapsed=75, rss=0),
-        pe(42, 40, 'make -C .claude/worktrees/feat-mandala-promotion devshell-up', cpu=0.5, elapsed=70, rss=0),
+        pe(42, 40, 'make -C .claude/worktrees/feat-mandala-promotion devshell-up', cpu=0.5, elapsed=70, rss=67 * 1024),
         pe(43, 40, 'tail -2', cpu=0.0, elapsed=76, rss=0),
     )
     (cmd,) = RunningShellCommands.from_session(
@@ -132,7 +128,7 @@ def test_current_mode_first_sample_is_blank_not_the_lifetime_average():
     assert cmd.rss_kb == 67 * 1024
 
 
-def test_command_mode_current_shows_busiest_child_and_its_stats():
+def test_current_process_shows_busiest_child_and_its_stats():
     chain = "gate.sh make test 2>&1 | tail -4; grep 'test result' gate.log"
     table = base_table(
         pe(40, 10, wrapper(chain), cpu=1, elapsed=200, rss=100),
@@ -142,7 +138,7 @@ def test_command_mode_current_shows_busiest_child_and_its_stats():
         pe(44, 42, 'rustc --test generator', cpu=10, elapsed=140, rss=400),
     )
     res = RunningShellCommands.from_session(
-        's1', None, CFG_CUR_COMMAND, now=NOW, table=table, self_pid=30,
+        's1', None, CFG_AVG, now=NOW, table=table, self_pid=30,
     )
     (cmd,) = res.commands
     assert cmd.command == chain                # ownership/background still use the chain
@@ -154,9 +150,9 @@ def test_command_mode_current_shows_busiest_child_and_its_stats():
     assert cmd.elapsed_s == 150                     # cargo's own age, not the wrapper's
 
 
-def test_command_mode_current_falls_back_to_the_chain_when_no_child_remains():
+def test_current_process_falls_back_to_the_chain_when_no_child_remains():
     res = RunningShellCommands.from_session(
-        's1', None, CFG_CUR_COMMAND, now=NOW,
+        's1', None, CFG_AVG, now=NOW,
         table=base_table(pe(40, 10, wrapper('sleep 9'), cpu=5, elapsed=100, rss=50)),
         self_pid=30,
     )
@@ -165,10 +161,10 @@ def test_command_mode_current_falls_back_to_the_chain_when_no_child_remains():
     assert cmd.shown_command == 'sleep 9'
 
 
-def test_command_mode_current_fallback_shows_the_first_command_of_a_chain():
+def test_current_process_fallback_shows_the_first_command_of_a_chain():
     chain = 'cd /work/tree && git add -A backend-rs docs'
     (cmd,) = RunningShellCommands.from_session(
-        's1', None, CFG_CUR_COMMAND, now=NOW,
+        's1', None, CFG_AVG, now=NOW,
         table=base_table(pe(40, 10, wrapper(chain), cpu=5, elapsed=100, rss=50)),
         self_pid=30,
     ).commands
@@ -177,26 +173,7 @@ def test_command_mode_current_fallback_shows_the_first_command_of_a_chain():
     assert cmd.command == chain
 
 
-CFG_CHAIN_COMMAND = SimpleNamespace(
-    cpu=SimpleNamespace(mode='average'), command_mode='chain',
-)
-
-
-def test_command_mode_chain_keeps_the_full_chain_with_live_children():
-    chain = 'cd /work/tree && git add -A backend-rs docs; git status'
-    table = base_table(
-        pe(40, 10, wrapper(chain), cpu=1, elapsed=200),
-        pe(41, 40, 'git add -A backend-rs docs', cpu=20, elapsed=150),
-    )
-    (cmd,) = RunningShellCommands.from_session(
-        's1', None, CFG_CHAIN_COMMAND, now=NOW, table=table, self_pid=30,
-    ).commands
-    assert cmd.shown_command == chain
-    # Agent-row previews always show the live child, independent of command_mode.
-    assert cmd.preview_command == 'git add -A backend-rs docs'
-
-
-def test_command_mode_current_keeps_background_matching_on_the_chain(tmp_path):
+def test_current_process_keeps_background_matching_on_the_chain(tmp_path):
     tp = tmp_path / 't.jsonl'
     chain = 'gate.sh make test | tail -4'
     tp.write_text(json.dumps({'message': {'content': [{
@@ -208,7 +185,7 @@ def test_command_mode_current_keeps_background_matching_on_the_chain(tmp_path):
         pe(41, 40, 'cargo test', cpu=20, elapsed=150, rss=300),
     )
     res = RunningShellCommands.from_session(
-        's1', str(tp), CFG_CUR_COMMAND, now=NOW, table=table, self_pid=30,
+        's1', str(tp), CFG_AVG, now=NOW, table=table, self_pid=30,
     )
     (cmd,) = res.commands
     assert cmd.display_command == 'cargo test'
