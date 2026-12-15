@@ -49,6 +49,15 @@ def read_last_prompt_ts(session_id: str) -> float | None:
         return None
 
 
+def _calls_structured_output(msg: dict[str, Any]) -> bool:
+    """True when an assistant message calls the terminal StructuredOutput tool."""
+    content = msg.get('content')
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') == 'StructuredOutput'
+        for b in content
+    )
+
+
 def _parse_iso_to_epoch(ts: str) -> float:
     try:
         if ts.endswith('Z'):
@@ -523,9 +532,11 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
             stop    = msg.get('stop_reason')
             ts_raw  = d.get('timestamp', '')
             line_ts = _parse_iso_to_epoch(ts_raw) if ts_raw else 0.0
-            if stop == 'end_turn' and line_ts:
+            # Workflow workers never emit end_turn: they finish by calling the
+            # StructuredOutput tool (stop_reason tool_use), which is terminal.
+            if (stop == 'end_turn' or _calls_structured_output(msg)) and line_ts:
                 state['end_ts'] = line_ts
-            elif stop != 'end_turn':
+            elif stop != 'end_turn' and not _calls_structured_output(msg):
                 state['end_ts'] = 0.0
         except (ValueError, TypeError, AttributeError):
             line_ts = 0.0
