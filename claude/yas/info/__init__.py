@@ -265,6 +265,7 @@ class SessionView:
         return RunningWorkflows.from_session(
             self.session.session_id,
             self.session.workspace.project_dir,
+            cache=self.parse_cache,
         )
 
     @cached_property
