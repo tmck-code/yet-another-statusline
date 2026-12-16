@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, NamedTuple, TYPE_CHECKING
@@ -330,6 +330,25 @@ def _strike_activity(activity: str) -> str:
 # Renderer
 # ---------------------------------------------------------------------------
 
+def clear_label_start(
+    preferred: int, width: int, lo: int, hi: int, blocked: Collection[int],
+) -> int | None:
+    """Start column (1-indexed) for a border label of `width` columns.
+
+    Returns `preferred` unless its span `[start, start + width - 1]` crosses a
+    `blocked` column (an elbow the border renderer cannot write a label over).
+    Then the nearest start in `[lo, hi]` with a free span is used, so the label
+    stays over its own data column. Returns `None` when no start in `[lo, hi]`
+    has a free span, so the caller can try a shorter label.
+    """
+    if not blocked:
+        return preferred
+    for start in sorted(range(lo, hi + 1), key=lambda c: (abs(c - preferred), c)):
+        if not any(c in blocked for c in range(start, start + width)):
+            return start
+    return None
+
+
 class UsagePlan(NamedTuple):
     'Per-subagent resource columns: the block each row gets at its right end.'
     width:  int                      # columns taken from every row, leading gap included
@@ -337,12 +356,21 @@ class UsagePlan(NamedTuple):
     blank:  str                      # block for rows without a process
     fields: list[tuple[str, int]]    # (label, column width) per enabled column
 
-    def labels(self, start_col: int) -> list[tuple[str, int]]:
-        'Border labels right-aligned over the columns; `start_col` is the 1-indexed border column of the block start.'
+    def labels(self, start_col: int, blocked: Collection[int] = ()) -> list[tuple[str, int]]:
+        """Border labels right-aligned over the columns; `start_col` is the 1-indexed border column of the block start.
+
+        `blocked` holds 1-indexed border columns taken by elbows (`┴`). A label
+        whose span would cross one slides inside its own column instead of being
+        displaced away from its data by the border renderer.
+        """
         out = []
         offset = SHELL_COL_GAP
         for name, w in self.fields:
-            out.append((name, start_col + offset + w - _visible_width(name)))
+            n = _visible_width(name)
+            field_start = start_col + offset
+            pref = field_start + w - n
+            start = clear_label_start(pref, n, field_start, field_start + w - n, blocked)
+            out.append((name, pref if start is None else start))
             offset += w + SHELL_COL_GAP
         return out
 
@@ -999,12 +1027,14 @@ class Renderer:
 
         Same number formats, gap and warn thresholds as the shell commands section.
         Column widths follow the widest value (or label, when labels are on).
+        With labels on, an empty `usage` still yields the label-width columns, so
+        a main-only agent row keeps the same labelled columns as a cohort row.
         """
-        if not usage:
+        if not usage and not labelled:
             return None
         agents = list(usage.values())
         specs: tuple[tuple[str, bool, Callable[[AgentUsage], str]], ...] = (
-            ('cpu',  opts.cpu != 'disabled' and any(u.cpu_percent is not None for u in agents),
+            ('cpu',  opts.cpu != 'disabled' and (not agents or any(u.cpu_percent is not None for u in agents)),
              lambda u: f'{u.cpu_percent:.0f}%' if u.cpu_percent is not None else ''),
             ('mem',  opts.memory != 'disabled', lambda u: _fmt_rss(u.rss_kb)),
             ('time', opts.elapsed != 'disabled', lambda u: fmt_duration(u.elapsed_s)),

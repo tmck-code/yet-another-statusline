@@ -49,13 +49,14 @@ from yas.info.subagents import (
     tree_order_full,
 )
 from yas.render.metrics import (
+    subagent_cluster_field_offsets,
     subagent_cluster_width,
     subagent_dur_str,
     subagent_type_label,
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer, UsagePlan, agent_status_text
+from yas.renderer import Renderer, UsagePlan, agent_status_text, clear_label_start
 from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, fmt_tok_fixed
 from yas.tokens import TickRecord
 
@@ -834,12 +835,18 @@ def regular_agent_cells(
 def agents_rows(
     view: SessionView, r: Renderer, width: int, visible_subs: list[RunningSubagent],
     *, labelled: bool, per_agent: dict[str, tuple[int, int]], twoline: bool,
+    ups: tuple[int, ...] = (),
 ) -> tuple[list[str], list[tuple[str, int]]]:
     """Content rows for the agents style, plus separator labels.
 
     Main is always the first row. Every row carries its current activity in the
     description area and shares one resource-column plan (`cpu`/`mem`/`time`)
     at the row's right end, so the numbers line up across main and subagents.
+
+    `ups` are the 1-indexed border columns holding `┴` elbows on the separator
+    that will carry the labels. A label slides within its own data column to
+    avoid them, because the border renderer would otherwise displace it away
+    from the column it names.
     """
     inner = width - 4
     cells, usage = agents_cells(view, visible_subs)
@@ -882,10 +889,38 @@ def agents_rows(
                 sub, plan, inner,
             ))
     labels: list[tuple[str, int]] = [('agent', 11)] if labelled else []
+    if twoline and labelled:
+        # Label the main/subagent stats cluster ('· tok · read / changed') from
+        # the same anchors and offsets the rows use, so main-only and cohort
+        # layouts carry identical labels at identical columns.
+        tok_off, lines_off = subagent_cluster_field_offsets(lines_w)
+        # The offsets count from the cluster's leading space; the '·' anchor
+        # (`stats_col`) is one column to its right. 1-indexed field starts:
+        tok_start   = 3 + stats_col + tok_off - 1
+        lines_start = 3 + stats_col + lines_off - 1
+        # 'tokens' is one wider than its 5-column field: right-aligned by
+        # default, free to slide one column either side of the field. An elbow
+        # inside the field leaves no room for it, so the short form is tried.
+        for tok_text in ('tokens', 'tok'):
+            n = len(tok_text)
+            lo, hi = (tok_start - 1, tok_start) if n > 5 else (tok_start, tok_start + 5 - n)
+            tok_at = clear_label_start(tok_start + 5 - n, n, lo, hi, ups)
+            if tok_at is not None:
+                break
+        labels.append((tok_text, tok_start + 5 - n if tok_at is None else tok_at))
+        loc_at = clear_label_start(
+            lines_start, len('loc'), lines_start, lines_start + 2 * lines_w, ups,
+        )
+        labels.append(('loc', lines_start if loc_at is None else loc_at))
     if plan is not None and labelled:
         if twoline:
             stats_w = max(0, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
-            labels.extend(plan.labels(3 + stats_w))
+            labels.extend(plan.labels(3 + stats_w, ups))
+            # The activity text (icon, then command / status) starts two columns
+            # past the '·' that follows the resource block.
+            cmd_start = 3 + stats_w + uw + 3
+            cmd_at = clear_label_start(cmd_start, len('command'), cmd_start, cmd_start + 8, ups)
+            labels.append(('command', cmd_start if cmd_at is None else cmd_at))
         else:
             labels.extend(plan.labels(3 + inner - uw))
     return lines, labels
@@ -1903,7 +1938,7 @@ def build_wide(
         pending_ups = ()
     lines, labels = agents_rows(
         view, r, width, visible_subs, labelled=view.cfg.labels,
-        per_agent=view.tool_counts.per_agent, twoline=True,
+        per_agent=view.tool_counts.per_agent, twoline=True, ups=pending_ups,
     )
     # Consume the seam slot even when the header/tasks separator directly
     # above already serves as the section rule (no token rows at this width).
