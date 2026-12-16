@@ -150,7 +150,7 @@ def test_agents_style_falls_back_to_the_first_command_in_the_chain(
         chain, background=False, elapsed=95, cpu=12.0, rss_kb=6 * 1024,
     )
     row = _agent_line(_lines(build_view([make_sub('worker-a')], (cmd,)), 160, renderer), 'main')
-    assert 'Bash[cd /home/u/audiovis/.claude/worktree…]' in row
+    assert 'Bash[cd /home/u/audiovis/.claude/worktrees/feat-mandala-promotion]' in row
     assert '&&' not in row
 
 

@@ -691,9 +691,12 @@ SHELL_COL_GAP     = 2  # spaces between the command column and each number colum
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
 SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
 
-# Max visible columns of any variable activity text (tool arg, reply line,
-# Bash command) before it is cut and suffixed with an ellipsis.
-ACTIVITY_TEXT_CAP = 36
+# Safety bound on the visible columns of any variable activity text (tool arg,
+# reply line, Bash command) before it is cut and suffixed with an ellipsis.
+# This is deliberately far wider than any row: the activity column is the last,
+# elastic field, and each row renderer truncates it to the width actually left
+# in the row, so text only shortens when it really exceeds the remaining space.
+ACTIVITY_TEXT_CAP = 400
 
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort

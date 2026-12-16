@@ -862,10 +862,10 @@ def test_subagent_activity_unknown_tool_first_value() -> None:
 
 
 def test_subagent_activity_long_arg_truncated() -> None:
-    act = ('tool_use', 'Bash', {'command': 'x' * 100})
+    act = ('tool_use', 'Bash', {'command': 'x' * 500})
     out = strip_ansi(renderer_mod.agent_status_text(act))
     arg = out.split('[', 1)[1].rstrip(']')
-    assert _visible_width(arg) == 37  # 36 chars + ellipsis
+    assert _visible_width(arg) == constants.ACTIVITY_TEXT_CAP + 1  # cap + ellipsis
 
 
 def test_subagent_activity_thinking() -> None:
@@ -933,11 +933,11 @@ def test_interleaved_tool_use_beats_trailing_text(tmp_path: Path) -> None:
 
 
 def test_text_snippet_truncates_and_empty_falls_back() -> None:
-    # A snippet wider than 36 visible columns is capped to 36 + ellipsis.
-    out = strip_ansi(renderer_mod.agent_status_text(('text', 'y' * 80, {})))
+    # A snippet wider than ACTIVITY_TEXT_CAP is capped to it + ellipsis.
+    out = strip_ansi(renderer_mod.agent_status_text(('text', 'y' * 500, {})))
     snippet = out[len(f'{GLYPH_REPLYING} '):]
     assert snippet.endswith('…')
-    assert _visible_width(snippet) == 37  # 36 cols + ellipsis
+    assert _visible_width(snippet) == constants.ACTIVITY_TEXT_CAP + 1  # cap + ellipsis
     # Empty/absent text content falls back to the `replying` placeholder.
     empty = strip_ansi(renderer_mod.agent_status_text(('text', '', {})))
     assert empty == f'{GLYPH_REPLYING} replying'
@@ -945,22 +945,29 @@ def test_text_snippet_truncates_and_empty_falls_back() -> None:
 
 # H3. Line-2 activity snippet widens with available width --------------------
 
-def test_two_line_activity_stays_capped_at_36_even_with_room() -> None:
-    # Every variable activity text is cut to ACTIVITY_TEXT_CAP + ellipsis, even
-    # on a wide row with plenty of spare width.
+def test_two_line_activity_fills_available_width_when_roomy() -> None:
+    # Activity text is not pre-cut to a short cap: a 60-col snippet on a wide
+    # row is shown in full.
     sub = _make_sub(last_activity=('text', 'y' * 60, {}))
     _, line2 = _two(sub, 136)
-    plain   = strip_ansi(line2)
-    snippet = plain.split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
-    assert snippet == 'y' * constants.ACTIVITY_TEXT_CAP + '…'
+    snippet = strip_ansi(line2).split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
+    assert snippet == 'y' * 60
 
 
-def test_two_line_activity_cap_holds_when_huge() -> None:
+def test_two_line_activity_truncates_only_at_remaining_width() -> None:
     sub = _make_sub(last_activity=('text', 'y' * 150, {}))
-    _, line2 = _two(sub, 160)
-    plain   = strip_ansi(line2)
+    _, line2 = _two(sub, 100)
+    plain = strip_ansi(line2)
+    assert _visible_width(plain) <= 100
     snippet = plain.split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
-    assert snippet == 'y' * constants.ACTIVITY_TEXT_CAP + '…'
+    assert snippet.endswith('…')
+    assert 36 < _visible_width(snippet) < 150
+
+
+def test_long_bash_command_not_cut_at_36_cols() -> None:
+    cmd = '/home/freman/.cache/uv/builds-v0/.tmpabcdef/bin/python -m pytest -q test'
+    out = strip_ansi(renderer_mod.agent_status_text(('tool_use', 'Bash', {'command': cmd})))
+    assert f'Bash[{cmd}]' in out
 
 
 def test_activity_mcp_and_tool_glyphs() -> None:
