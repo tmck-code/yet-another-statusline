@@ -130,7 +130,13 @@ class OpenSpec:
             except OSError:
                 continue
             for entry in entries:
-                if not entry.is_dir() or entry.name in _IGNORED_DIRS or entry.name.startswith('.'):
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    # stat can fail (e.g. PermissionError under a sandbox or an
+                    # untraversable mount) without iterdir() failing first.
+                    continue
+                if not is_dir or entry.name in _IGNORED_DIRS or entry.name.startswith('.'):
                     continue
                 if entry.name == 'openspec':
                     found.append(str(entry))
