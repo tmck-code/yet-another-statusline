@@ -900,14 +900,12 @@ def agents_rows(
         lines_start = 3 + stats_col + lines_off - 1
         # 'tokens' is one wider than its 5-column field: right-aligned by
         # default, free to slide one column either side of the field. An elbow
-        # inside the field leaves no room for it, so the short form is tried.
-        for tok_text in ('tokens', 'tok'):
-            n = len(tok_text)
-            lo, hi = (tok_start - 1, tok_start) if n > 5 else (tok_start, tok_start + 5 - n)
-            tok_at = clear_label_start(tok_start + 5 - n, n, lo, hi, ups)
-            if tok_at is not None:
-                break
-        labels.append((tok_text, tok_start + 5 - n if tok_at is None else tok_at))
+        # inside the field never shortens it: with no free start it keeps its
+        # preferred column and the border renderer draws it whole over the
+        # elbow (it abbreviates only to keep clear of another label).
+        lo, hi = tok_start - 1, tok_start
+        tok_at = clear_label_start(tok_start - 1, len('tokens'), lo, hi, ups)
+        labels.append(('tokens', tok_start - 1 if tok_at is None else tok_at))
         loc_at = clear_label_start(
             lines_start, len('loc'), lines_start, lines_start + 2 * lines_w, ups,
         )

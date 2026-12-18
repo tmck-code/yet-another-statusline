@@ -15,7 +15,7 @@ import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import strip_ansi
 from yas.config import Config
-from yas.constants import ICON_TERMINAL
+from yas.constants import ELLIPSIS, ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
 from yas.info.shell_commands import MAIN_AGENT_ID
@@ -538,14 +538,23 @@ def test_cohort_labels_sit_over_their_data(width: int, nsub: int, renderer, buil
         assert spans[name][1] == end, name
 
 
-@pytest.mark.parametrize('width', range(103, 160, 12))
-def test_tokens_label_avoids_an_elbow_over_its_field(width: int, renderer, build_view, make_sub, make_shell_command) -> None:
-    # A one-word description puts the tokens field under an elbow of the cost
-    # row above; the label must switch to its short form and stay over the data
-    # instead of being displaced several columns left.
+@pytest.mark.parametrize('width', range(100, 200))
+@pytest.mark.parametrize('description', ('x', 'Add labels to the main-only agent row'))
+def test_tokens_label_stays_whole_over_its_field_across_widths(width: int, description: str, renderer, build_view, make_sub, make_shell_command) -> None:
+    # A one-word description puts an elbow of the cost row above in or beside
+    # the tokens field at some widths. The label is never shortened to 'tok'
+    # and never moved off its data for that: it is drawn at its anchor, over
+    # the elbow when need be.
     cmds = (make_shell_command('make dev', elapsed=120, cpu=5.0, rss_kb=20 * 1024),)
-    view = _with_lines(build_view(_cohort(make_sub, 'x'), cmds, labels=True), 0, 0)
+    view = _with_lines(build_view(_cohort(make_sub, description), cmds, labels=True), 0, 0)
     spans, dots, _ = _agent_geometry(view, renderer, width)
+    assert 'tokens' in spans
+    assert 'tok' not in spans
+    stats = dots[-3]
+    first, last = spans['tokens']
+    # Right-aligned on the 5-column field, free to slide one column either side.
+    assert stats + 1 <= first <= stats + 2
+    assert last <= stats + 7
     _assert_labels_over_data(spans, dots)
 
 
@@ -562,3 +571,15 @@ def _geometry_spans(view: SessionView, renderer: Renderer, width: int = 160) -> 
 def test_labels_off_has_no_agent_labels(renderer, build_view) -> None:
     lines = _lines(build_view([], labels=False), 160, renderer)
     assert not any(glyphs in line for glyphs in _LABEL_GLYPHS.values() for line in lines)
+
+
+@pytest.mark.parametrize('width', range(100, 200, 3))
+def test_main_only_header_keeps_every_label_whatever_the_row_above(width: int, renderer, build_view) -> None:
+    # The elbow of the row above lands on a different column of the header as
+    # the width changes; no label is dropped or shortened because of it.
+    lines = _lines(build_view([], labels=True), width, renderer)
+    header = next(line for line in lines if 'ᵃᵍᵉⁿᵗ' in line)
+    for name in ('tokens', 'loc', 'cpu', 'mem', 'time', 'command'):
+        assert _LABEL_GLYPHS[name] in header, name
+    assert ELLIPSIS not in header
+    assert _visible_width(header) == _visible_width(lines[0])  # border width unchanged
