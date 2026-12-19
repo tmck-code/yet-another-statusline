@@ -140,7 +140,13 @@ class SessionView:
             self.session.transcript_path,
             self.cfg.agents.resource_usage,
             cache=self.parse_cache,
+            session_inflight=self._subagent_inflight_texts,
         )
+
+    def _subagent_inflight_texts(self) -> set[str]:
+        'In-flight Bash command texts of every running subagent (read only when needed).'
+        return {text for s in self._raw_subagents.subagents if s.status == 'running'
+                for text, _ in s.bash_inflight}
 
     @cached_property
     def _shell_split(self) -> ShellSplit:

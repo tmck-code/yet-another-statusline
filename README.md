@@ -266,6 +266,15 @@ columns are dropped when they would leave a row too narrow.
   whose calls are within 1 s of each other are indistinguishable, so the process
   stays with main. Several commands under one owner are aggregated (CPU and
   memory summed, elapsed = longest) and the preview gains `+N`.
+  The `+N` is always visible: a long command is cut inside the brackets
+  (`Bash[cmd…] +N`).
+- Commands run under the session's own `claude` process are all shown. A session
+  can also be served by a second `claude` process (for example after Claude Code
+  parks it into a background daemon). That process is found through
+  `<config dir>/sessions/<pid>.json` (matching session id, `jobId` or
+  `parkedJobId`, and `procStart`). Its shells are shown only when the command
+  text equals an in-flight Bash call of this session. Background commands end
+  when their task notification arrives or a `TaskStop` / `KillShell` call names them.
 - The preview always follows the live child process, never a whole `&&` / `;` / `|`
   chain. A leading `cd <path> &&` segment is dropped when a later command is shown.
 - Unknown `[agents]` keys are reported as `agents.<key>`.

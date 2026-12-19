@@ -15,9 +15,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Iterable, TypedDict
 
-from yas.constants import _sanitize, shell_cpu_cache_path
+from yas.constants import SHELL_FLIGHT_FOLD_VERSION, _sanitize, claude_sessions_dir, shell_cpu_cache_path
 from yas.info import bash_inflight
 from yas.info.parsecache import fold_file
 
@@ -50,6 +50,7 @@ class ProcEntry:
     cpu_s:     float
     elapsed_s: float
     argv:      str
+    start_ticks: int | None = None  # /proc start time in clock ticks since boot (Linux only)
 
 
 @dataclass(frozen=True)
@@ -157,9 +158,10 @@ class RunningShellCommands:
         table: list[ProcEntry] | None = None,
         self_pid: int | None = None,
         cache: TranscriptCache | None = None,
+        session_inflight: Callable[[], Iterable[str]] | None = None,
     ) -> RunningShellCommands:
         try:
-            return cls._gather(session_id, transcript_path, cfg, now, table, self_pid, cache)
+            return cls._gather(session_id, transcript_path, cfg, now, table, self_pid, cache, session_inflight)
         except Exception:
             return cls()
 
@@ -173,6 +175,7 @@ class RunningShellCommands:
         table: list[ProcEntry] | None,
         self_pid: int | None,
         cache: TranscriptCache | None = None,
+        session_inflight: Callable[[], Iterable[str]] | None = None,
     ) -> RunningShellCommands:
         now = time.time() if now is None else now
         if table is None:
@@ -199,6 +202,12 @@ class RunningShellCommands:
             if any(t.pid == self_pid for t in tree):
                 continue
             found.append((entry, cmd, tree))
+        try:
+            found.extend(related_shells(
+                session_id, claude_pid, self_pid, by_pid, kids, transcript_path, cache, session_inflight,
+            ))
+        except Exception:
+            pass  # best effort: the own process's commands are still reported
         if not found:
             return cls()
 
@@ -262,6 +271,115 @@ def select_current_process(tree: list[ProcEntry], wrapper_pid: int) -> ProcEntry
 def _basename(argv: str) -> str:
     first = argv.split(' ', 1)[0] if argv else ''
     return os.path.basename(first)
+
+
+def read_session_file(pid: int, needle: bytes) -> dict[str, Any] | None:
+    """Claude Code's `sessions/<pid>.json` for `pid`, or None.
+
+    Only a file whose bytes contain `needle` (the session's 8-character job
+    id, a prefix of every id that can match) is parsed. A missing, unreadable
+    or malformed file, or one that is not an object, is None. With the
+    fixture env set, the fixture's `session_files` map is used instead.
+    """
+    path = os.environ.get(FIXTURE_ENV)
+    if path:
+        files = json.loads(Path(path).read_text()).get('session_files', {})
+        data = files.get(str(pid))
+        return data if isinstance(data, dict) else None
+    try:
+        raw = (claude_sessions_dir() / f'{pid}.json').read_bytes()
+        if needle not in raw:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def same_session(info: dict[str, Any], session_id: str) -> bool:
+    'True when a session file names `session_id`, or a job id equal to its first 8 characters.'
+    job = session_id[:8]
+    return (
+        info.get('sessionId') == session_id
+        or info.get('jobId') == job
+        or info.get('parkedJobId') == job
+    )
+
+
+def same_process(entry: ProcEntry, info: dict[str, Any]) -> bool:
+    """Guard against PID reuse: the process is a `claude` whose start matches the file.
+
+    `procStart` is the /proc start time in clock ticks since boot, the same
+    number as `ProcEntry.start_ticks` (read from /proc/<pid>/stat). Where the
+    table has no start ticks (ps fallback) or `procStart` is not an integer,
+    only the process name check applies.
+    """
+    if _basename(entry.argv) != CLAUDE_NAME:
+        return False
+    if entry.start_ticks is None:
+        return True
+    try:
+        return int(info.get('procStart')) == entry.start_ticks  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return True
+
+
+def related_claude_pids(
+    session_id: str, own_pid: int, by_pid: dict[int, ProcEntry],
+) -> list[int]:
+    """Other live `claude` processes serving `session_id`, found via their session files.
+
+    One file read per live `claude` process, never a directory listing.
+    """
+    if len(session_id) < 8:
+        return []
+    needle = session_id[:8].encode()
+    out = []
+    for pid, entry in sorted(by_pid.items()):
+        if pid == own_pid or _basename(entry.argv) != CLAUDE_NAME:
+            continue
+        info = read_session_file(pid, needle)
+        if info is not None and same_session(info, session_id) and same_process(entry, info):
+            out.append(pid)
+    return out
+
+
+def related_shells(
+    session_id: str,
+    own_pid: int,
+    self_pid: int,
+    by_pid: dict[int, ProcEntry],
+    kids: dict[int, list[int]],
+    transcript_path: str | None,
+    cache: TranscriptCache | None,
+    session_inflight: Callable[[], Iterable[str]] | None,
+) -> list[tuple[ProcEntry, str, list[ProcEntry]]]:
+    """Bash-tool shells under the session's other claude processes.
+
+    A related process has its own session and can own shells of that other
+    session, so a shell counts only when its command text equals an in-flight
+    Bash call of this session (main transcript, or a subagent via
+    `session_inflight`).
+    """
+    pids = related_claude_pids(session_id, own_pid, by_pid)
+    if not pids:
+        return []
+    candidates = []
+    for pid in pids:
+        for kid in kids.get(pid, ()):
+            entry = by_pid[kid]
+            cmd = extract_command(entry.argv)
+            if cmd is None:
+                continue
+            tree = subtree(kid, by_pid, kids)
+            if not any(t.pid == self_pid for t in tree):
+                candidates.append((entry, cmd, tree))
+    if not candidates:
+        return []
+    texts = {text for text, _ in main_inflight(transcript_path, cache)}
+    if session_inflight is not None:
+        texts.update(session_inflight())
+    return [c for c in candidates if _sanitize(' '.join(c[1].split())) in texts]
 
 
 def find_claude_pid(by_pid: dict[int, ProcEntry], self_pid: int) -> int | None:
@@ -404,7 +522,7 @@ def read_proc_table(
         argv = raw.replace(b'\0', b' ').decode('utf-8', 'replace').strip()
         out.append(ProcEntry(
             pid=int(name), ppid=ppid, rss_kb=rss * page, cpu_s=cpu / clk,
-            elapsed_s=max(0.0, now - (btime + start / clk)), argv=argv,
+            elapsed_s=max(0.0, now - (btime + start / clk)), argv=argv, start_ticks=start,
         ))
     return out
 
@@ -541,8 +659,12 @@ def _flight_init() -> _FlightState:
 
 def _flight_fold(state: _FlightState, lines: list[bytes]) -> _FlightState:
     calls = state.setdefault('calls', {})
+    # Cheap byte pre-filter: every line `bash_inflight.fold_line` can act on has
+    # one of these: a Bash call, a tool result (`tool_use_id`), a completion
+    # notice (its hyphenated `tool-use-id` tag sits inside `<task-notification>`),
+    # or a stop call.
     for raw in lines:
-        if b'"Bash"' in raw or b'tool_use_id' in raw:
+        if b'"Bash"' in raw or b'tool_use_id' in raw or b'<task-notification>' in raw or b'"TaskStop"' in raw or b'"KillShell"' in raw:
             bash_inflight.fold_line(calls, raw.decode('utf-8', 'ignore'))
     return state
 
@@ -553,7 +675,7 @@ def main_inflight(transcript_path: str | None, cache: TranscriptCache | None = N
         return ()
     try:
         st = os.stat(transcript_path) if cache is not None else None
-        state = fold_file(cache, transcript_path, st, 'shellflight', '', _flight_init, _flight_fold)
+        state = fold_file(cache, transcript_path, st, 'shellflight', '', _flight_init, _flight_fold, SHELL_FLIGHT_FOLD_VERSION)
         return bash_inflight.inflight(state.get('calls', {}))
     except Exception:
         return ()
