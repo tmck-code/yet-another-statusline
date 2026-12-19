@@ -56,7 +56,7 @@ from yas.render.metrics import (
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer, UsagePlan, agent_status_text, clear_label_start
+from yas.renderer import Renderer, UsagePlan, agent_status_parts, clear_label_start
 from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, fmt_tok_fixed
 from yas.tokens import TickRecord
 
@@ -762,14 +762,15 @@ def _activity_row(sub: RunningSubagent, usage: AgentUsage | None) -> RunningSuba
     """Copy of `sub` with its status text set in `log_text` (the log column).
 
     `with_activity` has already rewritten `last_activity` from live-process
-    ownership; `agent_status_text` maps that activity plus live `usage` to the
+    ownership; `agent_status_parts` maps that activity plus live `usage` to the
     one status string. The description is never touched.
     """
-    text = agent_status_text(sub.last_activity, usage)
+    text, suffix = agent_status_parts(sub.last_activity, usage)
     if not text:
         return sub
     clone = copy.copy(sub)
     clone.log_text = text
+    clone.log_suffix = suffix
     return clone
 
 

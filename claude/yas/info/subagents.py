@@ -938,7 +938,7 @@ class RunningSubagent:
         'model', 'cache_read_in', 'total_input', 'last_activity', 'end_ts',
         'mtime', 'agent_id', 'jsonl_path', 'parent_id', 'spawn_depth',
         'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts', 'bash_inflight',
-        'last_activity_ts', 'log_text', 'waiting', 'bg_shell',
+        'last_activity_ts', 'log_text', 'waiting', 'bg_shell', 'log_suffix',
     )
 
     def __init__(
@@ -968,6 +968,7 @@ class RunningSubagent:
         log_text:        str = '',     # pre-formatted log-column text, overriding last_activity
         waiting:         bool = False,  # turn ended reported `completed`, but a background shell is still live
         bg_shell:        bool = False,  # an unresolved background shell is in `bash_inflight`
+        log_suffix:      str = '',     # trailing part of `log_text` (e.g. ' +2') that truncation must keep
     ) -> None:
         self.agent_type      = agent_type
         self.description      = description
@@ -993,6 +994,7 @@ class RunningSubagent:
         self.log_text         = log_text
         self.waiting          = waiting
         self.bg_shell         = bg_shell
+        self.log_suffix       = log_suffix
         # Per-run start anchor for duration display: the start of the CURRENT
         # run, not the agent's original spawn. Equals first_timestamp when
         # unset (never-resumed agents, and callers like info/workflows.py
@@ -1012,7 +1014,7 @@ class RunningSubagent:
             self.jsonl_path, self.parent_id, self.spawn_depth,
             self.status, self.run_count, self.is_fork, self.resumed,
             self.run_start_ts, self.bash_inflight, self.last_activity_ts,
-            self.log_text, self.waiting, self.bg_shell,
+            self.log_text, self.waiting, self.bg_shell, self.log_suffix,
         )
 
     __hash__ = None  # type: ignore[assignment]

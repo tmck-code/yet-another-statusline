@@ -189,39 +189,69 @@ def _tool_label(name: str, inp: dict[str, object]) -> tuple[str, str]:
     return glyph, f'{label}[{_cap_text(raw)}]'
 
 
+def fit_activity(activity: str, suffix: str, width: int) -> str:
+    """`activity` cut to `width` columns with an ellipsis.
+
+    A non-empty `suffix` (the ` +N` count, already the tail of `activity`) is
+    always kept: the command inside `Bash[...]` is cut, giving
+    `Bash[cmd…] +N`. A width too small for that falls back to the plain cut.
+    """
+    if _visible_width(activity) <= width:
+        return activity
+    if suffix and activity.endswith(f']{suffix}'):
+        body = activity[:-len(suffix) - 1]
+        keep = width - _visible_width(suffix) - 2  # closing bracket and ellipsis
+        if keep > 0:
+            return f'{body[:keep]}{ELLIPSIS}]{suffix}'
+    return activity[:max(0, width - 1)] + ELLIPSIS
+
+
 def agent_status_text(
     last_activity: tuple[str, str, dict[str, object]],
     usage: AgentUsage | None = None,
 ) -> str:
+    'The status text of `agent_status_parts`, suffix included.'
+    return ''.join(agent_status_parts(last_activity, usage))
+
+
+def agent_status_parts(
+    last_activity: tuple[str, str, dict[str, object]],
+    usage: AgentUsage | None = None,
+) -> tuple[str, str]:
     """The one status/activity formatter for every agent-section row.
 
     Output is `<glyph> <text>` in lowercase state words, or '' when the agent
     is done or the kind is unknown. Precedence: a thinking/waiting kind, then a
     non-Bash tool call or text reply, then live-process `usage` (Bash command,
     waiting on a child, thinking), then a stale Bash call.
+
+    Returns `(text, suffix)`: the ` +N` count of a multi-command Bash row is
+    returned apart so row truncation can keep it visible; every other row has
+    an empty suffix.
     """
     kind, name, inp = last_activity
     if kind == 'thinking':
-        return f'{GLYPH_THINKING} thinking'
+        return f'{GLYPH_THINKING} thinking', ''
     if kind == 'waiting':
-        return f'{GLYPH_WAITING} waiting'
+        return f'{GLYPH_WAITING} waiting', ''
     if kind == 'text':
-        return f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}'
+        return f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}', ''
     if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
         glyph, label = _tool_label(name, inp)
-        return f'{glyph} {label}'
+        return f'{glyph} {label}', ''
     if usage is not None:
         if usage.command:
             extra = usage.command_count - 1
-            return f'{GLYPH_TOOL} Bash[{_cap_text(usage.command)}]' + (f' +{extra}' if extra > 0 else '')
+            suffix = f' +{extra}' if extra > 0 else ''
+            return f'{GLYPH_TOOL} Bash[{_cap_text(usage.command)}]{suffix}', suffix
         if usage.waiting:
-            return f'{GLYPH_WAITING} waiting'
+            return f'{GLYPH_WAITING} waiting', ''
         if usage.thinking:
-            return f'{GLYPH_THINKING} thinking'
+            return f'{GLYPH_THINKING} thinking', ''
     if kind == 'tool_use':
         glyph, label = _tool_label(name, inp)
-        return f'{glyph} {label}'
-    return ''
+        return f'{glyph} {label}', ''
+    return '', ''
 
 
 # ---------------------------------------------------------------------------
@@ -1484,8 +1514,7 @@ class Renderer:
                 if avail_act >= gap:
                     act_w    = avail_act - gap
                     activity = self._row_activity(sub)
-                    if _visible_width(activity) > act_w:
-                        activity = activity[:max(0, act_w - 1)] + ELLIPSIS
+                    activity = fit_activity(activity, sub.log_suffix, act_w)
                     if is_done:
                         activity = _strike_activity(activity)  # after truncation
                     line1 = f'{line1} {dot_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{activity}{self.R}'
@@ -1504,8 +1533,7 @@ class Renderer:
             target_w2    = max(1, target_w - prefix_w)
             avail2       = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
             activity     = self._row_activity(sub)
-            if _visible_width(activity) > avail2:
-                activity = activity[:max(0, avail2 - 1)] + ELLIPSIS
+            activity = fit_activity(activity, sub.log_suffix, avail2)
             left2_w = 6 + _visible_width(activity)  # measured before the strike
             if is_done:
                 activity = _strike_activity(activity)  # after truncation
@@ -1635,8 +1663,7 @@ class Renderer:
             avail_n = target_w - front_n_w - 3  # ' · '
             if avail_n >= 12:
                 activity = self._row_activity(sub)
-                if _visible_width(activity) > avail_n:
-                    activity = activity[:max(0, avail_n - 1)] + ELLIPSIS
+                activity = fit_activity(activity, sub.log_suffix, avail_n)
                 if activity:
                     act_seg   = f' {dot_n_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{activity}{self.R}'
                     act_seg_w = 3 + _visible_width(activity)
