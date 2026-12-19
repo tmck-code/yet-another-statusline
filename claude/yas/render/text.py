@@ -85,7 +85,10 @@ def _is_wide(ch: str) -> bool:
 
 
 def _visible_width(s: str) -> int:
-    plain = _ANSI_RE.sub('', s)
+    plain = _ANSI_RE.sub('', s) if '\x1b' in s else s
+    # Every wide codepoint is >= U+1F300, so text below that is its own width.
+    if plain.isascii() or max(plain) < '\U0001F300':
+        return len(plain)
     return sum(2 if _is_wide(ch) else 1 for ch in plain)
 
 
@@ -219,6 +222,15 @@ def _middle_ellipsis(text: str, max_w: int) -> str:
         return text
     left_vis  = (max_w - 1) // 2
     right_vis = max_w - 1 - left_vis
+
+    # Escape-free text (the common case: long prompt lines) needs no
+    # tokeniser; the cut is plain slicing, with the same wide-char trim below.
+    if '\x1b' not in text:
+        prefix_s = text[:left_vis]
+        suffix_s = text[len(text) - right_vis:] if right_vis > 0 else ''
+        if _visible_width(prefix_s + ELLIPSIS + suffix_s) > max_w:
+            prefix_s = prefix_s[:-1]
+        return prefix_s + ELLIPSIS + suffix_s
 
     # Tokenise into (is_escape, string) pairs to preserve ANSI across the cut.
     tokens: list[tuple[bool, str]] = []

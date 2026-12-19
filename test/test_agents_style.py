@@ -1,4 +1,4 @@
-"""The `[shell_commands] style = "agents"` layout mode.
+"""The agents layout (every agent row, main included, with shared resource columns).
 
 Main is always the first agent row; every row carries its command preview or
 thinking state plus the shared cpu/mem/time columns. The separate shell
@@ -14,12 +14,13 @@ import pytest
 import yas.info.subagents as subagents_mod
 import yas.layout as layout
 from helper import strip_ansi
-from yas.config import Config, ShellCommandsConfig
-from yas.constants import ICON_TERMINAL
+from yas.config import Config
+from yas.constants import ELLIPSIS, ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
-from yas.info.shell_commands import MAIN_AGENT_ID, RunningShellCommands
+from yas.info.shell_commands import MAIN_AGENT_ID
 from yas.info.parsecache import TranscriptCache
+from yas.info.toolcounts import ToolCounts
 from yas.render.text import _visible_width
 from yas.renderer import Renderer
 from yas.tokens import TickRecord, TokenLog
@@ -42,10 +43,9 @@ def build_view(make_view):
         *,
         activity: MainActivity | None = None,
         labels: bool = False,
-        command_mode: str = 'chain',
     ) -> SessionView:
         return make_view(
-            cfg      = Config(labels=labels, shell_commands=ShellCommandsConfig(style='agents', command_mode=command_mode)),
+            cfg      = Config(labels=labels),
             subs     = subs,
             commands = tuple(cmds),
             now      = NOW,
@@ -77,6 +77,13 @@ def test_main_is_always_first_and_present_without_subagents(monkeypatch: pytest.
     main = _agent_line(lines, 'main')
     assert 'main' in main
     assert {_visible_width(line) for line in lines} == {width}
+
+
+def test_main_row_shows_its_own_loc_pair(renderer, build_view) -> None:
+    view = build_view([])
+    view.__dict__['tool_counts'] = ToolCounts(main_lines=(1234, 56))
+    main = _agent_line(_lines(view, 160, renderer), 'main')
+    assert '1.23K' in main and '56' in main
 
 
 @pytest.mark.parametrize('width', (50, 70, 140))
@@ -147,23 +154,6 @@ def test_agents_style_falls_back_to_the_first_command_in_the_chain(
     assert '&&' not in row
 
 
-def test_agents_style_always_gathers_in_current_mode(make_view) -> None:
-    seen: dict[str, str] = {}
-
-    def fake_from_session(cls, sid, transcript, cfg, **kw):
-        seen['mode'] = cfg.command_mode
-        return RunningShellCommands()
-
-    view = make_view(
-        cfg=Config(shell_commands=ShellCommandsConfig(style='agents', command_mode='chain')),
-        now=NOW,
-        shell_from_session=fake_from_session,
-    )
-    assert view.shell_commands.count == 0
-    assert seen['mode'] == 'current'
-
-
-
 def test_thinking_subagent_shows_zero_resources_and_timer(monkeypatch: pytest.MonkeyPatch, renderer, build_view, make_sub, make_shell_command) -> None:
     subs = [make_sub('worker-a', thinking_s=27)]
     lines = _lines(build_view(subs, (make_shell_command('make dev'),)), 160, renderer)
@@ -204,7 +194,7 @@ def test_orchestrator_waiting_on_a_running_child_shows_zero_resources_and_timer(
     parent.last_activity = ('text', 'dispatched the workers', {})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
     row = _agent_line(_lines(build_view([parent, child], ()), 160, renderer), 'orchestrator')
-    assert '✻ Waiting…' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '0:47' in row
 
@@ -215,7 +205,7 @@ def test_main_waiting_on_a_top_level_subagent_shows_zero_resources_and_timer(
 ) -> None:
     child = make_sub('worker', start_ago=63)
     row = _agent_line(_lines(build_view([child], ()), 160, renderer), 'main')
-    assert '✻ Waiting…' in row
+    assert 'waiting' in row
     assert '0%' in row and '0M' in row
     assert '1:03' in row
 
@@ -224,10 +214,10 @@ def test_parent_running_a_command_is_not_waiting(monkeypatch: pytest.MonkeyPatch
     parent = make_sub('orchestrator', commands=(('cargo build', 95),))
     parent.last_activity = ('tool_use', 'Bash', {'command': 'cargo build'})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
-    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),), command_mode='current')
+    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),))
     row = _agent_line(_lines(view, 160, renderer), 'orchestrator')
     assert 'Bash[cargo build]' in row
-    assert '✻ Waiting…' not in row
+    assert 'waiting' not in row
 
 
 def test_running_agent_with_no_live_command_falls_back_to_thinking(monkeypatch: pytest.MonkeyPatch, renderer, build_view, make_sub) -> None:
@@ -238,7 +228,7 @@ def test_running_agent_with_no_live_command_falls_back_to_thinking(monkeypatch: 
     sub.last_activity = ('tool_use', 'Bash', {'command': 'cargo test'})
     lines = _lines(build_view([sub]), 160, renderer)
     row = _agent_line(lines, 'worker-a')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert '0%' in row and '0M' in row
     assert re.search(r'0:0[1-3]', row)
 
@@ -298,7 +288,7 @@ def test_thinking_is_not_masked_by_an_owned_background_bash_process(
     sub = make_sub('worker-a', commands=(('cargo build', 95),), thinking_s=27)
     cmds = (make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024),)
     row = _agent_line(_lines(build_view([sub], cmds), 160, renderer), 'worker-a')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     # The process still drives the resource columns.
     assert '12%' in row and '100M' in row
@@ -376,7 +366,7 @@ def test_main_thinking_is_not_masked_by_an_owned_background_bash_process(
     )
     cmds = (make_shell_command('cargo build', elapsed=95, cpu=12.0, rss_kb=100 * 1024),)
     row = _agent_line(_lines(build_view([], cmds, activity=activity), 160, renderer), 'main')
-    assert '✻ Thinking…' in row
+    assert 'thinking' in row
     assert 'Bash[' not in row
     # The owned process still drives the resource columns (and their timers).
     assert '12%' in row and '100M' in row and '1:35' in row
@@ -429,3 +419,167 @@ def test_older_cached_fold_without_activity_timestamp_is_refolded(tmp_home: Path
 
 def test_main_agent_id_is_reserved() -> None:
     assert MAIN_AGENT_ID == '__main__'
+
+
+@pytest.mark.parametrize('width', (70, 140, 160))
+def test_main_only_row_keeps_the_labelled_resource_columns(width: int, renderer, build_view) -> None:
+    lines = _lines(build_view([], labels=True), width, renderer)
+    sep = next(line for line in lines if 'ᵃᵍᵉⁿᵗ' in line)
+    assert 'ᶜᵖᵘ' in sep and 'ᵐᵉᵐ' in sep and 'ᵗⁱᵐᵉ' in sep
+    assert {_visible_width(line) for line in lines} == {width}
+
+
+def test_main_only_labels_sit_at_the_same_columns_as_with_subagents(renderer, build_view, make_sub, make_shell_command) -> None:
+    sub = make_sub('worker-a', commands=(('cargo build', 95),))
+    cohort = build_view([sub], (make_shell_command('cargo build', elapsed=95),), labels=True)
+    cols = {}
+    for name, view in (('main', build_view([], labels=True)), ('cohort', cohort)):
+        sep = next(line for line in _lines(view, 160, renderer) if 'ᵃᵍᵉⁿᵗ' in line)
+        cols[name] = [sep.index(label) for label in ('ᵐᵉᵐ', 'ᵗⁱᵐᵉ')]
+    assert cols['main'] == cols['cohort']
+
+
+def test_main_only_row_without_labels_has_no_empty_resource_columns(renderer, build_view) -> None:
+    lines = _lines(build_view([], labels=False), 160, renderer)
+    assert not any('ᵐᵉᵐ' in line for line in lines)
+
+
+def _label_cols(view: SessionView, renderer: Renderer, width: int = 160) -> dict[str, int]:
+    sep = next(line for line in _lines(view, width, renderer) if 'ᵃᵍᵉⁿᵗ' in line)
+    names = {'tokens': 'ᵗᵒᵏᵉⁿˢ', 'loc': 'ˡᵒᶜ', 'cpu': 'ᶜᵖᵘ', 'mem': 'ᵐᵉᵐ', 'time': 'ᵗⁱᵐᵉ'}
+    return {name: sep.index(glyphs) for name, glyphs in names.items() if glyphs in sep}
+
+
+def test_main_only_row_labels_tokens_loc_cpu_mem_time(renderer, build_view) -> None:
+    assert set(_label_cols(build_view([], labels=True), renderer)) == {'tokens', 'loc', 'cpu', 'mem', 'time'}
+
+
+def test_cohort_row_labels_tokens_loc_cpu_mem_time(renderer, build_view, make_sub, make_shell_command) -> None:
+    sub = make_sub('worker-a', commands=(('cargo build', 95),))
+    view = build_view([sub], (make_shell_command('cargo build', elapsed=95),), labels=True)
+    assert set(_label_cols(view, renderer)) == {'tokens', 'loc', 'cpu', 'mem', 'time'}
+
+
+_LABEL_GLYPHS = {
+    'tokens': 'ᵗᵒᵏᵉⁿˢ', 'tok': 'ᵗᵒᵏ', 'loc': 'ˡᵒᶜ', 'cpu': 'ᶜᵖᵘ', 'mem': 'ᵐᵉᵐ', 'time': 'ᵗⁱᵐᵉ',
+    'command': 'ᶜᵒᵐᵐᵃⁿᵈ',
+}
+
+
+def _label_spans(sep: str) -> dict[str, tuple[int, int]]:
+    'Visible column span (first, last) of each agent label on the border row.'
+    spans = {}
+    for name, glyphs in _LABEL_GLYPHS.items():
+        if name == 'tok' and _LABEL_GLYPHS['tokens'] in sep:
+            continue
+        if glyphs in sep:
+            first = _visible_width(sep[:sep.index(glyphs)])
+            spans[name] = (first, first + len(glyphs) - 1)
+    return spans
+
+
+def _agent_geometry(view: SessionView, renderer: Renderer, width: int):
+    'Label spans plus the visible columns of the main row `·` separators.'
+    lines = _lines(view, width, renderer)
+    index = next(i for i, line in enumerate(lines) if 'ᵃᵍᵉⁿᵗ' in line)
+    main = lines[index + 1]
+    dots = [_visible_width(main[:i]) for i, ch in enumerate(main) if ch == '·']
+    return _label_spans(lines[index]), dots, main
+
+
+def _cohort(make_sub, description: str = 'Add labels to the main-only agent row'):
+    return [make_sub('yas-editor', description=description, billed_in=61000, jsonl_path='/p/a.jsonl')]
+
+
+def _with_lines(view: SessionView, read: int, changed: int) -> SessionView:
+    view.__dict__['tool_counts'] = ToolCounts(main_lines=(read, changed), per_agent={'/p/a.jsonl': (read, changed)})
+    return view
+
+
+def _assert_labels_over_data(spans: dict[str, tuple[int, int]], dots: list[int], *, command: bool = True) -> None:
+    'Dots are `[name, stats, lines, activity]`: the tokens field is 5 columns after the stats dot.'
+    stats, lines, activity = dots[-3], dots[-2], dots[-1]
+    tokens = spans.get('tokens') or spans['tok']
+    assert tokens[1] <= stats + 7 and tokens[0] >= stats + 1
+    assert len(set(range(tokens[0], tokens[1] + 1)) & set(range(stats + 2, stats + 7))) >= 2
+    assert lines + 2 <= spans['loc'][0] <= lines + 2 + 2 * 5
+    if command:
+        assert activity + 2 <= spans['command'][0] <= activity + 10
+
+
+@pytest.mark.parametrize('width', (70, 140, 160))
+def test_main_only_labels_sit_over_their_data(width: int, renderer, build_view) -> None:
+    spans, dots, main = _agent_geometry(build_view([], labels=True), renderer, width)
+    assert len(dots) == 4
+    _assert_labels_over_data(spans, dots)
+    stats = dots[1]
+    # Right-aligned over the 5-column tokens field; one column right when an
+    # elbow of the row above sits on the left-most column of that span.
+    assert spans['tokens'] == (stats + 1, stats + 6) or (width > 100 and spans['tokens'] == (stats + 2, stats + 7))
+    assert spans['loc'][0] == dots[2] + 2
+    if width == 70:
+        assert spans['command'][0] == dots[3] + 2
+
+
+@pytest.mark.parametrize('width', (140, 160, 200))
+@pytest.mark.parametrize('nsub', (1, 3))
+def test_cohort_labels_sit_over_their_data(width: int, nsub: int, renderer, build_view, make_sub, make_shell_command) -> None:
+    subs = [make_sub(f'yas-editor{i}', description='Add labels to the main-only agent row', billed_in=61000,
+                     jsonl_path=f'/p/{i}.jsonl') for i in range(nsub)]
+    cmds = (make_shell_command('make dev', elapsed=120, cpu=5.0, rss_kb=20 * 1024),)
+    view = build_view(subs, cmds, labels=True)
+    view.__dict__['tool_counts'] = ToolCounts(
+        main_lines=(1234, 56), per_agent={f'/p/{i}.jsonl': (1360, 90) for i in range(nsub)},
+    )
+    spans, dots, main = _agent_geometry(view, renderer, width)
+    _assert_labels_over_data(spans, dots)
+    for name, pattern in (('cpu', r'\d+%'), ('mem', r'\d+M'), ('time', r'\d+:\d\d(?= ·)')):
+        end = _visible_width(main[:re.search(pattern, main).end()]) - 1
+        assert spans[name][1] == end, name
+
+
+@pytest.mark.parametrize('width', range(100, 200))
+@pytest.mark.parametrize('description', ('x', 'Add labels to the main-only agent row'))
+def test_tokens_label_stays_whole_over_its_field_across_widths(width: int, description: str, renderer, build_view, make_sub, make_shell_command) -> None:
+    # A one-word description puts an elbow of the cost row above in or beside
+    # the tokens field at some widths. The label is never shortened to 'tok'
+    # and never moved off its data for that: it is drawn at its anchor, over
+    # the elbow when need be.
+    cmds = (make_shell_command('make dev', elapsed=120, cpu=5.0, rss_kb=20 * 1024),)
+    view = _with_lines(build_view(_cohort(make_sub, description), cmds, labels=True), 0, 0)
+    spans, dots, _ = _agent_geometry(view, renderer, width)
+    assert 'tokens' in spans
+    assert 'tok' not in spans
+    stats = dots[-3]
+    first, last = spans['tokens']
+    # Right-aligned on the 5-column field, free to slide one column either side.
+    assert stats + 1 <= first <= stats + 2
+    assert last <= stats + 7
+    _assert_labels_over_data(spans, dots)
+
+
+def test_command_label_is_present_over_the_activity_column(renderer, build_view, make_sub, make_shell_command) -> None:
+    cmds = (make_shell_command('make dev', elapsed=120, cpu=5.0, rss_kb=20 * 1024),)
+    for view in (build_view([], labels=True), build_view(_cohort(make_sub), cmds, labels=True)):
+        assert 'command' in _geometry_spans(view, renderer)
+
+
+def _geometry_spans(view: SessionView, renderer: Renderer, width: int = 160) -> dict[str, tuple[int, int]]:
+    return _agent_geometry(view, renderer, width)[0]
+
+
+def test_labels_off_has_no_agent_labels(renderer, build_view) -> None:
+    lines = _lines(build_view([], labels=False), 160, renderer)
+    assert not any(glyphs in line for glyphs in _LABEL_GLYPHS.values() for line in lines)
+
+
+@pytest.mark.parametrize('width', range(100, 200, 3))
+def test_main_only_header_keeps_every_label_whatever_the_row_above(width: int, renderer, build_view) -> None:
+    # The elbow of the row above lands on a different column of the header as
+    # the width changes; no label is dropped or shortened because of it.
+    lines = _lines(build_view([], labels=True), width, renderer)
+    header = next(line for line in lines if 'ᵃᵍᵉⁿᵗ' in line)
+    for name in ('tokens', 'loc', 'cpu', 'mem', 'time', 'command'):
+        assert _LABEL_GLYPHS[name] in header, name
+    assert ELLIPSIS not in header
+    assert _visible_width(header) == _visible_width(lines[0])  # border width unchanged
