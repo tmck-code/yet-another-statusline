@@ -183,3 +183,25 @@
 # cache_creation = 1.25
 # cache_read     = 0.1
 # output         = 5.0
+
+# Running Bash-tool commands are always collected and shown in the agents tree.
+# There is no [shell_commands] table; a leftover one is reported as an ignored
+# key, and ops/install.sh comments out removed keys in an existing yas.toml.
+# Warn colours are fixed at 80 % CPU and 1024 MB memory.
+
+# [agents]
+# tree_max_height = 7
+#   Max rows in the agent section, counting the main row (integer > 0). Whole
+#   parent+children groups are dropped, oldest first, to fit. Default 7 (main + 6).
+# finished_display_seconds = 30
+#   Seconds a finished agent stays visible (number > 0). It is a maximum: rows can
+#   still be dropped sooner to fit tree_max_height. Default 30.
+#
+# [agents.resource_usage]   # or inline: resource_usage = { cpu = "current", ... }
+# cpu     = "current"   # "current" | "average" | "disabled"
+# memory  = "current"   # "current" | "disabled"
+# elapsed = "enabled"   # "enabled" | "disabled"
+#   Columns shown on each agent row (summed per agent, elapsed = longest).
+#   Bad values fall back to the default and are reported. Old bool forms
+#   (resource_usage = false, cpu = true) are rejected and reported.
+#   Unknown keys in [agents] are reported as errors.

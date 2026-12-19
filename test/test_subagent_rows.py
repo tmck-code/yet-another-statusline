@@ -841,45 +841,45 @@ def test_one_line_no_timestamp_fallback() -> None:
     assert '0:00' in out
 
 
-# H. subagent_activity formatter (unchanged) ---------------------------------
+# H. agent_status_text formatter ---------------------------------
 
 def test_subagent_activity_bash_extracts_command() -> None:
     act = ('tool_use', 'Bash', {'command': 'pytest -q tests/'})
-    out = strip_ansi(_r.subagent_activity(act))
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     assert 'Bash[pytest -q tests/]' in out
 
 
 def test_subagent_activity_read_extracts_basename() -> None:
     act = ('tool_use', 'Read', {'file_path': '/home/x/very/deep/path/file.py'})
-    out = strip_ansi(_r.subagent_activity(act))
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     assert 'Read[file.py]' in out
 
 
 def test_subagent_activity_unknown_tool_first_value() -> None:
     act = ('tool_use', 'NovelTool', {'foo': 'bar', 'baz': 'qux'})
-    out = strip_ansi(_r.subagent_activity(act))
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     assert 'NovelTool[bar]' in out
 
 
 def test_subagent_activity_long_arg_truncated() -> None:
-    act = ('tool_use', 'Bash', {'command': 'x' * 100})
-    out = strip_ansi(_r.subagent_activity(act))
+    act = ('tool_use', 'Bash', {'command': 'x' * 500})
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     arg = out.split('[', 1)[1].rstrip(']')
-    assert _visible_width(arg) == 37  # 36 chars + ellipsis
+    assert _visible_width(arg) == constants.ACTIVITY_TEXT_CAP + 1  # cap + ellipsis
 
 
 def test_subagent_activity_thinking() -> None:
-    out = strip_ansi(_r.subagent_activity(('thinking', '', {})))
-    assert '(thinking)' in out
+    out = strip_ansi(renderer_mod.agent_status_text(('thinking', '', {})))
+    assert out == f'{constants.GLYPH_THINKING} thinking'
 
 
 def test_subagent_activity_replying() -> None:
-    out = strip_ansi(_r.subagent_activity(('text', '', {})))
-    assert '(replying)' in out
+    out = strip_ansi(renderer_mod.agent_status_text(('text', '', {})))
+    assert out == f'{GLYPH_REPLYING} replying'
 
 
 def test_subagent_activity_empty() -> None:
-    assert _r.subagent_activity(('', '', {})) == ''
+    assert renderer_mod.agent_status_text(('', '', {})) == ''
 
 
 # H2. Activity selection: text snippet vs tool_use precedence ----------------
@@ -911,7 +911,7 @@ def test_text_only_message_renders_replying_snippet(tmp_path: Path) -> None:
     )
     assert act[0] == 'text'
     assert act[1] == 'Investigating the failing test'
-    out = strip_ansi(_r.subagent_activity(act))
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     assert out == f'{GLYPH_REPLYING} Investigating the failing test'
 
 
@@ -926,45 +926,56 @@ def test_interleaved_tool_use_beats_trailing_text(tmp_path: Path) -> None:
         tmp_path,
     )
     assert act[0] == 'tool_use'
-    out = strip_ansi(_r.subagent_activity(act))
+    out = strip_ansi(renderer_mod.agent_status_text(act))
     assert 'Bash[pytest -q]' in out      # tool verb wins
     assert 'running now' not in out      # trailing text snippet suppressed
     assert GLYPH_REPLYING not in out     # not the replying glyph
 
 
 def test_text_snippet_truncates_and_empty_falls_back() -> None:
-    # A snippet wider than 36 visible columns is capped to 36 + ellipsis.
-    out = strip_ansi(_r.subagent_activity(('text', 'y' * 80, {})))
+    # A snippet wider than ACTIVITY_TEXT_CAP is capped to it + ellipsis.
+    out = strip_ansi(renderer_mod.agent_status_text(('text', 'y' * 500, {})))
     snippet = out[len(f'{GLYPH_REPLYING} '):]
     assert snippet.endswith('…')
-    assert _visible_width(snippet) == 37  # 36 cols + ellipsis
-    # Empty/absent text content falls back to the (replying) placeholder.
-    empty = strip_ansi(_r.subagent_activity(('text', '', {})))
-    assert empty == f'{GLYPH_REPLYING} (replying)'
+    assert _visible_width(snippet) == constants.ACTIVITY_TEXT_CAP + 1  # cap + ellipsis
+    # Empty/absent text content falls back to the `replying` placeholder.
+    empty = strip_ansi(renderer_mod.agent_status_text(('text', '', {})))
+    assert empty == f'{GLYPH_REPLYING} replying'
 
 
 # H3. Line-2 activity snippet widens with available width --------------------
 
-def test_two_line_activity_widens_beyond_36_when_room() -> None:
-    # A text snippet 60 cols wide (>36, <=100) renders in full on a wide row,
-    # rather than being capped to the old 36+ellipsis cap.
+def test_two_line_activity_fills_available_width_when_roomy() -> None:
+    # Activity text is not pre-cut to a short cap: a 60-col snippet on a wide
+    # row is shown in full.
     sub = _make_sub(last_activity=('text', 'y' * 60, {}))
     _, line2 = _two(sub, 136)
-    plain   = strip_ansi(line2)
-    snippet = plain.split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
-    assert '…' not in snippet                  # not truncated
-    assert _visible_width(snippet) == 60       # full 60 cols, not 37
+    snippet = strip_ansi(line2).split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
+    assert snippet == 'y' * 60
 
 
-def test_two_line_activity_caps_at_100_when_huge() -> None:
-    # A snippet far wider than 100 caps at 100 cols + ellipsis even on a very
-    # wide row, instead of expanding unbounded.
+def test_two_line_activity_truncates_only_at_remaining_width() -> None:
     sub = _make_sub(last_activity=('text', 'y' * 150, {}))
-    _, line2 = _two(sub, 160)
-    plain   = strip_ansi(line2)
+    _, line2 = _two(sub, 100)
+    plain = strip_ansi(line2)
+    assert _visible_width(plain) <= 100
     snippet = plain.split(f'{GLYPH_REPLYING} ', 1)[1].rstrip()
     assert snippet.endswith('…')
-    assert _visible_width(snippet) == 101       # 100 cols + ellipsis
+    assert 36 < _visible_width(snippet) < 150
+
+
+def test_long_bash_command_not_cut_at_36_cols() -> None:
+    cmd = '/home/freman/.cache/uv/builds-v0/.tmpabcdef/bin/python -m pytest -q test'
+    out = strip_ansi(renderer_mod.agent_status_text(('tool_use', 'Bash', {'command': cmd})))
+    assert f'Bash[{cmd}]' in out
+
+
+def test_activity_mcp_and_tool_glyphs() -> None:
+    out = renderer_mod.agent_status_text(('tool_use', 'mcp__github__get_issue', {'number': 7}))
+    assert out == f'{constants.GLYPH_MCP} github:get_issue[7]'
+    out = renderer_mod.agent_status_text(('tool_use', 'Read', {'file_path': '/a/b.py'}))
+    assert out == f'{constants.GLYPH_TOOL} Read[b.py]'
+    assert renderer_mod.agent_status_text(('waiting', '', {})) == f'{constants.GLYPH_WAITING} waiting'
 
 
 # I. build_wide integration --------------------------------------------------
@@ -1726,14 +1737,14 @@ def test_build_wide_tree_mode_renders_branches(monkeypatch: pytest.MonkeyPatch) 
     assert len(kid_lines) == 2                     # one line per subagent
     # All three default to still-running, so every connector segment is
     # active (solid '─'/'│'), not dashed.
-    assert ' ├─── ' in kid_lines[0] and 'kid-one' in kid_lines[0] and 'Bash[' in kid_lines[0]
+    assert ' ├─── ' in kid_lines[0] and 'kid-one' in kid_lines[0]
     assert ' └─── ' in kid_lines[1] and 'kid-two' in kid_lines[1] and 'Read[' in kid_lines[1]
     # tree mode stacks single-column even above TWO_COL_SUBAGENT_WIDTH; the root
-    # is a single line carrying its own activity, no separate continuation row.
-    # The root branches off the implicit main thread and — as the sole
-    # top-level agent with two children — gets its own '└┬' elbow.
+    # is a single line, no separate continuation row. The root branches off the
+    # implicit main thread and — as the sole top-level agent with two live
+    # children — gets its own '└┬' elbow and a waiting activity.
     root_lines = [ln for ln in out if 'root-agent' in ln]
-    assert len(root_lines) == 1 and '└┬─ ' in root_lines[0] and 'Task[' in root_lines[0]
+    assert len(root_lines) == 1 and '└┬─ ' in root_lines[0] and 'waiting' in root_lines[0]
     # Description and activity columns line up across depths: root (its own
     # elbow, longer type name) vs the indented children (shorter names).
     all_rows  = root_lines + kid_lines

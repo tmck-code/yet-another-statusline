@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.9.9'
+VERSION    = '0.11.0'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -70,6 +70,10 @@ def transcript_cache_path(session_id: str) -> Path:
     return cache_dir() / f'transcripts.{session_id}.json'
 
 
+def shell_cpu_cache_path(session_id: str) -> Path:
+    return cache_dir() / f'shell-cpu.{session_id}.json'
+
+
 def tokens_log() -> Path:
     return runtime_dir() / 'tokens.log'
 
@@ -111,6 +115,14 @@ def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
 
 
+# Default auto-compact window (tokens) per model context-window size. The host
+# payload does not carry it. Sizes absent here default to the full window.
+AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
+    1_000_000: 400_000,
+}
+AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+
+
 MIN_WIDTH    = 40
 DEFAULT_MAX_WIDTH    = 140
 # Repo-levels (not path segments) the OpenSpec downward scan descends below
@@ -135,7 +147,9 @@ DEFAULT_LABELS         = False
 DEFAULT_CONTEXT_STATE      = False
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
-TRANSCRIPT_CACHE_VERSION   = 3
+TRANSCRIPT_CACHE_VERSION   = 4
+# Schema version of the per-subagent parse fold state; bump on any state shape change.
+PARSE_FOLD_VERSION         = 3
 TRANSCRIPT_CACHE_KEEP_SECONDS = 86400.0  # 24 h — comfortably beyond ABANDONED_HORIZON_SECONDS = 1800
 TRANSCRIPT_CACHE_SUBKEY_MAX = 4          # max sub-keys retained per transcript per result kind
 DEFAULT_TRANSCRIPT_CACHE   = True
@@ -366,7 +380,7 @@ GLYPH_PLUGINS       = '\uf1e6' # nf-fa-plug         (plugins label)
 GLYPH_HELPER        = '\uf4cd' # nf-mdi-star_circle (5h rate-limit helper)
 ICON_TOK_RATE       = '\U000f18a7'  # nf-md gauge         (t/m rate label)
 GLYPH_MODEL         = '\U000f08b9' # nf-md-monitor-dashboard
-GLYPH_THINKING      = '\U000f1a53' # nf-md-brain
+GLYPH_THINKING      = '\U000f09d1' # nf-md-brain
 GLYPH_LINES_READ    = '\uf441'  # nf-oct-eye
 GLYPH_LINES_CHANGED = '\uf448'  # nf-oct-pencil
 GLYPH_TASKS         = '\U000f08a8'  # nf-md-clipboard-check-outline (Task Row marker)
@@ -378,10 +392,14 @@ GLYPH_TRASH         = '\U000f0a7a' # nf-md-trash_can     (git deleted count)
 GLYPH_RENAMED       = '\U000f1031' # nf-md-file_move     (git renamed count)
 GLYPH_CONTINUATION  = '└'  # U+2514 BOX DRAWINGS LIGHT UP AND RIGHT
 GLYPH_REPLYING      = '\U000f0189'  # nf-md-message  (replying state)
+GLYPH_WAITING       = '\U000f04b2'  # nf-md-sleep (waiting state)
+GLYPH_TOOL          = '\U000f05b7'  # nf-md-wrench     (tool-call state)
+GLYPH_MCP           = '\U000f109b'  # nf-md-api        (MCP tool-call state)
 GLYPH_HOURGLASS     = '\uf253' # nf-fa-hourglass_half (subagent context size)
 GLYPH_PIE           = '\uf200' # nf-fa-pie_chart     (subagent session share)
 GLYPH_CONFIG_WARN   = '\u26a0' # U+26A0 WARNING SIGN (config-error row marker)
 GLYPH_CACHE         = '\uf49b'  # nf-oct-cache  (cache countdown)
+ICON_TERMINAL       = '\uf120'  # nf-fa-terminal  (shell commands section)
 GLYPH_WF_HEADER     = '\u25b8'  # \u25b8 U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE (workflow run header)
 GLYPH_WF_SUMMARY    = '\u2514'  # \u2514 U+2514 BOX DRAWINGS LIGHT UP AND RIGHT (workflow run summary)
 GLYPH_WF_CURRENT    = '\u276f'  # \u276f U+276F HEAVY RIGHT-POINTING ANGLE QUOTATION MARK ORNAMENT (current-phase marker)
@@ -479,10 +497,14 @@ ASCII_GLYPHS: dict[str, str] = {
     GLYPH_TRASH:        '-',
     GLYPH_RENAMED:      '>',
     GLYPH_REPLYING:     ':',
+    GLYPH_WAITING:      '.',
+    GLYPH_TOOL:         '>',
+    GLYPH_MCP:          '@',
     GLYPH_HOURGLASS:    'H',
     GLYPH_PIE:          '%',
     GLYPH_CACHE:        '~',
     GLYPH_CLEAR:        'C',
+    ICON_TERMINAL:      '>',
     ICON_LIMIT_5H:      'T',
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
@@ -593,10 +615,14 @@ UNICODE_PUA: dict[str, str] = {
     GLYPH_TRASH:        '⌫',  # trash-can
     GLYPH_RENAMED:      '⇄',  # file-move
     GLYPH_REPLYING:     '»',  # message
+    GLYPH_WAITING:      '☾',  # sleep
+    GLYPH_TOOL:         '⌥',  # wrench
+    GLYPH_MCP:          '⇌',  # api
     GLYPH_HOURGLASS:    '⧖',  # hourglass
     GLYPH_PIE:          '◕',  # pie-chart
     GLYPH_CACHE:        '↻',  # cache
     GLYPH_CLEAR:        '⟳',  # refresh (since-last-/clear)
+    ICON_TERMINAL:      '›',  # terminal prompt (shell commands)
     ICON_LIMIT_5H:      '◴',  # 5h rate-limit timer
     ICON_LIMIT_7D:      '◵',  # 7d rate-limit window
     GLYPH_MODEL_LIGHT:  '⊡',  # single model-pill
@@ -656,11 +682,29 @@ WORKFLOW_RUN_CAP          = 2
 # older overflow. Matches WORKFLOW_AGENT_CAP so both sections cap identically.
 SUBAGENT_DISPLAY_CAP      = 6
 
+# Spaces before the shell commands list content; border_line adds one more,
+# so rows start 2 columns in, like the subagent rows.
+SHELL_CPU_WARN_PERCENT = 80.0    # agent CPU column turns to the warning colour at or above this
+SHELL_MEMORY_WARN_MB   = 1024.0  # agent memory column turns to the warning colour at or above this
+SHELL_LIST_INDENT = 1
+SHELL_COL_GAP     = 2  # spaces between the command column and each number column
+SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
+SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
+
+# Safety bound on the visible columns of any variable activity text (tool arg,
+# reply line, Bash command) before it is cut and suffixed with an ellipsis.
+# This is deliberately far wider than any row: the activity column is the last,
+# elastic field, and each row renderer truncates it to the width actually left
+# in the row, so text only shortens when it really exceeds the remaining space.
+ACTIVITY_TEXT_CAP = 400
+
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort
 # entirely, independent of the display-cap eviction below (see
-# layout.select_visible_cohort).
-SUBAGENT_RETENTION_SECONDS = 120
+# layout.select_visible_cohort). This is the default for
+# ``[agents] finished_display_seconds``, which drives the info layer's cohort
+# horizons as well.
+SUBAGENT_RETENTION_SECONDS = 30
 
 # Tree-single rows: the description/activity text columns are now the
 # ELASTIC side of the layout — they truncate first as the terminal narrows,

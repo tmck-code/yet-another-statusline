@@ -43,6 +43,8 @@ from yas.constants import (
     DEFAULT_SHOW_GIT_STATUS,
     DEFAULT_SHOW_TOKENS_OVER_TIME,
     DEFAULT_TRANSCRIPT_CACHE,
+    SUBAGENT_DISPLAY_CAP,
+    SUBAGENT_RETENTION_SECONDS,
     config_path,
 )
 from yas.themes import THEMES
@@ -61,6 +63,20 @@ def _parse_pos_int(raw: object, origin: str) -> int:
     if n <= 0:
         raise ValueError('must be > 0')
     return n
+
+
+def _parse_toml_pos_int(raw: object, origin: str) -> int:
+    'A TOML integer > 0; unlike _parse_pos_int, floats and strings are rejected.'
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError('expected an integer')
+    return _parse_pos_int(raw, origin)
+
+
+def _parse_toml_pos_number(raw: object, origin: str) -> float:
+    'A TOML integer or float > 0; booleans and strings are rejected.'
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError('expected a number')
+    return _parse_pos_float(raw, origin)
 
 
 def _parse_nonneg_int(raw: object, origin: str) -> int:
@@ -468,6 +484,98 @@ def _parse_context_thresholds(raw: object, origin: str) -> tuple[int, ...]:
     return tuple(nums)
 
 
+def _choice(options: tuple[str, ...]) -> Callable[[object, str], str]:
+    def parse(raw: object, origin: str) -> str:
+        v = str(raw).strip().lower()
+        if v in options:
+            return v
+        raise ValueError(f"expected one of {', '.join(options)}, got {v!r}")
+    return parse
+
+# The subagent cap plus the main row, so the default total matches the
+# pre-config behaviour (SUBAGENT_DISPLAY_CAP subagent rows below main).
+DEFAULT_TREE_MAX_HEIGHT = SUBAGENT_DISPLAY_CAP + 1
+
+
+RESOURCE_USAGE_CPU = ('current', 'average', 'disabled')
+RESOURCE_USAGE_MEMORY = ('current', 'disabled')
+RESOURCE_USAGE_ELAPSED = ('enabled', 'disabled')
+
+
+class ResourceUsageConfig(NamedTuple):
+    """The ``[agents].resource_usage`` group: per-subagent process columns."""
+    cpu:     str = 'current'   # current | average | disabled
+    memory:  str = 'current'   # current | disabled
+    elapsed: str = 'enabled'   # enabled | disabled
+
+
+class AgentsConfig(NamedTuple):
+    """The ``[agents]`` table."""
+    resource_usage:  ResourceUsageConfig = ResourceUsageConfig()
+    # Max rows in the agent section, counting the main row.
+    tree_max_height: int = DEFAULT_TREE_MAX_HEIGHT
+    # Seconds a finished subagent stays visible after it ends.
+    finished_display_seconds: float = float(SUBAGENT_RETENTION_SECONDS)
+
+
+DEFAULT_AGENTS = AgentsConfig()
+AGENTS_KEYS = ('resource_usage', 'tree_max_height', 'finished_display_seconds')
+_RESOURCE_USAGE_PARSERS: dict[str, Callable[[object, str], str]] = {
+    'cpu':     _choice(RESOURCE_USAGE_CPU),
+    'memory':  _choice(RESOURCE_USAGE_MEMORY),
+    'elapsed': _choice(RESOURCE_USAGE_ELAPSED),
+}
+
+
+def _parse_resource_usage(raw: object, errors: list[str], debug: list[str]) -> ResourceUsageConfig:
+    """Validate ``agents.resource_usage``; a bad column falls back to its default.
+
+    Only a table (or inline table) is accepted. The old bool form and the old
+    ``enabled`` key are recorded as errors and the defaults apply.
+    """
+    label = 'agents.resource_usage'
+    if not isinstance(raw, dict):
+        errors.append(label)
+        debug.append(f'{label}: value {raw!r} rejected (expected a table)')
+        return ResourceUsageConfig()
+    for key in raw:
+        if key not in _RESOURCE_USAGE_PARSERS:
+            errors.append(f'{label}.{key}')
+            debug.append(f'{label}.{key}: unknown key')
+    defaults = ResourceUsageConfig()
+    return ResourceUsageConfig(**{
+        key: _resolve(
+            f'{label}.{key}', [('toml', raw[key])], parse, getattr(defaults, key), errors, debug)
+        for key, parse in _RESOURCE_USAGE_PARSERS.items() if key in raw
+    })
+
+
+def _parse_agents(raw: object, errors: list[str], debug: list[str]) -> AgentsConfig:
+    """Validate the [agents] table; a bad or unknown key falls back to its default."""
+    if not isinstance(raw, dict):
+        return DEFAULT_AGENTS
+    for key in raw:
+        if key in AGENTS_KEYS:
+            continue
+        errors.append(f'agents.{key}')
+        debug.append(f'agents.{key}: unknown key')
+    resource_usage = (
+        _parse_resource_usage(raw['resource_usage'], errors, debug)
+        if 'resource_usage' in raw else DEFAULT_AGENTS.resource_usage
+    )
+    tree_max_height = _resolve(
+        'agents.tree_max_height', [('toml', raw['tree_max_height'])] if 'tree_max_height' in raw else [],
+        _parse_toml_pos_int, DEFAULT_TREE_MAX_HEIGHT, errors, debug)
+    finished_display_seconds = _resolve(
+        'agents.finished_display_seconds',
+        [('toml', raw['finished_display_seconds'])] if 'finished_display_seconds' in raw else [],
+        _parse_toml_pos_number, DEFAULT_AGENTS.finished_display_seconds, errors, debug)
+    return AgentsConfig(
+        resource_usage=resource_usage, tree_max_height=tree_max_height,
+        finished_display_seconds=finished_display_seconds,
+    )
+
+
 class Config:
     __slots__ = (
         'max_width', 'full_width', 'justify', 'labels', 'soft_limit',
@@ -475,7 +583,7 @@ class Config:
         'show_day_stats', 'context_state', 'context_labels', 'context_thresholds',
         'show_render_time', 'show_git_status', 'show_tool_uses', 'show_tokens_over_time', 'soft_limit_models',
         'openspec_scan_depth', 'show_icons', 'transcript_cache', 'rate_limit_rules',
-        'rate_limit_weights', 'errors', 'debug_lines',
+        'rate_limit_weights', 'agents', 'errors', 'debug_lines',
     )
 
     max_width:          int
@@ -502,6 +610,7 @@ class Config:
     transcript_cache:   bool
     rate_limit_rules:   dict[str, RateLimitRule]
     rate_limit_weights: RateLimitWeights
+    agents:             AgentsConfig
     errors:             tuple[str, ...]
     debug_lines:        tuple[str, ...]
 
@@ -531,6 +640,7 @@ class Config:
         transcript_cache:   bool = DEFAULT_TRANSCRIPT_CACHE,
         rate_limit_rules:   dict[str, RateLimitRule] | None = None,
         rate_limit_weights: RateLimitWeights = DEFAULT_RATE_LIMIT_WEIGHTS,
+        agents:             AgentsConfig = DEFAULT_AGENTS,
         errors:             tuple[str, ...] = (),
         debug_lines:        tuple[str, ...] = (),
     ) -> None:
@@ -559,6 +669,7 @@ class Config:
         s(self, 'transcript_cache', transcript_cache)
         s(self, 'rate_limit_rules', rate_limit_rules if rate_limit_rules is not None else {})
         s(self, 'rate_limit_weights', rate_limit_weights)
+        s(self, 'agents', agents)
         s(self, 'errors', errors)
         s(self, 'debug_lines', debug_lines)
 
@@ -582,6 +693,7 @@ class Config:
                 f'show_icons={self.show_icons}, transcript_cache={self.transcript_cache}, '
                 f'rate_limit_rules={self.rate_limit_rules!r}, '
                 f'rate_limit_weights={self.rate_limit_weights!r}, '
+                f'agents={self.agents!r}, '
                 f'errors={self.errors!r}, debug_lines={self.debug_lines!r})')
 
     @classmethod
@@ -726,6 +838,11 @@ class Config:
         rate_limit_weights = _parse_rate_limit_weights(
             rate_limits_table.get('weights'), errors, debug)
 
+        if 'shell_commands' in toml_data:  # removed table: report it, ignore its contents
+            errors.append('shell_commands')
+            debug.append('shell_commands: removed table, ignored')
+        agents = _parse_agents(_table('agents'), errors, debug)
+
         return cls(
             max_width=max_width,
             full_width=full_width,
@@ -751,6 +868,7 @@ class Config:
             transcript_cache=transcript_cache,
             rate_limit_rules=rate_limit_rules,
             rate_limit_weights=rate_limit_weights,
+            agents=agents,
             errors=tuple(errors),
             debug_lines=tuple(debug),
         )

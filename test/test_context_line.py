@@ -3,7 +3,7 @@ import re
 import yas.renderer as renderer
 from yas.constants import CLR_ALERT, CLR_WARN, GLYPH_HOURGLASS
 from yas.renderer import _ctx_fill_ratio, _ctx_used_tokens
-from yas.session import ContextWindow
+from yas.session import ContextWindow, CurrentUsage
 from yas.render.text import _visible_width
 
 Renderer = renderer.Renderer
@@ -59,7 +59,7 @@ def test_context_line_fields_right_justified_and_aligned() -> None:
     s_tok, s_lim, s_soft = fields(small, 150_000)   # normal branch (20%)
     l_tok, l_lim, l_soft = fields(large, 194_000)   # over-limit branch (100%)
 
-    assert (s_tok, s_lim, s_soft) == (' 30.0K', ' (3%)', ' 20%')
+    assert (s_tok, s_lim, s_soft) == (' 30.0K', ' (8%)', ' 20%')
     assert (l_tok, l_lim, l_soft) == ('194.0K', '(97%)', '100%')
 
 
@@ -78,11 +78,11 @@ def test_context_line_compact_respects_available() -> None:
 # _ctx_fill_ratio unit tests (tasks 4.1–4.5)
 # ---------------------------------------------------------------------------
 
-def test_fill_ratio_host_supplied_used_percentage() -> None:
-    # Task 4.1: host-supplied used_percentage=42.7 → fill 0.427, label 43%
+def test_fill_ratio_from_total_input_tokens() -> None:
+    # 85.4k tokens against a 200k soft limit → fill 0.427, label 43%
     ctx = ContextWindow(
         used_percentage=42.7,
-        total_input_tokens=10_000,
+        total_input_tokens=85_400,
         total_output_tokens=99_000,
         context_window_size=200_000,
     )
@@ -91,12 +91,12 @@ def test_fill_ratio_host_supplied_used_percentage() -> None:
     assert abs(pct - 42.7) < 1e-9
 
 
-def test_fill_ratio_host_supplied_renders_correct_label() -> None:
-    # Task 4.1: the rendered line must display "43%" (rounded from 42.7)
+def test_fill_ratio_renders_correct_label() -> None:
+    # the rendered line must display "43%" (rounded from 42.7)
     r = Renderer()
     ctx = ContextWindow(
         used_percentage=42.7,
-        total_input_tokens=10_000,
+        total_input_tokens=85_400,
         total_output_tokens=99_000,
         context_window_size=200_000,
     )
@@ -104,15 +104,20 @@ def test_fill_ratio_host_supplied_renders_correct_label() -> None:
     assert '43%' in _strip(out)
 
 
-def test_used_tokens_prefers_host_value() -> None:
-    # The effective token count is host used_percentage rescaled to the window,
-    # not the raw total_input_tokens field.
+def test_used_tokens_ignores_host_percentage() -> None:
+    # used_percentage is relative to the auto-compact window, so it must never
+    # be rescaled into a token count.
     ctx = ContextWindow(
-        used_percentage=8.0,
-        total_input_tokens=428,
-        context_window_size=200_000,
+        used_percentage=14,
+        total_input_tokens=55_120,
+        context_window_size=1_000_000,
     )
-    assert _ctx_used_tokens(ctx) == 16_000
+    assert _ctx_used_tokens(ctx) == 55_120
+
+
+def test_used_tokens_zero_before_first_response() -> None:
+    ctx = ContextWindow(used_percentage=None, total_input_tokens=0, context_window_size=1_000_000)
+    assert _ctx_used_tokens(ctx) == 0
 
 
 def test_used_tokens_falls_back_to_input() -> None:
@@ -120,19 +125,60 @@ def test_used_tokens_falls_back_to_input() -> None:
     assert _ctx_used_tokens(ctx) == 12_345
 
 
-def test_used_tokens_negative_host_clamped() -> None:
-    ctx = ContextWindow(used_percentage=-5.0, total_input_tokens=428, context_window_size=200_000)
+def test_used_tokens_negative_input_clamped() -> None:
+    ctx = ContextWindow(used_percentage=5.0, total_input_tokens=-428, context_window_size=200_000)
     assert _ctx_used_tokens(ctx) == 0
 
 
+def test_used_tokens_sums_current_usage_when_total_is_stale() -> None:
+    # Claude Code 2.1.117 payload: total_input_tokens (428) was not the context count.
+    ctx = ContextWindow(
+        used_percentage=8,
+        total_input_tokens=428,
+        context_window_size=200_000,
+        current_usage=CurrentUsage(
+            input_tokens=8,
+            output_tokens=999,
+            cache_creation_input_tokens=1_488,
+            cache_read_input_tokens=15_000,
+        ),
+    )
+    assert _ctx_used_tokens(ctx) == 16_496
+
+
+def test_used_tokens_unchanged_when_current_usage_matches_total() -> None:
+    ctx = ContextWindow(
+        total_input_tokens=35_666,
+        context_window_size=1_000_000,
+        current_usage=CurrentUsage(
+            input_tokens=6,
+            output_tokens=500,
+            cache_creation_input_tokens=660,
+            cache_read_input_tokens=35_000,
+        ),
+    )
+    assert _ctx_used_tokens(ctx) == 35_666
+
+
+def test_used_tokens_falls_back_to_total_when_current_usage_empty() -> None:
+    ctx = ContextWindow(total_input_tokens=7_000, context_window_size=200_000)
+    assert _ctx_used_tokens(ctx) == 7_000
+    zeroed = ContextWindow(
+        total_input_tokens=7_000,
+        context_window_size=200_000,
+        current_usage=CurrentUsage(output_tokens=300),
+    )
+    assert _ctx_used_tokens(zeroed) == 7_000
+
+
 def test_label_and_fill_share_one_source() -> None:
-    # Reconciliation guard: the displayed token figure is derived from the same
-    # used_percentage that drives the fill, so they cannot disagree. Host says 8%
-    # of a 200k window (16.0K) → label shows "16.0K" and "(8%)" window-headroom.
+    # Reconciliation guard: the displayed token figure is the same
+    # total_input_tokens that drives the fill, so they cannot disagree. 16K of a
+    # 200k window → label shows "16.0K" and "(8%)" window-headroom.
     r = Renderer()
     ctx = ContextWindow(
         used_percentage=8.0,
-        total_input_tokens=428,
+        total_input_tokens=16_000,
         context_window_size=200_000,
     )
     out = _strip(r.context_line(ctx, available=120, soft_limit=150_000))
@@ -182,11 +228,11 @@ def test_fill_ratio_output_tokens_excluded() -> None:
     assert abs(pct - 30.0) < 1e-9
 
 
-def test_fill_ratio_negative_used_percentage_clamped() -> None:
-    # Task 4.4: used_percentage=-2.0 → fill 0.0, no exception
+def test_fill_ratio_negative_tokens_clamped() -> None:
+    # negative total_input_tokens → fill 0.0, no exception
     ctx = ContextWindow(
         used_percentage=-2.0,
-        total_input_tokens=10_000,
+        total_input_tokens=-10_000,
         context_window_size=200_000,
     )
     fill, pct = _ctx_fill_ratio(ctx, soft_limit=200_000)
@@ -208,11 +254,11 @@ def test_fill_ratio_zero_context_window_no_exception() -> None:
 
 
 def test_fill_ratio_relative_to_soft_limit() -> None:
-    # The bar fills against soft_limit, not the model window: host says 75% of a
-    # 200k window (150k tokens), and with a 150k soft limit that is a full bar.
+    # The bar fills against soft_limit, not the model window: 150k tokens with
+    # a 150k soft limit is a full bar.
     ctx = ContextWindow(
         used_percentage=75.0,
-        total_input_tokens=10_000,
+        total_input_tokens=150_000,
         total_output_tokens=99_000,
         context_window_size=200_000,
     )
@@ -356,3 +402,16 @@ def test_context_line_show_icons_false_over_soft_limit_drops_hourglass() -> None
     out = r.context_line(ctx, available=76, show_icons=False)
     assert GLYPH_HOURGLASS not in out
     assert _visible_width(out) <= 76
+
+
+def test_context_line_window_pct_uses_auto_compact_window() -> None:
+    # 1M model, "auto" window = 400k: 55,120 tokens is 14% (matches /context),
+    # not 6% of the full 1M window.
+    ctx = ContextWindow(
+        total_input_tokens=55_120,
+        used_percentage=14,
+        context_window_size=1_000_000,
+    )
+    out = _strip(Renderer().context_line(ctx, available=120, soft_limit=150_000))
+    assert '55.1K' in out
+    assert '(14%)' in out

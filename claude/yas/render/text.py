@@ -85,7 +85,10 @@ def _is_wide(ch: str) -> bool:
 
 
 def _visible_width(s: str) -> int:
-    plain = _ANSI_RE.sub('', s)
+    plain = _ANSI_RE.sub('', s) if '\x1b' in s else s
+    # Every wide codepoint is >= U+1F300, so text below that is its own width.
+    if plain.isascii() or max(plain) < '\U0001F300':
+        return len(plain)
     return sum(2 if _is_wide(ch) else 1 for ch in plain)
 
 
@@ -220,6 +223,15 @@ def _middle_ellipsis(text: str, max_w: int) -> str:
     left_vis  = (max_w - 1) // 2
     right_vis = max_w - 1 - left_vis
 
+    # Escape-free text (the common case: long prompt lines) needs no
+    # tokeniser; the cut is plain slicing, with the same wide-char trim below.
+    if '\x1b' not in text:
+        prefix_s = text[:left_vis]
+        suffix_s = text[len(text) - right_vis:] if right_vis > 0 else ''
+        if _visible_width(prefix_s + ELLIPSIS + suffix_s) > max_w:
+            prefix_s = prefix_s[:-1]
+        return prefix_s + ELLIPSIS + suffix_s
+
     # Tokenise into (is_escape, string) pairs to preserve ANSI across the cut.
     tokens: list[tuple[bool, str]] = []
     i = 0
@@ -279,7 +291,7 @@ _SUPERSCRIPT = {
     'R': 'ᴿ', 'T': 'ᵀ', 'U': 'ᵁ', 'V': 'ⱽ', 'W': 'ᵂ',
     '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶',
     '7': '⁷', '8': '⁸', '9': '⁹',
-    '+': '⁺', '/': 'ᐟ', ' ': ' ',
+    '+': '⁺', '/': 'ᐟ', '(': '⁽', ')': '⁾', ' ': ' ',
 }
 
 
@@ -363,17 +375,6 @@ def fmt_tok_fixed(n: int) -> str:
         if len(s.split('.')[0]) == 3 - decimals:
             return f'{s}{suf}'
     return f'{val:.0f}{suf}'  # defensive fallback; every n above should hit the loop
-
-
-def fmt_dur(seconds: float) -> str:
-    s = int(seconds)
-    if s < 0:
-        s = 0
-    if s < 60:
-        return f'{s}s'
-    if s < 3600:
-        return f'{s // 60}m{s % 60:02d}s'
-    return f'{s // 3600}h{(s % 3600) // 60:02d}m'
 
 
 def sparkline_width(terminal_width: int) -> int:

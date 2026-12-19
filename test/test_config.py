@@ -1032,3 +1032,129 @@ def test_env_show_git_status_zero_overrides_toml(tmp_path: Path) -> None:
     (tmp_path / 'yas.toml').write_text('[layout]\nshow_git_status = true\n')
     cfg = config.Config.load(env={'YAS_SHOW_GIT_STATUS': '0'}, config_dir=tmp_path)
     assert cfg.show_git_status is False
+
+
+# ---------------------------------------------------------------------------
+# [agents] table
+# ---------------------------------------------------------------------------
+
+def test_agents_resource_usage_defaults(tmp_path: Path) -> None:
+    ru = config.Config.load(env={}, config_dir=tmp_path).agents.resource_usage
+    assert ru == config.ResourceUsageConfig(cpu='current', memory='current', elapsed='enabled')
+
+
+@requires_tomllib
+def test_agents_resource_usage_table_form_parsed(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text(
+        '[agents.resource_usage]\ncpu = "average"\nmemory = "disabled"\nelapsed = "disabled"\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.resource_usage == config.ResourceUsageConfig('average', 'disabled', 'disabled')
+    assert cfg.errors == ()
+
+
+@requires_tomllib
+def test_agents_resource_usage_inline_form_matches_table(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text(
+        '[agents]\nresource_usage = { cpu = "average", memory = "disabled" }\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.resource_usage == config.ResourceUsageConfig(cpu='average', memory='disabled')
+    assert cfg.errors == ()
+
+
+@requires_tomllib
+@pytest.mark.parametrize('key,bad', (
+    ('cpu', '"enabled"'), ('cpu', 'true'), ('memory', '"average"'), ('memory', 'false'),
+    ('elapsed', '"current"'), ('elapsed', '1'),
+))
+def test_agents_resource_usage_bad_column_falls_back(tmp_path: Path, key: str, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\nresource_usage = {{ {key} = {bad} }}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.resource_usage == config.ResourceUsageConfig()
+    assert f'agents.resource_usage.{key}' in cfg.errors
+
+
+@requires_tomllib
+@pytest.mark.parametrize('bad', ('true', 'false', '"on"', '3', '[1]'))
+def test_agents_resource_usage_old_or_wrong_type_falls_back(tmp_path: Path, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\nresource_usage = {bad}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.resource_usage == config.ResourceUsageConfig()
+    assert 'agents.resource_usage' in cfg.errors
+
+
+@requires_tomllib
+def test_agents_resource_usage_old_enabled_key_is_reported(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\nresource_usage = { enabled = false, cpu = "average" }\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert 'agents.resource_usage.enabled' in cfg.errors
+    assert cfg.agents.resource_usage.cpu == 'average'
+
+
+@requires_tomllib
+def test_removed_shell_commands_table_is_reported_not_fatal(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[shell_commands]\nstyle = "list"\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert 'shell_commands' in cfg.errors
+    assert not hasattr(cfg, 'shell_commands')
+
+
+@requires_tomllib
+def test_agents_old_finished_linger_key_is_unknown(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\nfinished_linger_seconds = 10\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert 'agents.finished_linger_seconds' in cfg.errors
+    assert cfg.agents.finished_display_seconds == 30
+
+
+def test_agents_tree_max_height_defaults_to_cap_plus_main(tmp_path: Path) -> None:
+    from yas.constants import SUBAGENT_DISPLAY_CAP
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == SUBAGENT_DISPLAY_CAP + 1
+
+
+@requires_tomllib
+def test_agents_tree_max_height_reads_valid_value(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\ntree_max_height = 40\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == 40
+    assert 'agents.tree_max_height' not in cfg.errors
+
+
+@requires_tomllib
+@pytest.mark.parametrize('bad', ('0', '-3', 'true', '"40"', '2.5', '[1]'))
+def test_agents_tree_max_height_bad_value_falls_back(tmp_path: Path, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\ntree_max_height = {bad}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.tree_max_height == config.DEFAULT_TREE_MAX_HEIGHT
+    assert 'agents.tree_max_height' in cfg.errors
+
+
+@requires_tomllib
+def test_agents_unknown_key_is_reported(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[agents]\ntree_max_hieght = 40\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert 'agents.tree_max_hieght' in cfg.errors
+    assert cfg.agents.tree_max_height == config.DEFAULT_TREE_MAX_HEIGHT
+
+
+def test_agents_finished_display_seconds_defaults_to_thirty(tmp_path: Path) -> None:
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.finished_display_seconds == 30
+
+
+@requires_tomllib
+def test_agents_finished_display_seconds_reads_valid_values(tmp_path: Path) -> None:
+    for raw, want in (('45', 45.0), ('2.5', 2.5)):
+        (tmp_path / 'yas.toml').write_text(f'[agents]\nfinished_display_seconds = {raw}\n')
+        cfg = config.Config.load(env={}, config_dir=tmp_path)
+        assert cfg.agents.finished_display_seconds == want
+        assert 'agents.finished_display_seconds' not in cfg.errors
+
+
+@requires_tomllib
+@pytest.mark.parametrize('bad', ['0', '-5', '"soon"', 'true'])
+def test_agents_finished_display_seconds_bad_value_falls_back(tmp_path: Path, bad: str) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[agents]\nfinished_display_seconds = {bad}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.agents.finished_display_seconds == 30
+    assert 'agents.finished_display_seconds' in cfg.errors

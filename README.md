@@ -222,7 +222,53 @@ thresholds = [25, 50, 70, 90]
 
 [openspec]
 scan_depth = 1
+
+[agents]
+tree_max_height = 7
+finished_display_seconds = 30
+resource_usage = { cpu = "current", memory = "current", elapsed = "enabled" }
 ```
+
+Running Bash-tool commands are always collected and shown in the agents tree.
+There is no `[shell_commands]` table any more. A leftover `[shell_commands]`
+table is reported as an ignored key, and `ops/install.sh` comments out removed
+keys in an existing `yas.toml`.
+
+The agent section always draws a synthetic **main** row first, even when main is
+idle and there are no subagents. Each row shows the current activity (`Bash[...]`,
+`thinking`, `waiting` or the current tool call, with a leading status icon), then
+`cpu` / `mem` / `time` columns, right-aligned and 2 spaces apart. With
+`labels = true`, `cpu`, `mem` and `time` labels are drawn over the columns. The
+columns are dropped when they would leave a row too narrow.
+
+- `tree_max_height` (integer > 0, default 7) is the most rows the agent section
+  shows, counting the main row. Whole parent+children groups are dropped, oldest
+  first, to fit. A bad value falls back to the default and is reported as
+  `agents.tree_max_height`.
+- `finished_display_seconds` (number > 0, default 30) is how many seconds a
+  finished agent stays visible. It is a maximum: rows can still be dropped sooner
+  to fit `tree_max_height`. A bad value falls back to the default and is reported
+  as `agents.finished_display_seconds`.
+- `resource_usage` sets the resource columns. It can be an inline table or an
+  `[agents.resource_usage]` sub-table:
+  - `cpu`: `"current"` (CPU used since the previous refresh divided by wall time;
+    blank on the first refresh and after a PID is reused), `"average"` (total CPU
+    time divided by time since start) or `"disabled"`.
+  - `memory`: `"current"` or `"disabled"`.
+  - `elapsed`: `"enabled"` or `"disabled"`.
+  A bad value falls back to its default and is reported, for example as
+  `agents.resource_usage.cpu`. The old bool forms (`resource_usage = false`,
+  `cpu = true`) are rejected and reported.
+- Warn colours are fixed: CPU at or above 80 % and memory at or above 1024 MB.
+- A process belongs to a subagent when its command text equals a Bash call of that
+  subagent that has no result yet, or was run in the background. If several owners
+  have the same command, the call closest to the process start wins; two owners
+  whose calls are within 1 s of each other are indistinguishable, so the process
+  stays with main. Several commands under one owner are aggregated (CPU and
+  memory summed, elapsed = longest) and the preview gains `+N`.
+- The preview always follows the live child process, never a whole `&&` / `;` / `|`
+  chain. A leading `cd <path> &&` segment is dropped when a later command is shown.
+- Unknown `[agents]` keys are reported as `agents.<key>`.
 
 > **`yas.toml` requires Python 3.11+** — it is parsed with the stdlib `tomllib`.
 > On Python 3.10 the file is silently skipped; **environment variables work on
@@ -309,6 +355,7 @@ make test            # run pytest suite
 make demo            # animated demo at current terminal width
 make statusline/test # same as demo — use during development
 make demo/img        # render snapshots into demo/
+make demo/png-docker # PNG of one scenario via Docker: DEMO_ONLY=<scenario> make demo/png-docker
 make mon/run         # launch multi-session monitor TUI
 ```
 

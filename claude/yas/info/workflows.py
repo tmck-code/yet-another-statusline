@@ -21,6 +21,7 @@ from yas.constants import (
     _sanitize,
     projects_dir,
 )
+from yas.info.parsecache import TranscriptCache
 from yas.info.subagents import RunningSubagent, parse_transcript
 from yas.render.text import _middle_ellipsis
 
@@ -177,7 +178,7 @@ class RunningWorkflows:
         return f'RunningWorkflows(workflows={self.workflows!r})'
 
     @classmethod
-    def from_session(cls, session_id: str, project_dir: str) -> RunningWorkflows:
+    def from_session(cls, session_id: str, project_dir: str, *, cache: TranscriptCache | None = None) -> RunningWorkflows:
         if not session_id or not project_dir:
             return cls()
         # Same projects/ dir convention as RunningSubagents.from_session: every
@@ -192,7 +193,7 @@ class RunningWorkflows:
             for run_dir in sorted(runs_dir.iterdir()):
                 if not run_dir.is_dir():
                     continue
-                agents = cls._parse_agents(run_dir)
+                agents = cls._parse_agents(run_dir, cache)
                 if not agents:
                     continue
                 wf = RunningWorkflow(run_id=run_dir.name, name=run_dir.name, phase='', agents=agents)
@@ -204,15 +205,16 @@ class RunningWorkflows:
         return cls(workflows=workflows)
 
     @staticmethod
-    def _parse_agents(run_dir: Path) -> list[RunningSubagent]:
+    def _parse_agents(run_dir: Path, cache: TranscriptCache | None = None) -> list[RunningSubagent]:
         agents: list[RunningSubagent] = []
         for jsonl in run_dir.glob('agent-*.jsonl'):
             try:
-                mtime = jsonl.stat().st_mtime
+                st    = jsonl.stat()
+                mtime = st.st_mtime
             except OSError:
                 continue
             agent_id = jsonl.stem[len('agent-'):]  # 'agent-<id>.jsonl' -> '<id>'
-            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _ = parse_transcript(jsonl)
+            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _, last_activity_ts = parse_transcript(jsonl, cache=cache, st=st)
             # Fallback identity: the label defaults to the first prompt line and
             # lives in agent_type so subagent_row renders it as the primary
             # identity at every width. run-JSON enrichment may override it.
@@ -230,6 +232,7 @@ class RunningWorkflows:
                 end_ts          = end_ts,
                 mtime           = mtime,
                 agent_id        = agent_id,
+                last_activity_ts = last_activity_ts,
             ))
         agents.sort(key=lambda a: a.first_timestamp)
         return agents

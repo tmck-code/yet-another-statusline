@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, TYPE_CHECKING
+from typing import Callable, NamedTuple, TYPE_CHECKING
 
 from yas.render.borders import BorderRenderer
 from yas.constants import (
@@ -45,6 +45,7 @@ from yas.constants import (
     CLR_YELLOW,
     CLR_YELLOW_BRT,
     DEFAULT_SOFT_LIMIT,
+    ACTIVITY_TEXT_CAP,
     ELLIPSIS,
     FAINT,
     FIVE_HOUR_MINUTES,
@@ -74,12 +75,18 @@ from yas.constants import (
     GLYPH_TASK_DONE,
     GLYPH_TASK_PENDING,
     GLYPH_THINKING,
+    GLYPH_TOOL,
+    GLYPH_WAITING,
+    GLYPH_MCP,
     GLYPH_UNLIMITED,
     GLYPH_UNTRACKED,
     GLYPH_WF_CURRENT,
     GLYPH_WF_HEADER,
     GLYPH_WF_SUMMARY,
     ICON_COST,
+    SHELL_COL_GAP,
+    SHELL_CPU_WARN_PERCENT,
+    SHELL_MEMORY_WARN_MB,
     ICON_LIMIT_5H,
     ICON_LIMIT_7D,
     ICON_TOK_RATE,
@@ -109,15 +116,18 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
+from yas.compact_window import auto_compact_window
 from yas.context_state import context_state
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
 from yas.render.tasks_view import fmt_duration, select_window, total_elapsed
 from yas.session import ContextWindow, RateBucket, RateLimits
-from yas.info.subagents import RunningSubagent
+from yas.info.subagents import BASH_TOOL_NAMES, RunningSubagent
 from yas.info.workflows import RunningWorkflow
 from yas.info.tasks import TaskList
+from yas.info.shell_commands import AgentUsage
+from yas.config import ResourceUsageConfig
 from yas.render.text import _middle_ellipsis, _visible_width, clip_visible, fmt_tok, fmt_tok_fixed, strike
 from yas.tokens import TokenRate
 
@@ -153,25 +163,98 @@ TOOL_ARG_KEY: dict[str, str] = {
 }
 
 
+def _cap_text(raw: str) -> str:
+    'First line of `raw`, cut to ACTIVITY_TEXT_CAP columns plus an ellipsis.'
+    raw = raw.split('\n')[0]
+    if _visible_width(raw) > ACTIVITY_TEXT_CAP:
+        raw = raw[:ACTIVITY_TEXT_CAP] + ELLIPSIS
+    return raw
+
+
+def _tool_label(name: str, inp: dict[str, object]) -> tuple[str, str]:
+    'Glyph and `Tool[arg]` label for a tool call; MCP tools read `server:tool[arg]`.'
+    key = TOOL_ARG_KEY.get(name)
+    if key and key in inp:
+        raw = str(inp[key])
+        if key == 'file_path':
+            raw = Path(raw.split('\n')[0]).name
+    elif inp:
+        raw = str(next(iter(inp.values())))
+    else:
+        raw = ''
+    glyph, label = GLYPH_TOOL, name
+    if name.startswith('mcp__') and '__' in name[5:]:
+        server, tool = name[5:].split('__', 1)
+        glyph, label = GLYPH_MCP, f'{server}:{tool}'
+    return glyph, f'{label}[{_cap_text(raw)}]'
+
+
+def agent_status_text(
+    last_activity: tuple[str, str, dict[str, object]],
+    usage: AgentUsage | None = None,
+) -> str:
+    """The one status/activity formatter for every agent-section row.
+
+    Output is `<glyph> <text>` in lowercase state words, or '' when the agent
+    is done or the kind is unknown. Precedence: a thinking/waiting kind, then a
+    non-Bash tool call or text reply, then live-process `usage` (Bash command,
+    waiting on a child, thinking), then a stale Bash call.
+    """
+    kind, name, inp = last_activity
+    if kind == 'thinking':
+        return f'{GLYPH_THINKING} thinking'
+    if kind == 'waiting':
+        return f'{GLYPH_WAITING} waiting'
+    if kind == 'text':
+        return f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}'
+    if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
+        glyph, label = _tool_label(name, inp)
+        return f'{glyph} {label}'
+    if usage is not None:
+        if usage.command:
+            extra = usage.command_count - 1
+            return f'{GLYPH_TOOL} Bash[{_cap_text(usage.command)}]' + (f' +{extra}' if extra > 0 else '')
+        if usage.waiting:
+            return f'{GLYPH_WAITING} waiting'
+        if usage.thinking:
+            return f'{GLYPH_THINKING} thinking'
+    if kind == 'tool_use':
+        glyph, label = _tool_label(name, inp)
+        return f'{glyph} {label}'
+    return ''
+
+
 # ---------------------------------------------------------------------------
 # Context-fill helpers
 # ---------------------------------------------------------------------------
 
-def _ctx_used_tokens(ctx: ContextWindow) -> int:
-    """The effective context-token count that drives the bar, label, and colour.
+def _fmt_rss(kb: int) -> str:
+    mb = kb / 1024
+    if mb < 1024:
+        return f'{mb:.0f}M'
+    return f'{mb / 1024:.1f}G'
 
-    Prefer the host-supplied `ctx.used_percentage` (Claude Code's own /context
-    value, input-only): convert it back to an absolute count via
-    `context_window_size`.  Fall back to `total_input_tokens` (input-only) when
-    the host value is absent (`None`) or the window size is unknown.  Clamped to
-    >= 0 so a negative host value never produces a negative count.
+
+def _ctx_used_tokens(ctx: ContextWindow) -> int:
+    """The context-token count that drives the bar, label, and colour.
+
+    This is input + cache creation + cache read of `current_usage` (the latest
+    API response, i.e. the tokens currently in context; output is excluded) when
+    that sum is positive.  Otherwise it is `ctx.total_input_tokens` clamped to
+    >= 0.  Claude Code 2.1.117 reported a `total_input_tokens` that was not the
+    context count, so the `current_usage` sum is preferred; from 2.1.232 on the
+    two are always equal.  It is 0 before the first API response.
+    `used_percentage` is never used to derive it: the host computes that against
+    the auto-compact window, not `context_window_size`.
 
     This is the single source of truth: `_ctx_fill_ratio` scales it by the soft
     limit, and `context_line` renders the same number as the displayed figure,
     so the label and the fill can never disagree.
     """
-    if ctx.used_percentage is not None and ctx.context_window_size > 0:
-        return max(0, round(ctx.used_percentage / 100.0 * ctx.context_window_size))
+    usage = ctx.current_usage
+    in_context = usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+    if in_context > 0:
+        return in_context
     return max(0, ctx.total_input_tokens)
 
 
@@ -223,7 +306,7 @@ def _is_pua(ch: str) -> bool:
 def _strike_activity(activity: str) -> str:
     """Strike an activity segment's text, leaving its leading PUA glyph plain.
 
-    `subagent_activity` emits '<glyph> <text>'; a rule drawn across a Nerd
+    `agent_status_text` emits '<glyph> <text>'; a rule drawn across a Nerd
     Font icon renders as a mangled box, so only the part past the glyph's
     trailing space is wrapped. Call this AFTER any ellipsis truncation — the
     callers slice the raw string, and slicing an escape-bearing one would cut
@@ -246,6 +329,51 @@ def _strike_activity(activity: str) -> str:
 # ---------------------------------------------------------------------------
 # Renderer
 # ---------------------------------------------------------------------------
+
+def clear_label_start(
+    preferred: int, width: int, lo: int, hi: int, blocked: Collection[int],
+) -> int | None:
+    """Start column (1-indexed) for a border label of `width` columns.
+
+    Returns `preferred` unless its span `[start, start + width - 1]` crosses a
+    `blocked` column (an elbow the border renderer cannot write a label over).
+    Then the nearest start in `[lo, hi]` with a free span is used, so the label
+    stays over its own data column. Returns `None` when no start in `[lo, hi]`
+    has a free span, so the caller can try a shorter label.
+    """
+    if not blocked:
+        return preferred
+    for start in sorted(range(lo, hi + 1), key=lambda c: (abs(c - preferred), c)):
+        if not any(c in blocked for c in range(start, start + width)):
+            return start
+    return None
+
+
+class UsagePlan(NamedTuple):
+    'Per-subagent resource columns: the block each row gets at its right end.'
+    width:  int                      # columns taken from every row, leading gap included
+    cells:  dict[str, str]           # styled block per agent id (exactly width - SHELL_COL_GAP wide)
+    blank:  str                      # block for rows without a process
+    fields: list[tuple[str, int]]    # (label, column width) per enabled column
+
+    def labels(self, start_col: int, blocked: Collection[int] = ()) -> list[tuple[str, int]]:
+        """Border labels right-aligned over the columns; `start_col` is the 1-indexed border column of the block start.
+
+        `blocked` holds 1-indexed border columns taken by elbows (`┴`). A label
+        whose span would cross one slides inside its own column instead of being
+        displaced away from its data by the border renderer.
+        """
+        out = []
+        offset = SHELL_COL_GAP
+        for name, w in self.fields:
+            n = _visible_width(name)
+            field_start = start_col + offset
+            pref = field_start + w - n
+            start = clear_label_start(pref, n, field_start, field_start + w - n, blocked)
+            out.append((name, pref if start is None else start))
+            offset += w + SHELL_COL_GAP
+        return out
+
 
 class Renderer:
     def __init__(self, bg_shift: str = 'warm', theme: Theme | None = None) -> None:
@@ -853,38 +981,9 @@ class Renderer:
 
     SUBAGENT_TOK_W = 6  # fmt_tok('999.9K') is 6 chars; reserve to avoid jitter
 
-    def subagent_activity(
-        self,
-        last_activity: tuple[str, str, dict[str, object]],
-        *,
-        cap: int = 36,
-    ) -> str:
-        kind, name, inp = last_activity
-        if kind == 'tool_use':
-            key = TOOL_ARG_KEY.get(name)
-            if key and key in inp:
-                raw = str(inp[key])
-                raw = raw.split('\n')[0]
-                if key == 'file_path':
-                    raw = Path(raw).name
-            elif inp:
-                raw = str(next(iter(inp.values())))
-                raw = raw.split('\n')[0]
-            else:
-                raw = ''
-            if _visible_width(raw) > cap:
-                raw = raw[:cap] + ELLIPSIS
-            return f'{GLYPH_TASKS} {name}[{raw}]'
-        if kind == 'thinking':
-            return f'{GLYPH_THINKING} (thinking)'
-        if kind == 'text':
-            raw = name
-            if not raw:
-                return f'{GLYPH_REPLYING} (replying)'
-            if _visible_width(raw) > cap:
-                raw = raw[:cap] + ELLIPSIS
-            return f'{GLYPH_REPLYING} {raw}'
-        return ''
+    def _row_activity(self, sub: RunningSubagent) -> str:
+        'A row pre-formatted log text when present, else its live activity.'
+        return sub.log_text or agent_status_text(sub.last_activity)
 
     def _subagent_desc_tint(
         self, desc_text: str, desc_max: int, is_done: bool,
@@ -914,6 +1013,52 @@ class Renderer:
             sep_desc = f' {self.LABEL}·{self.R} {self.CTX}{ITALIC}{desc_text}{self.R}'
         return sep_desc, 3 + desc_w
 
+    def _shell_value_clr(self, name: str, c: AgentUsage) -> str:
+        if name == 'cpu' and c.cpu_percent is not None and c.cpu_percent > SHELL_CPU_WARN_PERCENT:
+            return CLR_WARN
+        if name == 'mem' and c.rss_kb > SHELL_MEMORY_WARN_MB * 1024:
+            return CLR_WARN
+        return self.CTX_DIM
+
+    def agent_usage_plan(
+        self, usage: dict[str, AgentUsage], opts: ResourceUsageConfig, *, labelled: bool,
+    ) -> UsagePlan | None:
+        """Column maths for the subagent resource columns, or None when nothing would show.
+
+        Same number formats, gap and warn thresholds as the shell commands section.
+        Column widths follow the widest value (or label, when labels are on).
+        With labels on, an empty `usage` still yields the label-width columns, so
+        a main-only agent row keeps the same labelled columns as a cohort row.
+        """
+        if not usage and not labelled:
+            return None
+        agents = list(usage.values())
+        specs: tuple[tuple[str, bool, Callable[[AgentUsage], str]], ...] = (
+            ('cpu',  opts.cpu != 'disabled' and (not agents or any(u.cpu_percent is not None for u in agents)),
+             lambda u: f'{u.cpu_percent:.0f}%' if u.cpu_percent is not None else ''),
+            ('mem',  opts.memory != 'disabled', lambda u: _fmt_rss(u.rss_kb)),
+            ('time', opts.elapsed != 'disabled', lambda u: fmt_duration(u.elapsed_s)),
+        )
+        fields = []
+        for name, on, fmt in specs:
+            if on:
+                vals = {aid: fmt(u) for aid, u in usage.items()}
+                fields.append((
+                    name,
+                    max([_visible_width(name) if labelled else 0]
+                        + [_visible_width(v) for v in vals.values()]),
+                    vals,
+                ))
+        if not fields:
+            return None
+        cells = {
+            aid: (' ' * SHELL_COL_GAP).join(
+                f'{self._shell_value_clr(name, u)}{vals[aid].rjust(w)}{self.R}' for name, w, vals in fields)
+            for aid, u in usage.items()
+        }
+        inner_w = sum(w for _, w, _ in fields) + SHELL_COL_GAP * (len(fields) - 1)
+        return UsagePlan(SHELL_COL_GAP + inner_w, cells, ' ' * inner_w, [(n, w) for n, w, _ in fields])
+
     def subagent_row(
         self,
         sub: RunningSubagent,
@@ -929,10 +1074,13 @@ class Renderer:
         tree_activity_col: int | None = None,
         tree_model_w: int | None = None,
         tree_lines_w: int | None = None,
+        tree_dur_w: int | None = None,
         lines: tuple[int, int] | None = None,
         oneline_name_w: int | None = None,
         oneline_model_w: int | None = None,
         oneline_lines_w: int | None = None,
+        resource: str = '',
+        resource_w: int = 0,
     ) -> str:
         # Tree view: a plain branch prefix ('├ ', '└ ', indented deeper) eats
         # visible columns out of the front-field budget (between the duration
@@ -985,7 +1133,14 @@ class Renderer:
         mark        = strike if is_done else str
         run_count   = getattr(sub, 'run_count', 0)
         is_resumed  = (not is_done) and (getattr(sub, 'resumed', False) or run_count >= 1)
+        # Pad the timer to the cohort's measured width (see
+        # `layout.tree_duration_width`). Past one hour `subagent_dur_str`
+        # grows from `M:SS` to `H:MM:SS`; without a shared width that row's
+        # elbow/name/description all shift two columns right of its siblings.
+        # No-op for a standalone row (no cohort width supplied).
         dur_s   = subagent_dur_str(sub, now)
+        if tree_dur_w:
+            dur_s = dur_s.rjust(tree_dur_w)
 
         # Display form keeps any bracketed context-size suffix (e.g. 'sonnet[1m]')
         # from agent frontmatter; colour lookup still keys off the bare family.
@@ -1310,6 +1465,14 @@ class Renderer:
                 # design mock's 'sonnet ·   <activity>'.
                 gap     = SUBAGENT_STATS_ACTIVITY_GAP  # ' · ' separator, no extra padding
                 dot_clr = self.CTX_DIM if is_done else self.LABEL
+                # Resource columns (cpu/mem/time) sit between the stats
+                # cluster and the activity/log column, so the log stays the
+                # last elastic field. `resource` is the styled cell; its width
+                # includes the leading gap.
+                if resource_w:
+                    avail_res = target_w - _visible_width(line1)
+                    if avail_res >= resource_w:
+                        line1 = f'{line1}{" " * SHELL_COL_GAP}{resource}'
                 # Only append the separator + activity when the row actually
                 # has room past the stats cluster — a tight side-by-side
                 # column can leave less slack than the separator itself, and
@@ -1320,7 +1483,7 @@ class Renderer:
                 avail_act = target_w - _visible_width(line1)
                 if avail_act >= gap:
                     act_w    = avail_act - gap
-                    activity = self.subagent_activity(sub.last_activity, cap=max(0, act_w - 3))
+                    activity = self._row_activity(sub)
                     if _visible_width(activity) > act_w:
                         activity = activity[:max(0, act_w - 1)] + ELLIPSIS
                     if is_done:
@@ -1340,8 +1503,7 @@ class Renderer:
             # run `prefix_w` columns past the box.
             target_w2    = max(1, target_w - prefix_w)
             avail2       = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
-            activity_cap = min(100, avail2)
-            activity     = self.subagent_activity(sub.last_activity, cap=activity_cap)
+            activity     = self._row_activity(sub)
             if _visible_width(activity) > avail2:
                 activity = activity[:max(0, avail2 - 1)] + ELLIPSIS
             left2_w = 6 + _visible_width(activity)  # measured before the strike
@@ -1457,6 +1619,13 @@ class Renderer:
                 front_n   += f' {dot_n_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{loc_field_n}{self.R}'
                 front_n_w += 3 + loc_field_w
 
+        # Resource columns (cpu/mem/time) precede the activity/log segment, so
+        # log remains the row's last elastic field. `resource_w` includes the
+        # leading gap.
+        if resource_w and target_w - front_n_w >= resource_w:
+            front_n   += f'{" " * SHELL_COL_GAP}{resource}'
+            front_n_w += resource_w
+
         # Activity/log segment: last column, running agents only, and only
         # when at least 12 columns of slack remain past the token field — so
         # narrow rows never show it and medium rows get the full leftover.
@@ -1465,7 +1634,7 @@ class Renderer:
         if not is_done:
             avail_n = target_w - front_n_w - 3  # ' · '
             if avail_n >= 12:
-                activity = self.subagent_activity(sub.last_activity, cap=avail_n)
+                activity = self._row_activity(sub)
                 if _visible_width(activity) > avail_n:
                     activity = activity[:max(0, avail_n - 1)] + ELLIPSIS
                 if activity:
@@ -2153,6 +2322,7 @@ class Renderer:
         state_labels: Sequence[str] | None = None,
         state_thresholds: Sequence[int] = (),
         show_icons: bool = True,
+        model_id: str = '',
     ) -> str:
         fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
         total_tokens         = _ctx_used_tokens(ctx)
@@ -2168,8 +2338,9 @@ class Renderer:
             # right edge regardless of magnitude — `194.0K (97%) 100%` lines up
             # under `30.0K (3%) 20%` from the normal branch below.
             secondary = ''
-            if ctx.context_window_size > 0:
-                pct_model = total_tokens / ctx.context_window_size * 100
+            window = auto_compact_window(ctx.context_window_size, model_id)
+            if window > 0:
+                pct_model = total_tokens / window * 100
                 secondary = f' {a}{f"({pct_model:.0f}%)":>5}{self.R}'
             prefix = f'{a}{fmt_tok(total_tokens):>6}{self.R}{secondary} {a}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
             prefix_w = _visible_width(prefix)
@@ -2187,8 +2358,9 @@ class Renderer:
         # the over-limit branch above, so short and long magnitudes share a
         # stable right edge under the `context`/`fill`/`dumb` labels.
         secondary = ''
-        if ctx.context_window_size > 0:
-            pct_model = total_tokens / ctx.context_window_size * 100
+        window    = auto_compact_window(ctx.context_window_size, model_id)
+        if window > 0:
+            pct_model = total_tokens / window * 100
             secondary = f' {self.DIM_GREEN}{f"({pct_model:.0f}%)":>5}{self.R}'
         prefix = f'{bar_clr}{self.R}{self.DIM_GREEN}{fmt_tok(total_tokens):>6}{self.R}{secondary} {bar_clr}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
         prefix_w = _visible_width(prefix)

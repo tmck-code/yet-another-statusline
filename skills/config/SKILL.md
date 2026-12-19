@@ -25,3 +25,13 @@ bash "${CLAUDE_PLUGIN_ROOT}/ops/install.sh" --reconfigure
 ```
 
 </workflow>
+
+<notes>
+
+The wizard does not ask about `[agents]`. Edit `yas.toml` by hand for
+`tree_max_height`, `finished_display_seconds` and `[agents.resource_usage]`
+(`cpu`, `memory`, `elapsed`); see `yas.example.toml`. There is no
+`[shell_commands]` table: a leftover one is reported as an ignored key, and the
+install script comments out removed keys in an existing `yas.toml`.
+
+</notes>
