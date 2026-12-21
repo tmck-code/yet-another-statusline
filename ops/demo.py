@@ -772,6 +772,7 @@ def render_once(env: dict[str, str], payload: str) -> str:
         [sys.executable, str(STATUSLINE_SCRIPT)],
         input=payload,
         text=True,
+        encoding='utf-8',
         env=env,
         capture_output=True,
         check=True,
@@ -1778,7 +1779,7 @@ def render_scenario(
     stem = theme if theme is not None else cfg.name
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / f'{stem}.txt'
-    dest.write_text('\n\n'+out+'\n\n')
+    dest.write_text('\n\n'+out+'\n\n', encoding='utf-8')
     # print(f'  wrote {dest}')
 
 
