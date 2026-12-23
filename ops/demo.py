@@ -1128,20 +1128,30 @@ _AGENTS_MANY_COMMANDS: list[tuple[str, int, float, float, bool]] = [
     ('cargo clippy --workspace --all-targets', 640, 210.0, 120.0, False),
 ]
 
+# Main holds two background shells (one runs in a container: cpu and mem unknown); the docs worker holds one and has a finished
+# child agent; the gate worker runs a foreground command (no extra line).
 _BG_SUBAGENTS: list[tuple[object, ...]] = [
     ('worker', 'Serve the docs preview', 2_100, 500,
      ('Bash', {'command': 'npm run docs:serve', 'run_in_background': True}),
-     5, None, [('completed', 5)], None, 214),
+     None, None, None, None, 214),
     ('worker', 'Gate PR 266 review findings', 4_300, 900,
      ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 397),
     ('explore', 'Search codebase - looking for token tracking', 3_200, 420,
-     ('text', 'Found the tracker'), 10, None, [('completed', 10)], None, 120),
+     ('text', 'Found the tracker'), 10, 1, [('completed', 10)], None, 120),
 ]
 
 _BG_COMMANDS: list[tuple[str, int, float, float, bool]] = [
     ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    ('docker exec web pytest tests/', 16, 0.0, 429.0, True),
+    ('npm run docs:serve', 340, 40.0, 214.0, True),
     ('gate.sh -s 500 make test', 1_200, 200.0, 397.0, False),
 ]
+
+_BG_CHILDREN: dict[str, list[str]] = {
+    **_AGENTS_CHILDREN,
+    'docker exec web pytest tests/': ['docker exec web pytest tests/'],
+    'npm run docs:serve': ['node docs/serve.mjs --port 4000', 'esbuild --watch'],
+}
 
 _AGENTS_WAITING_SUBAGENTS: list[tuple[object, ...]] = [
     ('worker', 'Gate PR 266 review findings', 4_300, 900,
@@ -1978,15 +1988,16 @@ seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * 
         yas_toml       = _AVG_CPU_TOML,
     ),
     ScenarioConfig(
-        # Default config baseline: main runs a background shell, one worker
-        # waits on a background shell, one runs a foreground Bash with cpu/mem,
-        # and one finished agent is still inside the 30 s display window.
+        # Default config (cpu averaged): every background shell has its own `bg` line
+        # under its owner (main has two, the docs worker one plus a finished
+        # child agent), while the gate worker's foreground Bash stays on its row.
         name           = 'agents-background-commands',
         subagents      = _BG_SUBAGENTS,
         shell_commands = _BG_COMMANDS,
-        shell_children = _AGENTS_CHILDREN,
+        shell_children = _BG_CHILDREN,
         cache_anchor_secs_ago = 289.0,
         columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
     ),
 ]
 

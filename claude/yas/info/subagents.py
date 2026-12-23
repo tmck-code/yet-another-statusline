@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from yas.constants import PARSE_FOLD_VERSION, _sanitize, last_prompt_path, projects_dir, subagent_is_terminal, subagent_status
-from yas.info.bash_inflight import fold_line as bash_fold_line, has_background as bash_has_background, inflight as bash_inflight
+from yas.info.bash_inflight import (
+    background_texts as bash_background_texts, fold_line as bash_fold_line, has_background as bash_has_background,
+    inflight as bash_inflight,
+)
 from yas.info.parsecache import fold_file
 
 if TYPE_CHECKING:
@@ -487,6 +490,7 @@ def _parse_init(resume_after: float) -> dict[str, Any]:
         'end_ts':       0.0,
         'model':        '',
         'bash':         {},
+        'bg_done_ts':   0.0,
         'cur': {'mid': '', 'tool': None, 'text': None, 'has_content': False, 'ts': 0.0},
     }
 
@@ -498,7 +502,7 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
     cur          = state['cur']
     for raw in lines:
         ln = raw.decode('utf-8', errors='ignore')
-        bash_fold_line(state['bash'], ln)
+        state['bg_done_ts'] = max(state.get('bg_done_ts', 0.0), bash_fold_line(state['bash'], ln))
         # Keep reading timestamped lines past the first one only while a
         # resume boundary was supplied and its run_start_ts is not yet found.
         need_run_start = resume_after > 0.0 and state['run_start_ts'] == 0.0
@@ -932,13 +936,27 @@ def cap_tree_groups(subs: list[RunningSubagent], cap: int) -> list[RunningSubage
     return [sub for g in ordered for sub in g]
 
 
+def revive_background_owner(sub: RunningSubagent) -> None:
+    """Keep a finished agent that owns a live background process running.
+
+    `RunningSubagents._revive_waiting` does this from the transcript alone and
+    only within `ABANDONED_HORIZON_SECONDS`; a live process proves the shell
+    still runs, so the agent stays (as waiting) for as long as it does.
+    """
+    if sub.status == 'completed' and sub.bg_shell:
+        sub.status = 'running'
+        sub.end_ts = 0.0
+        sub.waiting = True
+
+
 class RunningSubagent:
     __slots__ = (
         'agent_type', 'description', 'billed_in', 'output', 'first_timestamp',
         'model', 'cache_read_in', 'total_input', 'last_activity', 'end_ts',
         'mtime', 'agent_id', 'jsonl_path', 'parent_id', 'spawn_depth',
         'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts', 'bash_inflight',
-        'last_activity_ts', 'log_text', 'waiting', 'bg_shell', 'log_suffix',
+        'last_activity_ts', 'log_text', 'waiting', 'bg_shell', 'log_suffix', 'bg_commands',
+        'bg_end_ts',
     )
 
     def __init__(
@@ -969,6 +987,8 @@ class RunningSubagent:
         waiting:         bool = False,  # turn ended reported `completed`, but a background shell is still live
         bg_shell:        bool = False,  # an unresolved background shell is in `bash_inflight`
         log_suffix:      str = '',     # trailing part of `log_text` (e.g. ' +2') that truncation must keep
+        bg_commands:     tuple[str, ...] = (),  # normalised texts of the unresolved background Bash calls
+        bg_end_ts:       float = 0.0,  # when the last background call of this agent was resolved; 0 if never
     ) -> None:
         self.agent_type      = agent_type
         self.description      = description
@@ -995,6 +1015,8 @@ class RunningSubagent:
         self.waiting          = waiting
         self.bg_shell         = bg_shell
         self.log_suffix       = log_suffix
+        self.bg_commands      = bg_commands
+        self.bg_end_ts        = bg_end_ts
         # Per-run start anchor for duration display: the start of the CURRENT
         # run, not the agent's original spawn. Equals first_timestamp when
         # unset (never-resumed agents, and callers like info/workflows.py
@@ -1014,10 +1036,20 @@ class RunningSubagent:
             self.jsonl_path, self.parent_id, self.spawn_depth,
             self.status, self.run_count, self.is_fork, self.resumed,
             self.run_start_ts, self.bash_inflight, self.last_activity_ts,
-            self.log_text, self.waiting, self.bg_shell, self.log_suffix,
+            self.log_text, self.waiting, self.bg_shell, self.log_suffix, self.bg_commands,
+            self.bg_end_ts,
         )
 
     __hash__ = None  # type: ignore[assignment]
+
+    @property
+    def finished_ts(self) -> float:
+        '''When the row's expiry clock starts: the agent's end, or later when its last
+        background command ended. An unresolved background call whose process is gone
+        has no end record, so the transcript's last write stands in for it.'''
+        if self.end_ts <= 0:
+            return 0.0
+        return max(self.end_ts, self.bg_end_ts, self.mtime if self.bg_shell else 0.0)
 
     @property
     def is_done(self) -> bool:
@@ -1286,6 +1318,8 @@ class RunningSubagents:
                 )
                 bash_calls = bash_inflight(walk.get('bash', {})) if walk is not None else ()
                 bg_shell = walk is not None and bash_has_background(walk.get('bash', {}))
+                bg_texts = bash_background_texts(walk.get('bash', {})) if walk is not None else ()
+                bg_end_ts = float(walk.get('bg_done_ts', 0.0)) if walk is not None else 0.0
 
                 # Mark as terminal in cache if conclusively retired.
                 if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
@@ -1339,6 +1373,8 @@ class RunningSubagents:
                     bash_inflight   = bash_calls,
                     last_activity_ts = last_activity_ts,
                     bg_shell        = bg_shell,
+                    bg_commands     = bg_texts,
+                    bg_end_ts       = bg_end_ts,
                 ))
         except OSError:
             pass
@@ -1537,7 +1573,7 @@ class RunningSubagents:
                     horizon = linger_seconds
                 else:
                     horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_DISPLAY_SECONDS
-                return now - sub.end_ts > horizon
+                return now - sub.finished_ts > horizon
             # Still-running (end_ts == 0): no terminal signal at all, so
             # silence alone under an hour is not evidence it is dead -- it
             # may just be mid long-tool-call or extended thinking. Require
@@ -1567,29 +1603,19 @@ class RunningSubagents:
                             parse_transcript(jsonl, boundary_ts, totals_only=False)
                         )
                         # Rebuild the agent with the full-fidelity values.
-                        sub_rebuilt = RunningSubagent(
-                            agent_type      = sub.agent_type,
-                            description     = sub.description,
-                            billed_in       = billed_in,
-                            output          = output,
-                            first_timestamp = first_ts,
-                            model           = model,
-                            cache_read_in   = cache_read_in,
-                            total_input     = billed_in + cache_read_in,
-                            last_activity   = last_activity,
-                            end_ts          = sub.end_ts,
-                            mtime           = sub.mtime,
-                            agent_id        = sub.agent_id,
-                            jsonl_path      = sub.jsonl_path,
-                            parent_id       = sub.parent_id,
-                            spawn_depth     = sub.spawn_depth,
-                            status          = sub.status,
-                            run_count       = sub.run_count,
-                            is_fork         = sub.is_fork,
-                            resumed         = sub.resumed,
-                            run_start_ts    = parsed_run_start if parsed_run_start > 0 else boundary_ts if boundary_ts > 0 else first_ts,
-                            last_activity_ts = last_activity_ts,
-                        )
+                        # Every other field (bash_inflight, bg_*, waiting, log_*) carries over.
+                        sub_rebuilt = RunningSubagent(**{
+                            **{slot: getattr(sub, slot) for slot in RunningSubagent.__slots__},
+                            'billed_in':        billed_in,
+                            'output':           output,
+                            'first_timestamp':  first_ts,
+                            'model':            model,
+                            'cache_read_in':    cache_read_in,
+                            'total_input':      billed_in + cache_read_in,
+                            'last_activity':    last_activity,
+                            'run_start_ts':     parsed_run_start if parsed_run_start > 0 else boundary_ts if boundary_ts > 0 else first_ts,
+                            'last_activity_ts': last_activity_ts,
+                        })
                         reparsed_subs[id(sub)] = sub_rebuilt
                     except OSError:
                         pass

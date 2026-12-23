@@ -116,18 +116,19 @@ def renderer() -> Renderer:
 def make_shell_command() -> Callable[..., ShellCommand]:
     def make(
         command: str, *,
-        background: bool = True,
+        background: bool = False,
         elapsed: float = 72,
         cpu: float | None = 5.0,
         rss_kb: int = 20 * 1024,
         pid: int = 1,
         display_command: str = '',
         live_command: str = '',
+        work_elsewhere: bool = False,
     ) -> ShellCommand:
         return ShellCommand(
             pid=pid, command=command, background=background, elapsed_s=elapsed,
             cpu_percent=cpu, rss_kb=rss_kb, display_command=display_command,
-            live_command=live_command,
+            live_command=live_command, work_elsewhere=work_elsewhere,
         )
     return make
 

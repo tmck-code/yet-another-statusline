@@ -96,8 +96,9 @@ def test_related_process_shell_with_inflight_entry_is_counted(tmp_home, tmp_path
     got = run(two_claude_table(), transcript(tmp_path, MAKE_DEV))
     usage = AgentUsage.of(got.commands)
     assert got.count == 2
-    assert usage.command_count == 2
-    assert usage.command == 'python3 ops/scripts/log-viewer.py'
+    # The transcript call is background (own line); the related process's call is foreground.
+    assert usage.command_count == 1
+    assert usage.command == 'git commit -m x'
     assert usage.elapsed_s == 54_000
 
 
