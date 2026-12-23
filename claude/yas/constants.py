@@ -154,7 +154,7 @@ DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Co
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
 # Schema version of the per-subagent parse fold state; bump on any state shape change.
-PARSE_FOLD_VERSION         = 3
+PARSE_FOLD_VERSION         = 4
 # Schema version of the main-transcript in-flight Bash fold (`shellflight`); bump when which lines it reads changes.
 SHELL_FLIGHT_FOLD_VERSION  = 1
 TRANSCRIPT_CACHE_KEEP_SECONDS = 86400.0  # 24 h — comfortably beyond ABANDONED_HORIZON_SECONDS = 1800
@@ -697,6 +697,7 @@ SHELL_LIST_INDENT = 1
 SHELL_COL_GAP     = 2  # spaces between the command column and each number column
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
 SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
+UNKNOWN_VALUE     = '?'  # a cpu / mem value that cannot be measured (the work runs elsewhere: container, remote host)
 
 # Safety bound on the visible columns of any variable activity text (tool arg,
 # reply line, Bash command) before it is cut and suffixed with an ellipsis.

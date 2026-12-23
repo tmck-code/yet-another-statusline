@@ -13,9 +13,10 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, TypedDict
 
 from yas.constants import SHELL_FLIGHT_FOLD_VERSION, _sanitize, claude_sessions_dir, shell_cpu_cache_path
 from yas.info import bash_inflight
@@ -31,6 +32,55 @@ SHELL_NAMES = ('bash', 'zsh', 'sh')
 PID_REUSE_TOLERANCE_S = 3.0
 MAX_BG_COMMANDS = 200
 MAX_WALK = 64
+# Clients whose work runs elsewhere (a container, a remote host, a pod): the client process
+# itself says nothing about the real cpu and memory. Maps the client name to the subcommands
+# that run work there; ANY_SUBCOMMAND means every invocation counts.
+ANY_SUBCOMMAND = ('*',)
+_CONTAINER_SUBS = ('exec', 'run', 'compose', 'attach')
+REMOTE_WORK_CLIENTS: dict[str, tuple[str, ...]] = {
+    'docker':         _CONTAINER_SUBS,
+    'podman':         _CONTAINER_SUBS,
+    'nerdctl':        _CONTAINER_SUBS,
+    'docker-compose': ANY_SUBCOMMAND,
+    'ssh':            ANY_SUBCOMMAND,
+    'kubectl':        ('exec', 'run', 'attach'),
+}
+# Global flags that take a separate value (`docker --context x exec`): the flag and its value are
+# skipped when looking for the subcommand. `--flag=value` and `-Xvalue` are one token already.
+_DOCKER_VALUE_FLAGS = frozenset((
+    '--config', '-c', '--context', '-H', '--host', '-l', '--log-level',
+    '--tlscacert', '--tlscert', '--tlskey',
+))
+CLIENT_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    'docker':  _DOCKER_VALUE_FLAGS,
+    'podman':  frozenset((
+        '-c', '--connection', '-H', '--host', '--url', '--identity', '--log-level', '--root',
+        '--runroot', '--storage-driver', '--storage-opt', '--cgroup-manager', '--conmon',
+        '--events-backend', '--hooks-dir', '--namespace', '--runtime', '--ssh', '--tmpdir',
+    )),
+    'nerdctl': frozenset((
+        '-a', '--address', '-H', '--host', '-n', '--namespace', '--cgroup-manager', '--data-root',
+        '--cni-path', '--cni-netconfpath', '--hosts-dir', '--snapshotter', '--storage-driver',
+    )),
+    'kubectl': frozenset((
+        '-n', '--namespace', '--context', '--kubeconfig', '--cluster', '--user', '-s', '--server',
+        '--token', '--as', '--as-group', '--certificate-authority', '--client-certificate',
+        '--client-key', '--cache-dir', '--request-timeout', '--tls-server-name', '--username',
+        '--password', '-v', '--v',
+    )),
+}
+# Subcommand groups that prefix the real subcommand: `docker container exec`.
+CLIENT_GROUPS: dict[str, tuple[str, ...]] = {
+    'docker':  ('container',),
+    'podman':  ('container',),
+    'nerdctl': ('container',),
+}
+START_ATTACH_CLIENTS = ('docker', 'podman', 'nerdctl')  # `start -a` / `-i` stay attached to the container
+START_ATTACH_FLAGS = ('a', 'i')
+INFO_ONLY_FLAGS = ('-V', '-h')  # `ssh -V` / `ssh -h` run no remote work
+GIT_SSH_SERVICES = ('git-upload-pack', 'git-receive-pack', 'git-upload-archive')
+SSH_VALUE_FLAGS = frozenset('BbcDEeFIiJLlmOopQRSWw')  # ssh option letters that take a value
+SSH_TUNNEL_FLAGS = frozenset('NW')  # no command, no session: a pure tunnel
 OWNER_TIE_S = 1.0  # two owners' calls this close in time are indistinguishable
 MAIN_AGENT_ID = '__main__'  # synthetic owner key for the main Claude session
 
@@ -63,6 +113,7 @@ class ShellCommand:
     rss_kb:          int
     display_command: str = ''  # the live process shown for the command
     live_command:    str = ''  # the live process / first command, regardless of display
+    work_elsewhere:  bool = False  # the work runs in a container / on a remote host: cpu and mem of this command are unknown
 
     @property
     def shown_command(self) -> str:
@@ -79,10 +130,21 @@ class ShellCommand:
         """
         return self.live_command or self.display_command or first_command(self.command)
 
+    @property
+    def line_text(self) -> str:
+        'The live process text a background command line shows (no leading `cd`).'
+        return strip_leading_cd(self.preview_command)
+
 
 @dataclass(frozen=True)
 class AgentUsage:
-    'CPU, memory and longest elapsed time summed over one owner\'s processes.'
+    """CPU, memory and longest elapsed time summed over one owner's processes.
+
+    The totals cover every command, foreground and background. The shown
+    `command` and its `command_count` cover foreground commands only: a
+    background command has its own line under the agent. An owner with only
+    background commands is `waiting` on them.
+    """
     cpu_percent:   float | None
     rss_kb:        int
     elapsed_s:     float
@@ -90,17 +152,22 @@ class AgentUsage:
     command_count: int = 0     # commands aggregated into this usage block
     thinking:      bool = False
     waiting:       bool = False
+    unknown_resources: bool = False  # a command's work runs elsewhere: cpu and mem are unknown
 
     @classmethod
     def of(cls, commands: tuple[ShellCommand, ...]) -> AgentUsage:
         cpus = [c.cpu_percent for c in commands if c.cpu_percent is not None]
         longest = max(commands, key=lambda c: c.elapsed_s)
+        foreground = [c for c in commands if not c.background]
+        shown = max(foreground, key=lambda c: c.elapsed_s) if foreground else None
         return cls(
             cpu_percent   = sum(cpus) if cpus else None,
             rss_kb        = sum(c.rss_kb for c in commands),
             elapsed_s     = longest.elapsed_s,
-            command       = strip_leading_cd(longest.preview_command),
-            command_count = len(commands),
+            command       = shown.line_text if shown is not None else '',
+            command_count = len(foreground),
+            waiting       = shown is None,
+            unknown_resources = any(c.work_elsewhere for c in commands),
         )
 
     @classmethod
@@ -224,20 +291,92 @@ class RunningShellCommands:
             [(target, sum(t.cpu_s for t in stats_tree)) for target, stats_tree, _ in targets],
             mode, session_id, now,
         )
-        bg = background_commands(transcript_path, cache)
         out = []
         for (entry, cmd, tree), (target, stats_tree, live), cpu in zip(found, targets, cpus):
             out.append(ShellCommand(
                 pid=target.pid,
                 command=_sanitize(' '.join(cmd.split())),
-                background=cmd.strip() in bg,
+                background=False,  # set below, one call to one command
                 elapsed_s=target.elapsed_s,
                 cpu_percent=cpu,
                 rss_kb=sum(t.rss_kb for t in stats_tree),
                 display_command=_sanitize(' '.join(live.split())),
                 live_command=_sanitize(' '.join(live.split())),
+                work_elsewhere=runs_elsewhere(tree),
             ))
-        return cls(commands=tuple(out))
+        return cls(commands=mark_background(tuple(out), background_call_texts(transcript_path, cache)))
+
+
+def _subcommand(name: str, args: list[str]) -> tuple[str, list[str]]:
+    'The subcommand of a client invocation, and the arguments after it; flag values and group prefixes are skipped.'
+    value_flags = CLIENT_VALUE_FLAGS.get(name, frozenset())
+    groups = CLIENT_GROUPS.get(name, ())
+    sub, i = '', 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg in value_flags:
+            i += 1
+        elif not arg.startswith('-') and arg in groups and not sub:
+            sub = arg
+        elif not arg.startswith('-'):
+            return arg, args[i:]
+    return sub, []
+
+
+def _ssh_runs_work(args: list[str]) -> bool:
+    'True for an ssh invocation that runs a remote command or an interactive session (not -V/-h, tunnels, control).'
+    if args and all(a in INFO_ONLY_FLAGS for a in args):
+        return False
+    i = 0
+    while i < len(args) and args[i].startswith('-') and len(args[i]) > 1:
+        cluster = args[i][1:]
+        i += 1
+        for pos, ch in enumerate(cluster):
+            if ch == 'O' or ch in SSH_TUNNEL_FLAGS:
+                return False
+            if ch in SSH_VALUE_FLAGS:
+                i += 1 if pos == len(cluster) - 1 else 0
+                break
+    return True
+
+
+def is_remote_work_client(argv: str, parent: str = '') -> bool:
+    """True for a client invocation whose work runs elsewhere (see `REMOTE_WORK_CLIENTS`).
+
+    `parent` is the parent process's name: ssh under git is git transport, not remote work.
+    """
+    parts = argv.split()
+    if not parts:
+        return False
+    name = os.path.basename(parts[0])
+    subs = REMOTE_WORK_CLIENTS.get(name)
+    if subs is None:
+        return False
+    args = parts[1:]
+    if name == 'ssh':
+        if parent == 'git' or parent.startswith('git-remote-') or any(g in argv for g in GIT_SSH_SERVICES):
+            return False
+        return _ssh_runs_work(args)
+    if subs == ANY_SUBCOMMAND:
+        return True
+    sub, rest = _subcommand(name, args)
+    if sub in subs:
+        return True
+    if sub != 'start' or name not in START_ATTACH_CLIENTS:
+        return False
+    flags = [a for a in rest if a.startswith('-')]
+    return any(
+        f in ('--attach', '--interactive')
+        or (not f.startswith('--') and any(ch in f for ch in START_ATTACH_FLAGS))
+        for f in flags
+    )
+
+
+def runs_elsewhere(tree: list[ProcEntry]) -> bool:
+    'True when any process of a command\'s tree is a client doing its work elsewhere.'
+    names = {p.pid: os.path.basename(p.argv.split()[0]) for p in tree if p.argv.split()}
+    return any(is_remote_work_client(p.argv, names.get(p.ppid, '')) for p in tree)
 
 
 def subtree(root: int, by_pid: dict[int, ProcEntry], kids: dict[int, list[int]]) -> list[ProcEntry]:
@@ -638,14 +777,19 @@ def _bg_fold(state: _BackgroundState, lines: list[bytes]) -> _BackgroundState:
     return state
 
 
-def background_commands(transcript_path: str | None, cache: TranscriptCache | None = None) -> set[str]:
+def background_call_texts(transcript_path: str | None, cache: TranscriptCache | None = None) -> list[str]:
+    'Command text of every `run_in_background` Bash call in the transcript, one entry per call.'
     if not transcript_path:
-        return set()
+        return []
     try:
         st = os.stat(transcript_path) if cache is not None else None
-        return set(fold_file(cache, transcript_path, st, 'shellbg', '', _bg_init, _bg_fold).get('cmds', []))
+        return list(fold_file(cache, transcript_path, st, 'shellbg', '', _bg_init, _bg_fold).get('cmds', []))
     except Exception:
-        return set()
+        return []
+
+
+def background_commands(transcript_path: str | None, cache: TranscriptCache | None = None) -> set[str]:
+    return set(background_call_texts(transcript_path, cache))
 
 
 class _FlightState(TypedDict):
@@ -679,6 +823,40 @@ def main_inflight(transcript_path: str | None, cache: TranscriptCache | None = N
         return bash_inflight.inflight(state.get('calls', {}))
     except Exception:
         return ()
+
+
+def main_background_texts(transcript_path: str | None, cache: TranscriptCache | None = None) -> tuple[str, ...]:
+    'Command texts of the main transcript\'s unresolved background Bash calls.'
+    if not transcript_path:
+        return ()
+    try:
+        st = os.stat(transcript_path) if cache is not None else None
+        state = fold_file(cache, transcript_path, st, 'shellflight', '', _flight_init, _flight_fold, SHELL_FLIGHT_FOLD_VERSION)
+        return bash_inflight.background_texts(state.get('calls', {}))
+    except Exception:
+        return ()
+
+
+def mark_background(commands: tuple[ShellCommand, ...], texts: Collection[str]) -> tuple[ShellCommand, ...]:
+    """Mark the commands that are unresolved background calls of their owner.
+
+    Matching is one-to-one: each text in `texts` (one entry per call) claims at
+    most one command with that text. When several commands share a text, the
+    longest-running ones are the background ones.
+    """
+    if not texts:
+        return commands
+    claims = Counter(texts)
+    for c in commands:
+        if c.background and claims[c.command] > 0:
+            claims[c.command] -= 1  # already marked: it holds its claim
+    marked: set[int] = set()
+    for i in sorted(range(len(commands)), key=lambda i: -commands[i].elapsed_s):
+        text = commands[i].command
+        if not commands[i].background and claims[text] > 0:
+            claims[text] -= 1
+            marked.add(i)
+    return tuple(replace(c, background=True) if i in marked else c for i, c in enumerate(commands))
 
 
 def split_by_owner(

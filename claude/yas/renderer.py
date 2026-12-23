@@ -84,6 +84,8 @@ from yas.constants import (
     GLYPH_WF_HEADER,
     GLYPH_WF_SUMMARY,
     ICON_COST,
+    SHELL_BG_LABEL,
+    UNKNOWN_VALUE,
     SHELL_COL_GAP,
     SHELL_CPU_WARN_PERCENT,
     SHELL_MEMORY_WARN_MB,
@@ -187,6 +189,9 @@ def _tool_label(name: str, inp: dict[str, object]) -> tuple[str, str]:
         server, tool = name[5:].split('__', 1)
         glyph, label = GLYPH_MCP, f'{server}:{tool}'
     return glyph, f'{label}[{_cap_text(raw)}]'
+
+
+SHELL_ACTIVITY_PREFIX = f'{GLYPH_TOOL} Bash['  # start of a shell command's activity text
 
 
 def fit_activity(activity: str, suffix: str, width: int) -> str:
@@ -433,6 +438,7 @@ class Renderer:
         self.LABEL       = t.label
         self.CTX         = t.ctx
         self.CTX_DIM     = t.ctx_dim
+        self.ACTIVITY_BRT = t.white_brt
         self.BOLDW       = BOLD + t.white_brt
         self.BOLDY       = t.tok_arrow
         self.DIRTY       = t.dirty
@@ -498,6 +504,7 @@ class Renderer:
     LABEL     = CLR_GREY_DIM
     CTX       = CLR_PEACH
     CTX_DIM   = CLR_PEACH
+    ACTIVITY_BRT = CLR_WHITE_BRT
     BOLDW     = BOLD + CLR_WHITE_BRT
     BOLDY     = CLR_YELLOW
     DIRTY     = CLR_WARN
@@ -1011,6 +1018,10 @@ class Renderer:
 
     SUBAGENT_TOK_W = 6  # fmt_tok('999.9K') is 6 chars; reserve to avoid jitter
 
+    def _activity_clr(self, activity: str) -> str:
+        'Shell-command text keeps the dim command colour; every other activity text is brighter.'
+        return self.CTX_DIM if activity.startswith(SHELL_ACTIVITY_PREFIX) else self.ACTIVITY_BRT
+
     def _row_activity(self, sub: RunningSubagent) -> str:
         'A row pre-formatted log text when present, else its live activity.'
         return sub.log_text or agent_status_text(sub.last_activity)
@@ -1044,6 +1055,8 @@ class Renderer:
         return sep_desc, 3 + desc_w
 
     def _shell_value_clr(self, name: str, c: AgentUsage) -> str:
+        if c.unknown_resources and name in ('cpu', 'mem'):
+            return self.CTX_DIM
         if name == 'cpu' and c.cpu_percent is not None and c.cpu_percent > SHELL_CPU_WARN_PERCENT:
             return CLR_WARN
         if name == 'mem' and c.rss_kb > SHELL_MEMORY_WARN_MB * 1024:
@@ -1064,9 +1077,9 @@ class Renderer:
             return None
         agents = list(usage.values())
         specs: tuple[tuple[str, bool, Callable[[AgentUsage], str]], ...] = (
-            ('cpu',  opts.cpu != 'disabled' and (not agents or any(u.cpu_percent is not None for u in agents)),
-             lambda u: f'{u.cpu_percent:.0f}%' if u.cpu_percent is not None else ''),
-            ('mem',  opts.memory != 'disabled', lambda u: _fmt_rss(u.rss_kb)),
+            ('cpu',  opts.cpu != 'disabled' and (not agents or any(u.cpu_percent is not None or u.unknown_resources for u in agents)),
+             lambda u: UNKNOWN_VALUE if u.unknown_resources else f'{u.cpu_percent:.0f}%' if u.cpu_percent is not None else ''),
+            ('mem',  opts.memory != 'disabled', lambda u: UNKNOWN_VALUE if u.unknown_resources else _fmt_rss(u.rss_kb)),
             ('time', opts.elapsed != 'disabled', lambda u: fmt_duration(u.elapsed_s)),
         )
         fields = []
@@ -1088,6 +1101,35 @@ class Renderer:
         }
         inner_w = sum(w for _, w, _ in fields) + SHELL_COL_GAP * (len(fields) - 1)
         return UsagePlan(SHELL_COL_GAP + inner_w, cells, ' ' * inner_w, [(n, w) for n, w, _ in fields])
+
+    def command_row(
+        self,
+        prefix: str,
+        command: str,
+        *,
+        content_width: int,
+        stats_w: int,
+        resource: str,
+        resource_w: int,
+        dur_w: int,
+    ) -> str:
+        """One background command line under its owning agent.
+
+        Left: the duration gutter (blank), the tree connector `prefix` (already
+        coloured, ends in a space) and the `bg` marker. The cpu/mem/time block
+        and the command then sit at the same columns `subagent_row` gives an
+        agent row with the same `stats_w` and `resource_w`. A command that
+        does not fit is cut with an ellipsis.
+        """
+        line = f'{" " * dur_w} {prefix}{self.LABEL}{SHELL_BG_LABEL}{self.R}'
+        line += ' ' * max(0, stats_w - _visible_width(line))
+        if resource_w and content_width - _visible_width(line) >= resource_w:
+            line += f'{" " * SHELL_COL_GAP}{resource}'
+        act_w = content_width - _visible_width(line) - SUBAGENT_STATS_ACTIVITY_GAP
+        if act_w > 0:
+            text = fit_activity(_cap_text(command), '', act_w)
+            line += f' {self.LABEL}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{text}{self.R}'
+        return line + ' ' * max(0, content_width - _visible_width(line))
 
     def subagent_row(
         self,
@@ -1514,10 +1556,11 @@ class Renderer:
                 if avail_act >= gap:
                     act_w    = avail_act - gap
                     activity = self._row_activity(sub)
+                    act_clr  = self._activity_clr(activity)
                     activity = fit_activity(activity, sub.log_suffix, act_w)
                     if is_done:
                         activity = _strike_activity(activity)  # after truncation
-                    line1 = f'{line1} {dot_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{activity}{self.R}'
+                    line1 = f'{line1} {dot_clr}{MIDDLE_DOT}{self.R} {act_clr}{activity}{self.R}'
                 line1 += ' ' * max(0, target_w - _visible_width(line1))
                 # Elbow is already embedded in front_c (between the duration
                 # and the name), so line1 needs no further prefixing here.
@@ -1533,13 +1576,14 @@ class Renderer:
             target_w2    = max(1, target_w - prefix_w)
             avail2       = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
             activity     = self._row_activity(sub)
+            act_clr2 = self._activity_clr(activity)
             activity = fit_activity(activity, sub.log_suffix, avail2)
             left2_w = 6 + _visible_width(activity)  # measured before the strike
             if is_done:
                 activity = _strike_activity(activity)  # after truncation
             left2   = (
                 f'   {self.CTX_DIM}{GLYPH_CONTINUATION}{self.R}  '
-                f'{self.CTX_DIM}{activity}{self.R}'
+                f'{act_clr2}{activity}{self.R}'
             )
             pad2    = max(0, target_w2 - left2_w)
             line2   = f'{left2}{" " * pad2}'
@@ -1663,9 +1707,10 @@ class Renderer:
             avail_n = target_w - front_n_w - 3  # ' · '
             if avail_n >= 12:
                 activity = self._row_activity(sub)
+                act_clr_n = self._activity_clr(activity)
                 activity = fit_activity(activity, sub.log_suffix, avail_n)
                 if activity:
-                    act_seg   = f' {dot_n_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{activity}{self.R}'
+                    act_seg   = f' {dot_n_clr}{MIDDLE_DOT}{self.R} {act_clr_n}{activity}{self.R}'
                     act_seg_w = 3 + _visible_width(activity)
         pad_n = max(0, target_w - front_n_w - act_seg_w)
         return f'{front_n}{act_seg}{" " * pad_n}'

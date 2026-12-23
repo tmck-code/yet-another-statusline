@@ -40,8 +40,12 @@ def _epoch(ts: object) -> float:
 _STOP_TOOLS = {'TaskStop': 'task_id', 'KillShell': 'shell_id'}
 
 
-def fold_line(state: dict[str, list[Any]], ln: str) -> None:
+def fold_line(state: dict[str, list[Any]], ln: str) -> float:
     '''Advance `state` over one decoded transcript line.
+
+    Returns the line's timestamp when it ended a background call (a completion
+    notice, TaskStop or KillShell), else 0.0. Callers keep the maximum as "when
+    the last background command ended".
 
     Tool calls and results are read only from `assistant` / `user` records.
     An `api-request-blob` record repeats earlier `tool_use` blocks and would
@@ -49,13 +53,14 @@ def fold_line(state: dict[str, list[Any]], ln: str) -> None:
     `queue-operation` or `attachment` record, so those are read for notices.
     '''
     if '"tool_use"' not in ln and '"tool_result"' not in ln and '<task-notification>' not in ln:
-        return
+        return 0.0
     try:
         d = json.loads(ln)
     except ValueError:
-        return
+        return 0.0
     if not isinstance(d, dict):
-        return
+        return 0.0
+    before = _background_count(state)
     kind = d.get('type')
     if kind in ('assistant', 'user'):
         msg = d.get('message')
@@ -65,6 +70,11 @@ def fold_line(state: dict[str, list[Any]], ln: str) -> None:
             note_results(state, d, content)
     if kind in ('user', 'queue-operation', 'attachment') and '<task-notification>' in ln:
         resolve_background(state, ln)
+    return _epoch(d.get('timestamp', '')) if _background_count(state) < before else 0.0
+
+
+def _background_count(state: dict[str, list[Any]]) -> int:
+    return sum(1 for e in state.values() if e[2])
 
 
 def note_results(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]) -> None:
@@ -145,6 +155,11 @@ def note_uses(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]
 def has_background(state: dict[str, list[Any]]) -> bool:
     'True while a background shell has not been resolved.'
     return any(e[2] for e in state.values())
+
+
+def background_texts(state: dict[str, list[Any]]) -> tuple[str, ...]:
+    'Command texts of the background calls that have not been resolved.'
+    return tuple(e[0] for e in state.values() if e[2])
 
 
 def inflight(state: dict[str, list[Any]]) -> tuple[tuple[str, float], ...]:

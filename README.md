@@ -264,10 +264,29 @@ columns are dropped when they would leave a row too narrow.
   subagent that has no result yet, or was run in the background. If several owners
   have the same command, the call closest to the process start wins; two owners
   whose calls are within 1 s of each other are indistinguishable, so the process
-  stays with main. Several commands under one owner are aggregated (CPU and
-  memory summed, elapsed = longest) and the preview gains `+N`.
-  The `+N` is always visible: a long command is cut inside the brackets
-  (`Bash[cmd…] +N`).
+  stays with main. Several commands under one owner are aggregated on its row
+  (CPU and memory summed, elapsed = longest).
+- A foreground command shows on its owner's row as `Bash[<live child>]`; `+N` counts
+  the further foreground commands. The `+N` is always visible: a long command is
+  cut inside the brackets (`Bash[cmd…] +N`).
+- Each running background command gets its own line directly under its owner
+  (main included), before the owner's child agents: a dashed connector (`├╌` or
+  `└╌`), the marker `bg`, that command's own cpu / mem / time, and its live child
+  text. An owner with only background commands shows `waiting` on its row. Command
+  lines count toward `tree_max_height` and are hidden before any agent row. They
+  follow the agent rows' column dropping: where the command column is not shown, no
+  command lines are shown either (the owner's totals stay).
+- A command whose work runs elsewhere has unknown cpu and mem, because the client
+  process's own numbers say nothing about the real work. That is any descendant of the
+  shell that is `docker` / `podman` (`exec`, `run`, `compose`, `attach`, `start -a/-i`),
+  `docker-compose`, `ssh` (any use except `-V` / `-h`) or `kubectl` (`exec`, `run`,
+  `attach`). They show as `?` on its line or row, with no warn colour, and an agent
+  row whose commands include one shows `?` for its cpu and mem totals. `time` is
+  unaffected. A column disabled in `[agents.resource_usage]` stays hidden.
+- An agent that finished its turn stays visible, as `waiting`, while it owns a running
+  background command, and its `bg` lines stay under it.
+- Activity text that is not a shell command (`waiting`, `thinking`, `Read[...]`,
+  results, ...) is drawn brighter than shell-command text.
 - Commands run under the session's own `claude` process are all shown. A session
   can also be served by a second `claude` process (for example after Claude Code
   parks it into a background daemon). That process is found through
