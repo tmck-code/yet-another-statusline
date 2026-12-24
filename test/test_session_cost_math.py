@@ -24,8 +24,21 @@ def test_session_cost_opus_cache() -> None:
     )
     model = Model(id='opus', display_name='Opus 4.7')
     cost = compute_session_cost(model, usage)
-    # 15.00 * 1.25 + 15.00 * 0.1 = 18.75 + 1.50 = 20.25
-    assert cost == pytest.approx(20.25, abs=1e-9)
+    # 5.00 * 1.25 + 5.00 * 0.1 = 6.25 + 0.50 = 6.75
+    assert cost == pytest.approx(6.75, abs=1e-9)
+
+
+@pytest.mark.parametrize(('model_id', 'read_rate'), [
+    ('claude-opus-5-5', 0.20),
+    ('claude-sonnet-5-6', 0.10),
+    ('claude-fable-5-2', 0.20),
+    ('claude-opus-4-8', 0.50),
+])
+def test_cache_read_rate(model_id: str, read_rate: float) -> None:
+    model = Model(id=model_id)
+    session = compute_session_cost(model, TranscriptUsage(cache_read_input_tokens=1_000_000))
+    day = compute_day_cost(model, TokenLog(day_cache_read=1_000_000))
+    assert session == day == pytest.approx(read_rate)
 
 
 
@@ -34,10 +47,10 @@ def test_session_cost_haiku() -> None:
         input_tokens=2_000_000,
         output_tokens=1_000_000,
     )
-    model = Model(id='haiku', display_name='Claude Haiku')
+    model = Model(id='claude-haiku-4-5', display_name='Haiku')
     cost = compute_session_cost(model, usage)
-    # 0.80 * 2 + 4.00 * 1 = 1.60 + 4.00 = 5.60
-    assert cost == pytest.approx(5.60, abs=1e-9)
+    # 1.00 * 2 + 5.00 * 1 = 7.00
+    assert cost == pytest.approx(7.00, abs=1e-9)
 
 
 
