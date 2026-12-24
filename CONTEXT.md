@@ -305,7 +305,7 @@ _Avoid_: "gather the day total" (the **Day Total** is *written*, not gathered �
 > **User**: "We're on a 1M-context model. The bar fills against the 150K **Soft Limit**, so it's near 100% and red — past 150K quality degrades whether the window has room or not. The `(15%)` is the window-headroom figure: only 15% of the 1M window is actually used."
 
 > **Dev**: "What's the difference between `↓ 124K` and the ` 58K` next to it?"
-> **User**: "First is **Billed Input** — fresh prompt plus cache writes. Second is **Cache Read** — cache hits, charged at a tenth of the input rate. They're separated because their per-token cost is wildly different."
+> **User**: "First is **Billed Input** — fresh prompt plus cache writes. Second is **Cache Read** — cache hits, charged at a small fraction of the input rate. They're separated because their per-token cost is wildly different."
 
 ## Flagged ambiguities
 

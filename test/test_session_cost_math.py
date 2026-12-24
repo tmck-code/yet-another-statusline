@@ -28,6 +28,19 @@ def test_session_cost_opus_cache() -> None:
     assert cost == pytest.approx(6.75, abs=1e-9)
 
 
+@pytest.mark.parametrize(('model_id', 'read_rate'), [
+    ('claude-opus-5-5', 0.20),
+    ('claude-sonnet-5-6', 0.10),
+    ('claude-fable-5-2', 0.20),
+    ('claude-opus-4-8', 0.50),
+])
+def test_cache_read_rate(model_id: str, read_rate: float) -> None:
+    model = Model(id=model_id)
+    session = compute_session_cost(model, TranscriptUsage(cache_read_input_tokens=1_000_000))
+    day = compute_day_cost(model, TokenLog(day_cache_read=1_000_000))
+    assert session == day == pytest.approx(read_rate)
+
+
 
 def test_session_cost_haiku() -> None:
     usage = TranscriptUsage(
