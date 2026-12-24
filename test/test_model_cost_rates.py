@@ -1,14 +1,51 @@
+import pytest
 from yas.session import Model
 
 
 class TestModelCostRates:
     def test_opus_rates(self) -> None:
         m = Model(id='claude-opus-4-7', display_name='Opus 4.7')
-        assert m.cost_rates == (15.00, 75.00)
+        assert m.cost_rates == (5.00, 25.00)
+
+    # https://platform.claude.com/docs/en/about-claude/pricing
+    @pytest.mark.parametrize(('model_id', 'rates'), [
+        ('claude-fable-5-2', (8, 40)),
+        ('claude-fable-5-1', (10, 50)),
+        ('claude-fable-5', (10, 50)),
+        ('claude-mythos-5-2', (8, 40)),
+        ('claude-mythos-5-1', (10, 50)),
+        ('claude-opus-5-6', (4, 20)),
+        ('claude-opus-5-5', (4, 20)),
+        ('claude-opus-5', (5, 25)),
+        ('claude-opus-4-8', (5, 25)),
+        ('claude-opus-4-8[1m]', (5, 25)),
+        ('claude-opus-4-6', (5, 25)),
+        ('claude-opus-4-5-20251101', (5, 25)),
+        ('us.anthropic.claude-opus-4-5-20251101-v1:0', (5, 25)),
+        ('claude-opus-4-1-20250805', (15, 75)),
+        ('claude-opus-4-20250514', (15, 75)),
+        ('claude-3-opus-20240229', (15, 75)),
+        ('claude-sonnet-5-6', (2, 10)),
+        ('claude-sonnet-5-5', (2, 10)),
+        ('claude-sonnet-5', (2, 10)),
+        ('claude-sonnet-4-6', (3, 15)),
+        ('claude-sonnet-4-5-20250929', (3, 15)),
+        ('claude-sonnet-4@20250514', (3, 15)),
+        ('claude-3-7-sonnet-20250219', (3, 15)),
+        ('claude-haiku-5-5', (0.10, 0.50)),
+        ('claude-haiku-4-5-20251001', (1, 5)),
+        ('claude-3-5-haiku-20241022', (0.80, 4)),
+    ])
+    def test_rates_by_version(self, model_id: str, rates: tuple[float, float]) -> None:
+        assert Model(id=model_id).cost_rates == rates
+
+    def test_version_from_id_when_display_name_has_none(self) -> None:
+        m = Model(id='claude-opus-5-5', display_name='Opus')
+        assert m.cost_rates == (4.00, 20.00)
 
     def test_haiku_rates_via_id(self) -> None:
         m = Model(id='claude-haiku-4-5-20251001', display_name='')
-        assert m.cost_rates == (0.80, 4.00)
+        assert m.cost_rates == (1.00, 5.00)
 
     def test_sonnet_rates(self) -> None:
         m = Model(id='claude-sonnet-4-6')
@@ -38,7 +75,7 @@ class TestModelCostRates:
     def test_display_name_empty_falls_back_to_id(self) -> None:
         # display_name empty → id used for matching
         m = Model(id='claude-haiku-4-5', display_name='')
-        assert m.cost_rates == (0.80, 4.00)
+        assert m.cost_rates == (1.00, 5.00)
 
     def test_case_insensitive_opus(self) -> None:
         m = Model(id='CLAUDE-OPUS-4', display_name='')
@@ -46,7 +83,7 @@ class TestModelCostRates:
 
     def test_case_insensitive_haiku(self) -> None:
         m = Model(id='', display_name='HAIKU 4.5')
-        assert m.cost_rates == (0.80, 4.00)
+        assert m.cost_rates == (1.00, 5.00)
 
     def test_case_insensitive_fable(self) -> None:
         m = Model(id='', display_name='FABLE 5')

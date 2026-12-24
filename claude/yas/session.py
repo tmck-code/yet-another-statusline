@@ -72,7 +72,8 @@ class Model(NamedTuple):
     @property
     def cost_rates(self) -> tuple[float, float]:
         from yas.tokens import TokenAccounting  # wired up in task 4.1
-        return TokenAccounting.rates_for(self.display_name or self.id)
+        # The id carries the version when the display name is just 'Opus'.
+        return TokenAccounting.rates_for(f'{self.display_name} {self.id}')
 
 
 class OutputStyle(NamedTuple):

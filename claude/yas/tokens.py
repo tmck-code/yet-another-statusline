@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import time
 from bisect import bisect_left
 from pathlib import Path
@@ -40,6 +41,19 @@ class TickRecord:
         self.tok_rate  = tok_rate
 
 
+# USD per million tokens: (first version, (input, output)), newest first.
+# https://platform.claude.com/docs/en/about-claude/pricing
+_PRICES: dict[str, tuple[tuple[tuple[int, int], tuple[float, float]], ...]] = {
+    'opus':   (((5, 5), (4.00, 20.00)), ((4, 5), (5.00, 25.00)), ((0, 0), (15.00, 75.00))),
+    'sonnet': (((5, 0), (2.00, 10.00)), ((0, 0), (3.00, 15.00))),
+    # shortcut: Haiku 5.5 costs 5x more for prompts over 100k tokens, which session totals can't show.
+    'haiku':  (((5, 5), (0.10, 0.50)), ((4, 5), (1.00, 5.00)), ((0, 0), (0.80, 4.00))),
+    'fable':  (((5, 2), (8.00, 40.00)), ((0, 0), (10.00, 50.00))),
+}
+_PRICES['mythos'] = _PRICES['fable']
+_FAMILY_VERSION = re.compile(r'(opus|sonnet|haiku|fable|mythos)[ -](\d{1,2})(?!\d)(?:[.-](\d{1,2})(?!\d))?')
+
+
 # ---------------------------------------------------------------------------
 # TokenAccounting
 # ---------------------------------------------------------------------------
@@ -48,21 +62,21 @@ class TokenAccounting:
     @staticmethod
     def rates_for(model_name: str) -> tuple[float, float]:
         m = model_name.lower()
-        if 'opus' in m:
-            return 15.00, 75.00
-        if 'haiku' in m:
-            return 0.80, 4.00
-        if 'fable' in m:
-            return 10.00, 50.00
-        if 'mythos' in m:
-            return 10.00, 50.00
-        return 3.00, 15.00
+        found = _FAMILY_VERSION.search(m)
+        if found:
+            family = found[1]
+            version = (int(found[2]), int(found[3] or 0))
+        else:
+            family = next((f for f in _PRICES if f in m), '')
+            # 'claude-3-opus-...' puts the version first; a bare 'opus' means the newest one.
+            version = (3, 0) if 'claude-3' in m else (99, 0)
+        if not family:
+            return 3.00, 15.00
+        return next(rates for first, rates in _PRICES[family] if version >= first)
 
     @staticmethod
     def session_cost(model: Model, usage: Any) -> float:
-        rate_in, rate_out = TokenAccounting.rates_for(
-            model.display_name or model.id
-        )
+        rate_in, rate_out = model.cost_rates
         cost = (
             usage.input_tokens * rate_in
             + usage.cache_creation_input_tokens * rate_in * 1.25
@@ -73,9 +87,7 @@ class TokenAccounting:
 
     @staticmethod
     def day_cost(model: Model, token_log: 'TokenLog') -> float:
-        rate_in, rate_out = TokenAccounting.rates_for(
-            model.display_name or model.id
-        )
+        rate_in, rate_out = model.cost_rates
         cost = (
             token_log.day_in * rate_in
             + token_log.day_cache_read * rate_in * 0.1
