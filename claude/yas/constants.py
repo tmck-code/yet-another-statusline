@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.12.0'
+VERSION    = '0.12.1'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -156,7 +156,7 @@ DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Co
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
 # Schema version of the per-subagent parse fold state; bump on any state shape change.
-PARSE_FOLD_VERSION         = 4
+PARSE_FOLD_VERSION         = 5
 # Schema version of the main-transcript in-flight Bash fold (`shellflight`); bump when which lines it reads changes.
 SHELL_FLIGHT_FOLD_VERSION  = 1
 TRANSCRIPT_CACHE_KEEP_SECONDS = 86400.0  # 24 h — comfortably beyond ABANDONED_HORIZON_SECONDS = 1800
