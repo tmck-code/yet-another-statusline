@@ -98,6 +98,25 @@ To replace the old images instead:
 To add only the images that failed to upload, do steps 2 and 4, with the relative references
 for those images in the body and one `--attach` for each of them.
 
+## Checking the upload
+
+After `gh pr create` or `gh pr edit`, confirm that every image reference was rewritten:
+
+```bash
+gh pr view <number> --json body -q .body | grep -n 'pr-screenshots/'
+```
+
+- No output means every reference now points at an uploaded asset
+  (`https://github.com/user-attachments/assets/<id>`).
+- A line that still contains `./pr-screenshots/<label>.png` was not matched to an attachment.
+  Check that the `--attach` path names the same file that the body references, then add it with
+  `gh pr edit` as above.
+
+This flow was verified on PR #154 with `gh` 2.108.0: a body reference
+`![kitchen-sink](./pr-screenshots/kitchen-sink.png)` in the `--body-file`, with
+`--attach .scratch/<branch-shelf>/pr-screenshots/kitchen-sink.png`, was rewritten to an uploaded
+asset. It also works on a PR that is already merged.
+
 ## Notes
 
 - Keep checkbox N/A escapes honest — only tick "N/A — no behaviour change" / "N/A — no visible
