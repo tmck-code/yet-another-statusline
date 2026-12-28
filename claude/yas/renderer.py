@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sys
 import time
 import zlib
 from collections.abc import Collection, Sequence
@@ -45,7 +44,11 @@ from yas.constants import (
     CLR_WHITE_BRT,
     CLR_YELLOW,
     CLR_YELLOW_BRT,
+    DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_SOFT_LIMIT,
+    CONTEXT_AMOUNT_SIDE,
+    GLYPH_CTX_EIGHTHS,
+    GLYPH_CTX_MARKER,
     ACTIVITY_TEXT_CAP,
     BOX_H_DASH2,
     ELLIPSIS,
@@ -107,6 +110,10 @@ from yas.constants import (
     WF_PHASE_GAP,
 )
 from yas.render.gradient import (
+    ansi_rgb,
+    band_rgbs,
+    mix_rgb,
+    text_rgb_on,
     GradientEngine,
     model_display,
     model_form_short,
@@ -118,8 +125,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
-from yas.compact_window import auto_compact_window
-from yas.context_state import context_state
+from yas.context_state import context_state_index
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
@@ -2104,115 +2110,140 @@ class Renderer:
             parts.append(f'{self.BAR_EMPTY}{BarChars.EMPTY * (empty - n)}')
         return ''.join(parts)
 
-    # Minimum bar cells that must survive after the optional context-state word
-    # is added; below this the word sheds so the bar stays legible.
-    _CTX_WORD_MIN_BAR = 8
+    def context_bar_colors(self, n: int) -> tuple[list[tuple[int, int, int]], tuple[int, int, int]]:
+        """Cell backgrounds of the wide context bar: `n` band colours and the track.
 
-    def _ctx_state_word(
-        self,
-        pct_soft: float,
-        available: int,
-        prefix_w: int,
-        badge_w: int,
-        color: str,
-        state_labels: Sequence[str] | None,
-        state_thresholds: Sequence[int],
-    ) -> tuple[str, int]:
-        """Build the optional context-state word segment (ported from Dumbometer).
-
-        Returns ``(segment, visible_width)``. The label (Smart..Dumb) is padded
-        to the widest configured label for a jitter-free left edge, tinted with
-        the bar's threshold ``color``, and followed by one space. Returns
-        ``('', 0)`` when disabled or when rendering it would leave fewer than
-        ``_CTX_WORD_MIN_BAR`` cells for the bar (shed-first behaviour).
+        Bands run along the theme's safe -> warn -> alert colours, adjusted in
+        lightness by `band_rgbs`. The track is `BAR_EMPTY`, lifted a little on
+        a dark theme so it stays visible there.
         """
-        if not state_labels:
-            return '', 0
-        label = context_state(pct_soft, state_labels, state_thresholds)
-        label = label.ljust(max(len(s) for s in state_labels))
-        word_w = len(label) + 1  # trailing space
-        if available - prefix_w - word_w - 3 - badge_w < self._CTX_WORD_MIN_BAR:
-            return '', 0
-        return f'{color}{label}{self.R} ', word_w
+        stops = [ansi_rgb(esc) for esc in (self.safe, self.warn, self.alert)]
+        track = ansi_rgb(self.BAR_EMPTY)
+        lum   = (track[0] * 299 + track[1] * 587 + track[2] * 114) // 1000
+        if lum < BG_LUM_THRESHOLD:
+            track = mix_rgb(track, (255, 255, 255), 0.10)
+        return band_rgbs(stops, track, n), track
 
-    def _exact_bar(self, fill_ratio: float, bar_w: int) -> tuple[int, int]:
-        '''(filled, empty) for a bar of exactly ``bar_w`` cells, the gradient head cell included.'''
-        filled = max(0, min(int(fill_ratio * bar_w), bar_w - 1))
-        return filled, max(0, bar_w - filled - bool(filled))
+    def _context_cells(
+        self,
+        used:             int,
+        pct_soft:         float,
+        bar_w:            int,
+        scale:            int,
+        soft_limit:       int,
+        state_labels:     Sequence[str] | None,
+        state_thresholds: Sequence[int],
+    ) -> str:
+        """The wide context bar: exactly `bar_w` cells with the text drawn on them.
+
+        The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
+        markers or word). Markers sit at the threshold percentages of
+        `soft_limit`. The amount text is at the `CONTEXT_AMOUNT_SIDE` end. No
+        marker or word is drawn in the amount or in the one blank beside it.
+
+        The fill is measured in eighths of a cell and the leading-edge cell is a
+        partial block. A cell holding text or a marker cannot be partial: it is
+        filled from half a cell up (the first cell: from any usage).
+        """
+        if bar_w <= 0:
+            return ''
+        right  = CONTEXT_AMOUNT_SIDE == 'right'
+        chars  = [' '] * bar_w
+        amount = fmt_tok(used) if right else f' {fmt_tok(used):>6}'
+        fill   = 0  # eighths of a cell
+        marks: list[int] = []
+        if scale > 0:
+            pct    = f'({used / scale * 100:.0f}%)'
+            amount = f'{amount} {pct}' if right else f'{amount} {pct:<6}'.rstrip()
+            if used >= scale:
+                fill = bar_w * 8
+            elif used > 0:
+                fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
+            if soft_limit > 0:
+                marks = [t * soft_limit * bar_w // (100 * scale) for t in state_thresholds]
+        # [lo, hi) is where markers and the word may go; `start` is the amount's.
+        if right:
+            start = max(0, bar_w - len(amount) - 1)
+            lo, hi = 0, start - 1
+        else:
+            start = 0
+            lo, hi = len(amount) + 1, bar_w
+        marked = {at for at in marks if lo <= at < hi}
+        for at in marked:
+            chars[at] = GLYPH_CTX_MARKER
+
+        text: set[int] = set()  # cells holding the word or the amount
+        if state_labels and scale > 0 and soft_limit > 0:
+            idx    = min(context_state_index(pct_soft, state_thresholds), len(state_labels) - 1)
+            word   = state_labels[idx]
+            word_w = _visible_width(word)
+            first  = max(lo, 1) if right else lo  # one blank before the word
+            at     = max(marks[idx - 1] if idx else 0, first)
+            at     = min(at, hi - word_w)
+            if at >= first:
+                text.update(range(at, at + word_w))
+                for ch in word:
+                    ch_w = _visible_width(ch)
+                    if not ch_w:
+                        chars[at - 1] += ch
+                        continue
+                    chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
+                    at += ch_w
+
+        span = range(start + len(amount) - len(amount.lstrip()), min(start + len(amount), bar_w))
+        text.update(span)
+        for i in span:
+            chars[i] = amount[i - start]
+
+        bands, track = self.context_bar_colors(len(state_thresholds) + 1)
+        parts: list[str] = []
+        last = ''
+        for i, ch in enumerate(chars):
+            if not ch:  # second column of a wide character
+                continue
+            eighths = min(max(fill - i * 8, 0), 8)
+            if 0 < eighths < 8 and (i in text or i in marked):
+                eighths = 8 if eighths >= 4 or i == 0 else 0
+            band = bands[sum(at <= i for at in marks)]
+            bg   = band if eighths == 8 else track
+            if 0 < eighths < 8:
+                ch, fg = GLYPH_CTX_EIGHTHS[eighths - 1], band
+            else:
+                fg = text_rgb_on(bg)
+            style = f'\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m'
+            if style != last:
+                parts.append(style)
+                last = style
+            parts.append(ch)
+        return f'{"".join(parts)}{self.R}'
 
     def context_line(
         self,
-        ctx: ContextWindow,
-        available: int = 76,
-        soft_limit: int = DEFAULT_SOFT_LIMIT,
-        exceeds_200k: bool = False,
-        state_labels: Sequence[str] | None = None,
-        state_thresholds: Sequence[int] = (),
-        show_icons: bool = True,
-        model_id: str = '',
-        bar_w: int | None = None,
+        ctx:              ContextWindow,
+        bar_w:            int,
+        scale:            int,
+        soft_limit:       int = DEFAULT_SOFT_LIMIT,
+        exceeds_200k:     bool = False,
+        state_labels:     Sequence[str] | None = None,
+        state_thresholds: Sequence[int] = DEFAULT_CONTEXT_THRESHOLDS,
+        show_icons:       bool = True,
     ) -> str:
-        '''Context text plus fill bar.
+        """Wide context cell: `!200K` badge and icon, then a `bar_w`-cell bar.
 
-        By default the bar is sized from ``available`` and the state word is shed
-        when the bar would get too short. An explicit ``bar_w`` (used when cells
-        sit to the right) draws exactly that many bar cells and keeps the word.
-        '''
+        `scale` is the token count at the bar's right end (the auto-compact
+        window). `state_labels` adds the current state's word; the threshold
+        markers are drawn either way.
+        """
         fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
-        total_tokens         = _ctx_used_tokens(ctx)
+        used                 = _ctx_used_tokens(ctx)
 
-        badge   = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
-        badge_w = 6 if exceeds_200k else 0
-        explicit_bar = bar_w is not None
-        word_room    = sys.maxsize if explicit_bar else available
-
+        badge = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
+        clr   = self.risk_zone_color(used)
         if fill_ratio >= 1.0:
-            a = BOLD + self.risk_zone_color(total_tokens)
-            # Right-justify the visible text into fixed-width fields (applied to
-            # the plain string before ANSI wrapping, since a colour-coded string
-            # cannot be rjust-ed) so the token/window/soft columns hold a stable
-            # right edge regardless of magnitude — `194.0K (97%) 100%` lines up
-            # under `30.0K (3%) 20%` from the normal branch below.
-            secondary = ''
-            window = auto_compact_window(ctx.context_window_size, model_id)
-            if window > 0:
-                pct_model = total_tokens / window * 100
-                secondary = f' {a}{f"({pct_model:.0f}%)":>5}{self.R}'
-            prefix = f'{a}{fmt_tok(total_tokens):>6}{self.R}{secondary} {a}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
-            prefix_w = _visible_width(prefix)
-            word_seg, word_w = self._ctx_state_word(pct_soft, word_room, prefix_w, badge_w, a, state_labels, state_thresholds)
-            if bar_w is None:
-                bar_w = max(0, max(4, available - prefix_w - word_w - 3) - badge_w)
-            filled = int(min(fill_ratio, 1.0) * bar_w)
-            empty  = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-            if explicit_bar:
-                filled, empty = self._exact_bar(fill_ratio, bar_w)
-            bar    = f'{self.gradient_bar(filled, bar_w)}{self.R}{a}{BarChars.EMPTY * empty}{self.R}'
-            icon = f'{a}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-            return f'{badge}{icon}{prefix}{word_seg}{bar}'
-
-        bar_clr = self.risk_zone_color(total_tokens)
-        # Fixed-width right-justified fields (rjust applied to the plain text
-        # before ANSI wrapping) keep the token/window/soft columns aligned with
-        # the over-limit branch above, so short and long magnitudes share a
-        # stable right edge under the `context`/`fill`/`dumb` labels.
-        secondary = ''
-        window    = auto_compact_window(ctx.context_window_size, model_id)
-        if window > 0:
-            pct_model = total_tokens / window * 100
-            secondary = f' {self.DIM_GREEN}{f"({pct_model:.0f}%)":>5}{self.R}'
-        prefix = f'{bar_clr}{self.R}{self.DIM_GREEN}{fmt_tok(total_tokens):>6}{self.R}{secondary} {bar_clr}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
-        prefix_w = _visible_width(prefix)
-        word_seg, word_w = self._ctx_state_word(pct_soft, word_room, prefix_w, badge_w, bar_clr, state_labels, state_thresholds)
-        if bar_w is None:
-            bar_w = max(0, max(4, available - prefix_w - word_w - 3) - badge_w)
-        filled = int(fill_ratio * bar_w)
-        empty  = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-        if explicit_bar:
-            filled, empty = self._exact_bar(fill_ratio, bar_w)
-        bar    = f'{self.gradient_bar(filled, bar_w)}{self.R}{self._empty_section(empty, blend=filled > 0)}{self.R}'
-        icon = f'{bar_clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-        return f'{badge}{icon}{prefix}{word_seg}{bar}'
+            clr = BOLD + clr
+        icon = f'{clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
+        bar  = self._context_cells(used, pct_soft, bar_w, scale, soft_limit, state_labels, state_thresholds)
+        return f'{badge}{icon}{bar}'
 
     def context_line_compact(
         self,

@@ -1054,7 +1054,7 @@ def test_moderate_plugins_row_fills_available_width_not_pre_clipped(monkeypatch:
                             names=['a:audiovis-design', 'a:audiovis-fractal', 'a:audiovis-whereis'])))
     monkeypatch.setattr(session_mod.Workspace, 'plugins', property(lambda self: 'dnb-expe,another-plugin'))
 
-    width = 185
+    width = 230
     spec  = layout.build_wide(_view(), _tick(), width, _r)
     lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
     plugins_lines = [ln for ln in lines if 'audiovis-design' in ln]
@@ -1262,14 +1262,14 @@ def test_tokens_row_three_elbows_at_wide_width(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_tokens_row_fewer_elbows_when_space_is_short(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At width=80 the zero-usage view cannot fit all three cells beside an
-    8-cell bar: skills+plugins goes first, leaving two dividers."""
+    """At width=64 the zero-usage view cannot fit all four cells beside a
+    15-cell bar: skills+plugins goes first, leaving two dividers."""
     _silence_dynamic(monkeypatch)
-    spec = layout.build_wide(_view(), _tick(), 80, _r)
+    spec = layout.build_wide(_view(), _tick(), 64, _r)
     t_idx = _tokens_row_indices(spec)[0]
     tokens_sep = spec.rows[t_idx - 1]
     assert tokens_sep.kind == 'separator_dim'
-    assert len(tokens_sep.downs) == 2, f'expected 2 downs at width=80, got {tokens_sep.downs}'
+    assert len(tokens_sep.downs) == 2, f'expected 2 downs at width=64, got {tokens_sep.downs}'
 
 
 @pytest.mark.parametrize('width', [80, 85, 90, 100, 103, 140])

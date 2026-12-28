@@ -1,12 +1,16 @@
 """Gradient, sparkline, and colour-math helpers for the statusline."""
 
 from __future__ import annotations
+import math
 import os
 import re
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from yas.constants import (
+    BAND_NEIGHBOUR_DISTANCE,
+    BAND_TRACK_CONTRAST,
     RAINBOW_PALETTE,
     BG_LUM_THRESHOLD,
     BarChars,
@@ -192,6 +196,98 @@ def pill_gradient_fg(col: int, pill_start: int, pill_end: int,
 # ---------------------------------------------------------------------------
 # GradientEngine
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Context-bar cell backgrounds
+# ---------------------------------------------------------------------------
+
+_FG_256 = re.compile(r'\x1b\[38;5;(\d+)m')
+_FG_RGB = re.compile(r'\x1b\[38;2;(\d+);(\d+);(\d+)m')
+_CUBE   = (0, 95, 135, 175, 215, 255)
+
+
+def ansi_rgb(esc: str) -> tuple[int, int, int]:
+    'RGB of a theme foreground escape: truecolor, or a 256-colour cube/grey index (>= 16).'
+    m = _FG_RGB.search(esc)
+    if m:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    m = _FG_256.search(esc)
+    n = int(m.group(1)) if m else 244
+    if n >= 232:
+        v = 8 + (n - 232) * 10
+        return v, v, v
+    n = max(0, n - 16)
+    return _CUBE[n // 36], _CUBE[n // 6 % 6], _CUBE[n % 6]
+
+
+def mix_rgb(a: tuple[int, int, int], b: tuple[int, int, int], u: float) -> tuple[int, int, int]:
+    return (int(a[0] + (b[0] - a[0]) * u), int(a[1] + (b[1] - a[1]) * u), int(a[2] + (b[2] - a[2]) * u))
+
+
+def contrast_ratio(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    'WCAG 2 contrast ratio of two sRGB colours (1.0 to 21.0).'
+    def lum(rgb: tuple[int, int, int]) -> float:
+        r, g, b = (c / 3294.6 if c <= 10 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    lo, hi = sorted((lum(a), lum(b)))
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def text_rgb_on(bg: tuple[int, int, int]) -> tuple[int, int, int]:
+    'Black or white, whichever contrasts more with `bg` (always at least 4.5:1).'
+    black, white = (0, 0, 0), (255, 255, 255)
+    return black if contrast_ratio(black, bg) >= contrast_ratio(white, bg) else white
+
+
+def oklab_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    'Perceptual distance of two sRGB colours in OKLab (black to white is 1.0).'
+    def lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+        r, g, b = (c / 3294.6 if c <= 10 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in rgb)
+        x = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+        y = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+        z = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+        return (
+            0.2104542553 * x + 0.7936177850 * y - 0.0040720468 * z,
+            1.9779984951 * x - 2.4285922050 * y + 0.4505937099 * z,
+            0.0259040371 * x + 0.7827717662 * y - 0.8086757660 * z,
+        )
+
+    return math.dist(lab(a), lab(b))
+
+
+def band_rgbs(
+    stops: Sequence[tuple[int, int, int]], track: tuple[int, int, int], n: int,
+) -> list[tuple[int, int, int]]:
+    """`n` colours spread along `stops`, each told apart from `track` and its neighbour.
+
+    A colour that is too close to either is moved toward white or black by the
+    smallest step that reaches BAND_TRACK_CONTRAST and BAND_NEIGHBOUR_DISTANCE,
+    trying the direction away from the track first. If no step reaches both, the
+    track contrast is preferred.
+    """
+    white, black = (255, 255, 255), (0, 0, 0)
+    ends = (white, black) if contrast_ratio(white, track) > contrast_ratio(black, track) else (black, white)
+    out: list[tuple[int, int, int]] = []
+
+    def score(rgb: tuple[int, int, int]) -> tuple[float, float]:
+        near = oklab_distance(rgb, out[-1]) if out else BAND_NEIGHBOUR_DISTANCE
+        return (min(contrast_ratio(rgb, track), BAND_TRACK_CONTRAST), min(near, BAND_NEIGHBOUR_DISTANCE))
+
+    for i in range(n):
+        pos  = i / max(1, n - 1) * (len(stops) - 1)
+        k    = min(int(pos), len(stops) - 2)
+        base = mix_rgb(stops[k], stops[k + 1], pos - k)
+        best, best_score = base, score(base)
+        for rgb in (mix_rgb(base, end, step / 20) for step in range(1, 19) for end in ends):
+            if best_score == (BAND_TRACK_CONTRAST, BAND_NEIGHBOUR_DISTANCE):
+                break
+            found = score(rgb)
+            if found > best_score:
+                best, best_score = rgb, found
+        out.append(best)
+    return out
+
 
 class GradientEngine:
     FADE        = 0.06

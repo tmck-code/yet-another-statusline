@@ -141,8 +141,9 @@ def test_compact_5h_omits_remain_and_burn_rate():
 
 def test_context_separator_labels_present():
     blob = '\n'.join(strip_ansi(ln) for ln in _render_dict(_full_limits_dict()))
-    for word in ('context', 'fill', 'dumb'):
-        assert superscript(word) in blob, word
+    assert superscript('context') in blob
+    for gone in ('fill', 'dumb'):
+        assert superscript(gone) not in blob, gone
 
 
 def test_tokens_separator_has_no_sessday_suffix():
@@ -169,7 +170,7 @@ def _label_center(sep: str, word: str) -> float:
     return start + (len(word) - 1) / 2
 
 
-def _realistic_usage_view(with_trailing: bool = False, show_icons: bool = True) -> SessionView:
+def _realistic_usage_view(with_trailing: bool = False, show_icons: bool = True, cwd: str = '') -> SessionView:
     """A view with real-magnitude token/loc numbers (day stats on) rather than
     this fixture's all-zero transcript usage -- the `input`/`cache`/`output`
     labels centre on their value's `/`, and small-enough (zero) values can
@@ -177,8 +178,9 @@ def _realistic_usage_view(with_trailing: bool = False, show_icons: bool = True) 
     `transcript_usage`/`tool_counts` are `cached_property`s on `SessionView`,
     so pre-seeding `__dict__` short-circuits the cache (same pattern as
     `_short_labels_view`'s skills injection below)."""
-    view = SessionView(session_mod.SessionInfo.from_dict(_full_limits_dict()),
-                       Config(labels=True, show_icons=show_icons))
+    d = _full_limits_dict()
+    d['cwd'] = cwd or d['cwd']
+    view = SessionView(session_mod.SessionInfo.from_dict(d), Config(labels=True, show_icons=show_icons))
     view.__dict__['transcript_usage'] = TranscriptUsage(
         input_tokens=31700, cache_creation_input_tokens=0,
         cache_read_input_tokens=494100, output_tokens=8500,
@@ -224,7 +226,9 @@ def test_lines_labels_present_with_icons_off():
 def test_loc_label_anchored_at_cell_start():
     # `loc` is a section TITLE -- it anchors flush after its
     # own cell's leading `┬`, not centred or fill-led.
-    lines = _render_view(_realistic_usage_view(with_trailing=True))
+    # A long cwd moves row 1's divider away from the loc cell's start, where its
+    # `┴` would otherwise push the label right.
+    lines = _render_view(_realistic_usage_view(with_trailing=True, cwd='/srv/projects/yet-another-statusline'))
     sep, _cont = _tok_sep_and_content(lines)
     idx = sep.index(superscript('loc'))
     assert sep[idx - 1] == '┬'
@@ -237,7 +241,8 @@ def test_rw_label_centered_over_lines_slash():
     lines = _render_view(_realistic_usage_view(with_trailing=True, show_icons=False))
     sep, cont = _tok_sep_and_content(lines)
     bars = [i for i, ch in enumerate(cont) if ch == '│']
-    loc_start, loc_end = bars[2], bars[3]                    # loc cell's own bounding vseps
+    at = layout.WIDE_ROW2_ORDER.index('loc')
+    loc_start, loc_end = bars[at], bars[at + 1]              # loc cell's own bounding vseps
     slash_i = cont.index('/', loc_start, loc_end)
     assert abs(_label_center(sep, 'r/w') - slash_i) <= 1
 
@@ -245,9 +250,9 @@ def test_rw_label_centered_over_lines_slash():
 def test_cache_label_centered_over_slash():
     lines = _render_view(_realistic_usage_view(with_trailing=True))
     sep, cont = _tok_sep_and_content(lines)
-    cell = cont.index('│', 1)                        # tokens cell's divider
-    open_i  = cont.index('(', cell)                  # the context has its own `(`
-    close_i = cont.index(')', cell)
+    bars    = [i for i, ch in enumerate(cont) if ch == '│']
+    open_i  = cont.index('(', bars[layout.WIDE_ROW2_ORDER.index('tokens')])
+    close_i = cont.index(')', open_i)
     slash_i = cont.index('/', open_i, close_i)
     assert abs(_label_center(sep, 'cache') - slash_i) <= 1
 

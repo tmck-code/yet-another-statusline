@@ -152,6 +152,16 @@ DEFAULT_LABELS         = False
 # Context-state word (ported from Dumbometer, MIT). Opt-in: off by default so
 # the context line's byte output is unchanged unless explicitly enabled.
 DEFAULT_CONTEXT_STATE      = False
+DEFAULT_CONTEXT_BAR_MAX_WIDTH = 60
+# Threshold marker inside the wide context bar: a thin left-edge bar, so it is
+# not mistaken for a cell divider.
+GLYPH_CTX_MARKER = '\u258f'
+# Leading-edge cell of the wide context bar, 1/8 to 7/8 of a cell (U+258F..U+2589).
+# The 1/8 block is the marker's glyph: an edge is drawn in the band colour on the
+# track, a marker in the black or white text colour.
+GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
+# End of the wide context bar the amount text is drawn at: 'right' or 'left'.
+CONTEXT_AMOUNT_SIDE = 'right'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
@@ -254,11 +264,18 @@ NARROW_SIDE_BY_SIDE_MIN_WIDTH = PLAN_ONELINE_MIN_W + SUBAGENT_ONELINE_MIN_W + 7
 # while the residual outer padding this constant permits (well under 6 cols
 # per side) stays below the width-gap audit's own gap-detection threshold.
 TOPROW_JUSTIFY_OUTER_CAP = 8
-# Wide row 2 (context bar | tokens | loc | skills+plugins): the bar never goes
-# under CONTEXT_BAR_MIN_W while a cell is shown. The skills cell is clipped down
-# to SKILLS_CELL_MIN_W (a few columns plus the ellipsis) before it is dropped.
-CONTEXT_BAR_MIN_W = 8
-SKILLS_CELL_MIN_W = 8
+# Wide row 2 (cell order: layout.WIDE_ROW2_ORDER): the context bar is at most
+# `[layout].context_bar_max_width` cells and never under CONTEXT_BAR_MIN_W while
+# another cell is shown (1 pad + 6 amount + 1 space + 6 percentage + 1 pad). The
+# skills cell is clipped down to SKILLS_CELL_MIN_W (room for its label and a
+# full name) before it is dropped.
+CONTEXT_BAR_MIN_W = 15
+SKILLS_CELL_MIN_W = 18
+
+# Context-bar band colours: minimum WCAG contrast of a band against the unfilled
+# track, and minimum OKLab distance between neighbouring bands.
+BAND_TRACK_CONTRAST     = 1.5
+BAND_NEIGHBOUR_DISTANCE = 0.08
 
 # Minimum gap between the narrow tasks-header's left cluster (glyph + done/total)
 # and its right-anchored active-task timer. The timer is flush to the content
@@ -486,6 +503,13 @@ ASCII_GLYPHS: dict[str, str] = {
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
     BarChars.MID:       '>',
+    GLYPH_CTX_MARKER:   '|',
+    # Context-bar leading edge; 1/8 (the marker) and 4/8 (PILL_RIGHT) map to '|'.
+    '\u258e':            ':',
+    '\u258d':            ':',
+    '\u258b':            '#',
+    '\u258a':            '#',
+    '\u2589':            '#',
     # Box / structure.
     BOX_H:              '-',
     BOX_V:              '|',

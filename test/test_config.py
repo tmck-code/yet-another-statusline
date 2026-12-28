@@ -1187,3 +1187,17 @@ def test_toml_show_cost_invalid_falls_back_to_auto(tmp_path: Path) -> None:
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.show_cost == 'auto'
     assert 'show_cost' in cfg.errors
+
+
+@pytest.mark.parametrize('env, toml, expected, rejected', [
+    ({}, '', 60, False),
+    ({}, 'context_bar_max_width = 90', 90, False),
+    ({'YAS_CONTEXT_BAR_MAX_WIDTH': '30'}, 'context_bar_max_width = 90', 30, False),
+    ({}, 'context_bar_max_width = 3', 3, False),
+    ({}, 'context_bar_max_width = 0', 60, True),
+])
+def test_context_bar_max_width(tmp_path: Path, env: dict[str, str], toml: str, expected: int, rejected: bool) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[layout]\n{toml}\n')
+    cfg = config.Config.load(env=env, config_dir=tmp_path)
+    assert cfg.context_bar_max_width == expected
+    assert ('context_bar_max_width' in cfg.errors) == rejected

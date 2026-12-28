@@ -34,6 +34,11 @@ def context_state(pct: float, labels: Sequence[str], thresholds: Sequence[int]) 
     """
     if not labels:
         return ''
+    return labels[min(context_state_index(pct, thresholds), len(labels) - 1)]
+
+
+def context_state_index(pct: float, thresholds: Sequence[int]) -> int:
+    'How many band starts in ``thresholds`` the clamped ``pct`` has reached.'
     p = max(0.0, min(100.0, pct))
     idx = 0
     for t in thresholds:
@@ -41,6 +46,4 @@ def context_state(pct: float, labels: Sequence[str], thresholds: Sequence[int]) 
             idx += 1
         else:
             break
-    if idx >= len(labels):
-        idx = len(labels) - 1
-    return labels[idx]
+    return idx

@@ -1,5 +1,6 @@
-'Wide row 2: context text + bar, then the tokens, loc and skills+plugins cells.'
+'Wide row 2: the tokens, loc, context bar and skills+plugins cells.'
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -7,12 +8,21 @@ import pytest
 import yas.layout as layout
 import yas.renderer as renderer
 import yas.session as session_mod
+import yas.themes as themes
 from helper import strip_ansi
 from yas.config import Config
-from yas.constants import CONTEXT_BAR_MIN_W, SKILLS_CELL_MIN_W, BarChars
+from yas.constants import (
+    BAND_NEIGHBOUR_DISTANCE,
+    BAND_TRACK_CONTRAST,
+    CONTEXT_BAR_MIN_W,
+    GLYPH_CTX_EIGHTHS,
+    GLYPH_CTX_MARKER,
+    SKILLS_CELL_MIN_W,
+)
 from yas.info import SessionView
 from yas.info.skills import LoadedSkills
 from yas.info.transcript import TranscriptUsage
+from yas.render.gradient import contrast_ratio, oklab_distance, text_rgb_on
 from yas.render.text import _visible_width, superscript
 from yas.tokens import TickRecord, TokenLog
 
@@ -20,6 +30,32 @@ SESSION  = Path(__file__).parent.parent / 'ops' / 'session-info-example.json'
 R        = renderer.Renderer()
 PLAIN_BORDER = set('─┄┬┴┼')
 SKILLS   = ['python-style', 'pytest-style', 'tmck-code-statusline']
+
+
+# Both tested orders: the configured one first.
+ORDERS = tuple(dict.fromkeys((
+    layout.WIDE_ROW2_ORDER,
+    ('context', 'tokens', 'loc', 'skills'),
+    ('tokens', 'loc', 'context', 'skills'),
+)))
+# Cells in the order they are kept: skills is dropped first, then loc, then tokens.
+KEPT = ('context', 'tokens', 'loc', 'skills')
+
+
+@pytest.fixture(autouse=True, params=ORDERS, ids='-'.join)
+def order(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:
+    monkeypatch.setattr(layout, 'WIDE_ROW2_ORDER', request.param)
+    return request.param
+
+
+@pytest.fixture
+def left(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'left')
+
+
+@pytest.fixture
+def right(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'right')
 
 
 def _info(context_tokens: int | None = None) -> dict[str, object]:
@@ -48,8 +84,31 @@ def _lines(spec: layout.LayoutSpec) -> list[str]:
 
 
 def _cells(spec: layout.LayoutSpec) -> list[str]:
-    'Row 2 split on its dividers: context first, then each cell.'
+    'Row 2 split on its dividers.'
     return _lines(spec)[3][1:-1].split('│')
+
+
+def _named(cells: list[str]) -> dict[str, str]:
+    'Row 2 cells keyed by name, in display order.'
+    names = [name for name in layout.WIDE_ROW2_ORDER if name in KEPT[:len(cells)]]
+    return dict(zip(names, cells, strict=True))
+
+
+def _bar_widths(monkeypatch: pytest.MonkeyPatch, cfg: Config, widths: range) -> dict[int, int]:
+    'The bar width row 2 asked for, per box width.'
+    seen: list[int] = []
+    real = R.context_line
+
+    def spy(ctx: session_mod.ContextWindow, bar_w: int, *args: object, **kwargs: object) -> str:
+        seen.append(bar_w)
+        return real(ctx, bar_w, *args, **kwargs)
+
+    monkeypatch.setattr(R, 'context_line', spy)
+    out = {}
+    for width in widths:
+        _spec(cfg, width)
+        out[width] = seen[-1]
+    return out
 
 
 def _assert_square(spec: layout.LayoutSpec, width: int) -> None:
@@ -96,36 +155,84 @@ def test_every_width_is_square_with_matched_junctions(
 
 
 @pytest.mark.parametrize('show_icons', [True, False])
-def test_cells_drop_skills_then_loc_then_tokens(show_icons: bool) -> None:
+def test_cells_are_ordered_and_drop_skills_then_loc_then_tokens(show_icons: bool) -> None:
     cfg    = Config(show_icons=show_icons, context_state=True)
-    counts = [len(_cells(_spec(cfg, width))) - 1 for width in range(80, 201)]
+    counts = [len(_cells(_spec(cfg, width))) for width in range(55, 221)]
     assert counts == sorted(counts)
-    assert set(counts) >= {1, 2, 3}
-    for width in range(80, 201):
-        cells = _cells(_spec(cfg, width))
-        # One cell is tokens, two add loc, three add skills.
-        assert len(cells) < 2 or '↓' in cells[1] or not show_icons
-        assert len(cells) < 4 or 'python' in cells[3] or '…' in cells[3]
+    assert set(counts) >= {2, 3, 4}
+    for width in range(55, 221):
+        cells = _named(_cells(_spec(cfg, width)))
+        assert '16.5K (8%)' in cells['context'], width
+        assert 'tokens' not in cells or not show_icons or '↓' in cells['tokens']
+        assert 'skills' not in cells or 'python' in cells['skills'] or '…' in cells['skills']
 
 
-@pytest.mark.parametrize('show_icons', [True, False])
-def test_bar_never_under_minimum_and_state_word_kept_while_cells_show(show_icons: bool) -> None:
-    cfg   = Config(show_icons=show_icons, context_state=True)
-    seen  = []
-    for width in range(80, 201):
-        cells = _cells(_spec(cfg, width))
-        if len(cells) == 1:
-            continue
-        ctx  = session_mod.SessionInfo.from_dict(_info()).context_window
-        text = R.context_line(
-            ctx, state_labels=cfg.context_labels, state_thresholds=cfg.context_thresholds,
-            show_icons=show_icons, model_id=session_mod.SessionInfo.from_dict(_info()).model.id, bar_w=0,
-        )
-        bar = _visible_width(cells[0]) - 3 - _visible_width(text)
-        assert bar >= CONTEXT_BAR_MIN_W, width
-        assert any(word in cells[0] for word in cfg.context_labels), width
-        seen.append(bar)
-    assert min(seen) == CONTEXT_BAR_MIN_W
+def test_bar_runs_from_the_minimum_to_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    widths = _bar_widths(monkeypatch, Config(), range(80, 261))
+    assert min(widths.values()) >= CONTEXT_BAR_MIN_W
+    assert max(widths.values()) == 60 == widths[260]
+
+
+@pytest.mark.parametrize('cap, expected', [(30, 30), (90, 90), (3, CONTEXT_BAR_MIN_W)])
+def test_bar_cap_option(monkeypatch: pytest.MonkeyPatch, cap: int, expected: int) -> None:
+    cfg = Config(context_bar_max_width=cap)
+    assert _bar_widths(monkeypatch, cfg, range(260, 261))[260] == expected
+    _assert_square(_spec(cfg, 260), 260)
+
+
+LONG_SKILLS = [f'plugin:audiovis-long-skill-{n}' for n in range(8)]
+
+
+@pytest.mark.parametrize('show_day_stats', [True, False])
+@pytest.mark.parametrize('width', [120, 160, 200])
+def test_bar_reaches_the_cap_before_skills_gets_more_than_its_minimum(
+    monkeypatch: pytest.MonkeyPatch, width: int, show_day_stats: bool,
+) -> None:
+    cfg    = Config(show_day_stats=show_day_stats)
+    seen: list[int] = []
+    real   = R.context_line
+
+    def spy(ctx: session_mod.ContextWindow, bar_w: int, *args: object, **kwargs: object) -> str:
+        seen.append(bar_w)
+        return real(ctx, bar_w, *args, **kwargs)
+
+    monkeypatch.setattr(R, 'context_line', spy)
+    spec   = _spec(cfg, width, skills=LONG_SKILLS)
+    skills = _cells(spec)[3][1:-1]   # less the lead space and right margin
+    assert '…' in skills
+    if seen[-1] < 60:
+        assert _visible_width(skills) == SKILLS_CELL_MIN_W
+    if width >= 160:
+        assert seen[-1] == 60
+    _assert_square(spec, width)
+
+
+@pytest.mark.parametrize('used', [0, 5, 900, 20_000])
+@pytest.mark.parametrize('bar_w', [15, 23, 60])
+def test_no_marker_in_the_amount_field(left: None, used: int, bar_w: int) -> None:
+    # Thresholds this low put every marker under the amount text.
+    bar   = R.context_line(_ctx(used), bar_w, 200_000, 150_000, state_thresholds=(1, 2, 3, 4), show_icons=False)
+    plain = strip_ansi(bar)
+    # Cell 0 may hold a one-eighth leading edge, which is the same glyph.
+    assert GLYPH_CTX_MARKER not in plain[1:plain.index(')') + 2]
+
+
+@pytest.mark.parametrize('bar_w', [15, 23, 60])
+def test_no_marker_in_a_right_side_amount_field(right: None, bar_w: int) -> None:
+    # Thresholds this high put every marker under the amount text.
+    bar = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96, 97, 98, 99), show_icons=False)
+    assert GLYPH_CTX_MARKER not in strip_ansi(bar)
+
+
+def test_right_side_amount_leaves_the_left_markers_visible(right: None) -> None:
+    plain = ''.join(ch for ch, _ in _paint(0, 60, 200_000))
+    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [11, 22, 31, 40]
+    assert plain.endswith(' 0 (0%) ')
+
+
+def test_markers_past_the_amount_field_are_drawn(left: None) -> None:
+    plain = ''.join(ch for ch, _ in _paint(0, 60, 200_000))
+    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [22, 31, 40]
 
 
 def test_skills_cell_is_clipped_to_its_minimum_before_dropping() -> None:
@@ -135,6 +242,20 @@ def test_skills_cell_is_clipped_to_its_minimum_before_dropping() -> None:
         if len(cells) == 4
     ]
     assert min(widths) == SKILLS_CELL_MIN_W
+
+
+@pytest.mark.parametrize('show_day_stats', [True, False])
+@pytest.mark.parametrize('skills', [SKILLS, ['go']])
+def test_skills_is_dropped_under_eighteen_columns_and_shown_at_eighteen(
+    show_day_stats: bool, skills: list[str],
+) -> None:
+    assert SKILLS_CELL_MIN_W == 18
+    cfg   = Config(labels=True, show_day_stats=show_day_stats)
+    width = next(w for w in range(80, 201) if len(_cells(_spec(cfg, w, skills=skills))) == 4)
+    # Lead space and right margin around the cell's columns.
+    assert len(_cells(_spec(cfg, width, skills=skills))[3]) - 2 == SKILLS_CELL_MIN_W
+    assert len(_cells(_spec(cfg, width - 1, skills=skills))) == 3
+    assert superscript('skills + plugins') in _lines(_spec(cfg, width, skills=skills))[2]
 
 
 def test_skills_cell_stays_blank_without_skills_or_plugins() -> None:
@@ -147,29 +268,149 @@ def test_skills_cell_stays_blank_without_skills_or_plugins() -> None:
     assert len(cells) == 4 and not cells[3].strip()
 
 
-@pytest.mark.parametrize('width', [80, 110, 160, 200])
+_SGR = re.compile(r'\x1b\[48;2;(\d+;\d+;\d+)m\x1b\[38;2;\d+;\d+;\d+m([^\x1b]*)')
+
+
+def _ctx(used: int, window: int = 200_000) -> session_mod.ContextWindow:
+    info = _info(context_tokens=used)
+    info['context_window']['context_window_size'] = window
+    info['context_window']['total_input_tokens']  = used
+    return session_mod.SessionInfo.from_dict(info).context_window
+
+
+def _paint(used: int, bar_w: int, scale: int) -> list[tuple[str, str]]:
+    'Each cell of a bar as (char, background), with a 150K soft limit.'
+    bar = R.context_line(_ctx(used), bar_w, scale, 150_000, show_icons=False)
+    return [(ch, m.group(1)) for m in _SGR.finditer(bar) for ch in m.group(2)]
+
+
+def _eighths(used: int, bar_w: int, scale: int = 200_000) -> list[int]:
+    'Filled eighths per cell: a partial block is drawn in the band colour on the track.'
+    bar   = R.context_line(_ctx(used), bar_w, scale, 150_000, show_icons=False)
+    bands, track = R.context_bar_colors(5)
+    out: list[int] = []
+    for m in re.finditer(r'\x1b\[48;2;(\d+;\d+;\d+)m\x1b\[38;2;(\d+;\d+;\d+)m([^\x1b]*)', bar):
+        bg, fg = (tuple(map(int, m.group(k).split(';'))) for k in (1, 2))
+        for ch in m.group(3):
+            if bg != track:
+                out.append(8)
+            else:
+                out.append(GLYPH_CTX_EIGHTHS.index(ch) + 1 if fg in bands and ch in GLYPH_CTX_EIGHTHS else 0)
+    return out
+
+
+def _filled(cells: list[tuple[str, str]]) -> int:
+    track = ';'.join(map(str, R.context_bar_colors(5)[1]))
+    return sum(bg != track for _, bg in cells)
+
+
+@pytest.mark.parametrize('used, filled', [
+    (0, 0), (1, 0), (100_000, 20), (199_999, 39), (200_000, 40), (500_000, 40),
+])
+def test_fill_is_the_share_of_the_scale(used: int, filled: int) -> None:
+    cells = _paint(used, 40, 200_000)
+    assert len(cells) == 40
+    assert _filled(cells) == filled
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('used, expected', [
+    (0, [0] * 40),
+    (1, [1] + [0] * 39),                  # any usage shows one eighth
+    (625, [1] + [0] * 39),
+    (101_875, [8] * 20 + [3] + [0] * 19),  # mid-cell edge
+    (200_000, [8] * 40),
+])
+def test_fill_in_eighths(monkeypatch: pytest.MonkeyPatch, side: str, used: int, expected: list[int]) -> None:
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', side)
+    # Cell 20 and cell 0 hold neither a marker nor text in a 40-cell bar.
+    assert _eighths(used, 40) == expected
+
+
+@pytest.mark.parametrize('side, cell', [('left', 3), ('right', 36)])
+def test_edge_in_a_text_cell_moves_by_whole_cells(monkeypatch: pytest.MonkeyPatch, side: str, cell: int) -> None:
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', side)
+    for eighth in range(8):
+        got = _eighths(cell * 5_000 + eighth * 625, 40)
+        assert got[cell] == (8 if eighth >= 4 else 0), eighth
+        assert set(got[:cell]) == {8} and set(got[cell + 1:]) == {0}
+
+
+@pytest.mark.parametrize('eighth', range(8))
+def test_edge_in_a_marker_cell_keeps_the_marker(eighth: int) -> None:
+    mark = 25 * 150_000 * 40 // (100 * 200_000)
+    used = mark * 5_000 + eighth * 625
+    assert _paint(used, 40, 200_000)[mark][0] == GLYPH_CTX_MARKER
+    assert _eighths(used, 40)[mark] == (8 if eighth >= 4 else 0)
+
+
+@pytest.mark.parametrize('name', sorted(themes.THEMES))
+def test_marker_colour_differs_from_every_edge_colour(name: str) -> None:
+    bands, track = renderer.Renderer(theme=themes.THEMES[name]).context_bar_colors(5)
+    marker = text_rgb_on(track)
+    assert all(oklab_distance(marker, band) >= BAND_NEIGHBOUR_DISTANCE for band in bands)
+
+
+@pytest.mark.parametrize('used, pct', [(0, '(0%)'), (200_000, '(100%)'), (500_000, '(250%)')])
+def test_percentage_uses_the_scale(used: int, pct: str) -> None:
+    assert pct in ''.join(ch for ch, _ in _paint(used, 40, 200_000))
+
+
+def test_unknown_scale_shows_the_amount_on_an_empty_bar() -> None:
+    cells = _paint(50_000, 40, 0)
+    assert ''.join(ch for ch, _ in cells).strip() == '50.0K'
+    assert _filled(cells) == 0
+
+
+def test_markers_sit_at_soft_limit_percentages_and_band_the_fill() -> None:
+    cells = _paint(200_000, 80, 200_000)
+    marks = [t * 150_000 * 80 // (100 * 200_000) for t in (25, 50, 70, 90)]
+    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == marks
+    assert [i for i in range(1, 80) if cells[i][1] != cells[i - 1][1]] == marks
+    assert len({bg for _, bg in cells}) == 5
+
+
+def test_markers_past_the_end_are_omitted() -> None:
+    cells = _paint(10_000, 40, 60_000)   # markers at 37.5K, 75K, 105K, 135K
+    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [25]
+
+
+@pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(25%)'), (0, '')])
+def test_row_scale_follows_the_auto_compact_window(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, window: int, pct: str,
+) -> None:
+    monkeypatch.delenv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', raising=False)
+    info = _info(context_tokens=100_000)
+    info['context_window']['context_window_size'] = window
+    cell = _named(_cells(_spec(Config(), 200, info)))['context']
+    assert '100.0K' in cell
+    assert (pct in cell) if pct else '%' not in cell
+
+
+@pytest.mark.parametrize('name', sorted(themes.THEMES))
+@pytest.mark.parametrize('bands', [2, 5, 10])
+def test_bar_backgrounds_are_distinct_and_readable(name: str, bands: int) -> None:
+    colours, track = renderer.Renderer(theme=themes.THEMES[name]).context_bar_colors(bands)
+    assert len(colours) == bands
+    assert all(contrast_ratio(c, track) >= BAND_TRACK_CONTRAST for c in colours)
+    assert all(oklab_distance(a, b) >= BAND_NEIGHBOUR_DISTANCE for a, b in zip(colours, colours[1:]))
+    for bg in (*colours, track):
+        assert contrast_ratio(text_rgb_on(bg), bg) >= 4.5
+
+
+@pytest.mark.parametrize('used', [0, 60_000, 200_000, 990_000])
 @pytest.mark.parametrize('show_icons', [True, False])
-def test_full_context_branch_with_cells(width: int, show_icons: bool) -> None:
-    info  = _info(context_tokens=990_000)
-    spec  = _spec(Config(show_icons=show_icons, labels=True, context_state=True), width, info)
-    cell  = _cells(spec)[0]
-    ctx   = session_mod.SessionInfo.from_dict(info).context_window
-    text  = R.context_line(
-        ctx, state_labels=Config().context_labels, state_thresholds=Config().context_thresholds,
-        show_icons=show_icons, model_id=session_mod.SessionInfo.from_dict(info).model.id, bar_w=0,
-    )
-    assert '100%' in cell and BarChars.EMPTY not in cell
-    if len(_cells(spec)) > 1:
-        assert _visible_width(cell) - 3 - _visible_width(text) >= CONTEXT_BAR_MIN_W
-    _assert_square(spec, width)
+def test_every_width_is_square_at_every_fill(used: int, show_icons: bool) -> None:
+    cfg  = Config(labels=True, context_state=True, show_icons=show_icons)
+    info = _info(context_tokens=used)
+    for width in range(80, 221):
+        _assert_square(_spec(cfg, width, info), width)
 
 
-@pytest.mark.parametrize('ratio', [0.0, 0.05, 0.5, 0.99, 1.0])
-def test_explicit_bar_is_exactly_that_wide(ratio: float) -> None:
-    ctx  = session_mod.SessionInfo.from_dict(_info(context_tokens=int(ratio * 100_000))).context_window
-    base = _visible_width(R.context_line(ctx, soft_limit=100_000, bar_w=0))
-    for bar_w in (1, 8, 40):
-        assert _visible_width(R.context_line(ctx, soft_limit=100_000, bar_w=bar_w)) == base + bar_w
+@pytest.mark.parametrize('bar_w', [1, 15, 40])
+def test_bar_is_exactly_as_wide_as_asked(bar_w: int) -> None:
+    for used in (0, 5_000, 50_000, 99_000, 100_000):
+        assert _visible_width(R.context_line(_ctx(used), bar_w, 100_000, show_icons=False)) == bar_w
 
 
 @pytest.mark.parametrize('pill', [True, False])
@@ -177,11 +418,14 @@ def test_all_row_2_labels_show_at_a_comfortable_width(pill: bool) -> None:
     info = _info()
     info['thinking'] = {'enabled': pill}
     info['effort']   = {'level': 'high' if pill else ''}
-    separator = _lines(_spec(Config(labels=True), 140, info))[2]
-    names     = ('context', 'fill', 'dumb', 'input', 'cache', 'output', 'loc', 'r/w', 'skills + plugins')
+    separator = _lines(_spec(Config(labels=True), 200, info))[2]
+    names     = ('input', 'cache', 'output', 'loc', 'r/w', 'context', 'skills + plugins')
     at        = [separator.find(superscript(name)) for name in names]
     assert -1 not in at, dict(zip(names, at))
-    assert at == sorted(at)
+    of_cell = dict(zip(names, ('tokens', 'tokens', 'tokens', 'loc', 'loc', 'context', 'skills')))
+    by_order = sorted(names, key=lambda name: layout.WIDE_ROW2_ORDER.index(of_cell[name]))
+    assert sorted(names, key=lambda name: at[names.index(name)]) == by_order
+    assert superscript('dumb') not in separator and superscript('fill') not in separator
 
 
 @pytest.mark.parametrize('show_day_stats', [True, False])
@@ -190,10 +434,13 @@ def test_labels_sit_above_their_own_cells(show_day_stats: bool) -> None:
     top, row = lines[2], lines[3]
     bars = [i for i, ch in enumerate(row) if ch == '│' and 0 < i < 199]
     assert len(bars) == 3
-    for name, lo, hi in (
-        ('input', bars[0], bars[1]), ('cache', bars[0], bars[1]), ('output', bars[0], bars[1]),
-        ('loc', bars[1], bars[2]), ('r/w', bars[1], bars[2]), ('skills + plugins', bars[2], 199),
+    bounds = dict(zip(layout.WIDE_ROW2_ORDER, zip([0, *bars], [*bars, 199])))
+    for name, cell in (
+        ('input', 'tokens'), ('cache', 'tokens'), ('output', 'tokens'),
+        ('loc', 'loc'), ('r/w', 'loc'), ('context', 'context'),
+        ('skills + plugins', 'skills'),
     ):
+        lo, hi = bounds[cell]
         assert lo < top.index(superscript(name)) < hi, name
 
 
@@ -208,7 +455,7 @@ def test_justify_widens_token_gaps_to_the_cap_without_moving_drop_points() -> No
         off = _cells(_spec(Config(), width))
         on  = _cells(_spec(Config(justify=True), width))
         assert len(on) == len(off), width
-    off, on = (_cells(_spec(Config(justify=j), 200))[1].strip() for j in (False, True))
+    off, on = (_named(_cells(_spec(Config(justify=j), 200)))['tokens'].strip() for j in (False, True))
     assert '    (' not in off
     assert '    (' in on and on.count(' ' * R.JUSTIFY_PAD_CAP) == 2
     assert _visible_width(on) - _visible_width(off) == 2 * (R.JUSTIFY_PAD_CAP - 1)
@@ -216,4 +463,4 @@ def test_justify_widens_token_gaps_to_the_cap_without_moving_drop_points() -> No
 
 def test_justify_leaves_session_only_tokens_unpadded() -> None:
     off, on = (_cells(_spec(Config(justify=j, show_day_stats=False), 200)) for j in (False, True))
-    assert on[1] == off[1]
+    assert _named(on)['tokens'] == _named(off)['tokens']

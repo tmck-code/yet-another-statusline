@@ -7,6 +7,7 @@ import time
 from typing import Collection, NamedTuple
 
 from yas.config import Config
+from yas.compact_window import auto_compact_window
 from yas.constants import (
     CONTEXT_BAR_MIN_W,
     SKILLS_CELL_MIN_W,
@@ -21,7 +22,6 @@ from yas.constants import (
     DEFAULT_SOFT_LIMIT,
     ELLIPSIS,
     GLYPH_CONFIG_WARN,
-    GLYPH_HOURGLASS,
     GLYPH_RENAMED,
     GLYPH_WF_DIVIDER,
     RESET,
@@ -1237,38 +1237,16 @@ def build_medium(
 
 SKILLS_LABEL = 'skills + plugins'
 
+# Left-to-right cell order of wide row 2: the only place the order is defined.
+# The tests also run ('context', 'tokens', 'loc', 'skills').
+WIDE_ROW2_ORDER: tuple[str, ...] = ('tokens', 'loc', 'context', 'skills')
+
 
 class _ContextRow(NamedTuple):
     line: str
     cols: tuple[int, ...]           # border columns of the cell dividers
     labels: list[tuple[str, int]]   # for the separator above the row
     spans: list[tuple[int, int]]    # the cell of each label
-
-
-def _context_labels(line_context: str, show_icons: bool) -> list[tuple[str, int]]:
-    """`context` over the absolute count, `fill` over the (% of window), `dumb` over the soft-limit %.
-
-    Each label is RIGHT-aligned to its value's right edge (stable, since the
-    values are right-justified in fixed-width fields), so a label wider than its
-    value extends left into the gap rather than into the next label.
-    """
-    plain = _ANSI_RE.sub('', line_context)
-    offs  = _token_offsets(plain)
-    hg = next((k for k, o in enumerate(offs) if plain[o] == GLYPH_HOURGLASS), None)
-    # With icons off there is no hourglass token: the first token is the value.
-    if hg is None and not show_icons:
-        hg = -1
-    if hg is None:
-        return []
-    labels: list[tuple[str, int]] = []
-    for name, k in zip(('context', 'fill', 'dumb'), range(hg + 1, hg + 4)):
-        if k >= len(offs):
-            break
-        end = offs[k]
-        while end + 1 < len(plain) and plain[end + 1] != ' ':
-            end += 1
-        labels.append((name, max(3, 3 + end - len(name) + 1)))
-    return labels
 
 
 def _context_row(
@@ -1279,23 +1257,29 @@ def _context_row(
     soft_limit: int,
     fill: float,
 ) -> _ContextRow:
-    """Wide row 2: context text + bar, then tokens, loc and skills+plugins cells.
+    """Wide row 2: tokens, loc, context bar and skills+plugins cells, in
+    ``WIDE_ROW2_ORDER``.
 
-    Cells keep their natural width and the bar takes the rest, never under
-    ``CONTEXT_BAR_MIN_W`` while a cell is shown. When space is short, skills is
-    clipped to ``SKILLS_CELL_MIN_W`` and then dropped, then loc, then tokens.
+    The bar takes the available width up to ``cfg.context_bar_max_width``
+    while skills is held at ``SKILLS_CELL_MIN_W``; skills gets what is left
+    over, clipped with an ellipsis. The bar is never under ``CONTEXT_BAR_MIN_W``
+    while another cell is shown. When space is short it shrinks to that first,
+    then skills is dropped, then loc, then tokens. Space no cell uses is left
+    blank after the last cell.
     """
     session = view.session
     usage   = view.transcript_usage
     log     = tick.token_log
     cfg     = view.cfg
+    ctx     = session.context_window
+    # Resolved once: it reads the settings file.
+    scale   = auto_compact_window(ctx.context_window_size, session.model.id)
 
-    def context(bar_w: int | None = None) -> str:
+    def context(bar_w: int) -> str:
         return r.context_line(
-            session.context_window, width - 3, soft_limit,
+            ctx, bar_w, scale, soft_limit,
             state_labels=cfg.context_labels if cfg.context_state else None,
             state_thresholds=cfg.context_thresholds, show_icons=cfg.show_icons,
-            model_id=session.model.id, bar_w=bar_w,
         )
 
     skill_display = ','.join(s.split(':', 1)[-1] for s in view.skills.names)
@@ -1320,50 +1304,57 @@ def _context_row(
     group_ws  = [_visible_width(g) for g in groups]
     tokens_w  = sum(group_ws) + 2
     loc_w     = _visible_width(loc)
-    skills_w  = _visible_width(skills)
-    fixed_w   = _visible_width(context(bar_w=0))
+    prefix_w  = _visible_width(context(0))   # badge and icon
     row_w     = width - 4   # content width less a 1-column right margin
-    room      = row_w - fixed_w - CONTEXT_BAR_MIN_W
+    room      = row_w - prefix_w - CONTEXT_BAR_MIN_W
     tok_need  = sep_w + tokens_w
     loc_need  = sep_w + loc_w
-    skill_min = sep_w + min(skills_w, SKILLS_CELL_MIN_W)
+    skill_min = sep_w + SKILLS_CELL_MIN_W
 
     show_tokens = tok_need <= room
     show_loc    = tok_need + loc_need <= room
     show_skills = tok_need + loc_need + skill_min <= room
-    if not show_tokens:
-        line = context()
-        labels = _context_labels(line, cfg.show_icons) if cfg.labels else []
-        return _ContextRow(line, (), labels, [(2, width - 1)] * len(labels))
 
+    fixed_w = (tok_need if show_tokens else 0) + (loc_need if show_loc else 0)
+    avail   = row_w - prefix_w - fixed_w - (skill_min if show_skills else 0)
+    bar_w   = max(0, min(max(CONTEXT_BAR_MIN_W, cfg.context_bar_max_width), avail))
+
+    spare = row_w - prefix_w - fixed_w - bar_w
     if show_skills:
-        skills_room = room - tok_need - loc_need - sep_w
+        skills_room = spare - sep_w
         skills      = skills[:skills_room] if blank_skills else clip_visible(skills, skills_room)
-        skills_w = _visible_width(skills)
-
-    cells_w = tok_need + (loc_need if show_loc else 0) + (sep_w + skills_w if show_skills else 0)
-    # Justify widens the two tokens gaps out of the bar's spare cells only.
+        # Short content still holds the minimum, so justify cannot take it.
+        spare      -= sep_w + max(_visible_width(skills), SKILLS_CELL_MIN_W)
+    # Justify widens the two tokens gaps out of the cells no other cell took.
     extra = 0
-    if cfg.justify and cfg.show_day_stats:
-        extra = min(room - cells_w, 2 * (r.JUSTIFY_PAD_CAP - 1))
+    if show_tokens and cfg.justify and cfg.show_day_stats:
+        extra = max(0, min(spare, 2 * (r.JUSTIFY_PAD_CAP - 1)))
     gap1, gap2 = 1 + (extra + 1) // 2, 1 + extra // 2
     tokens = f'{groups[0]}{" " * gap1}{groups[1]}{" " * gap2}{groups[2]}'
 
-    line    = context(bar_w=row_w - fixed_w - cells_w - extra)
-    labels  = _context_labels(line, cfg.show_icons) if cfg.labels else []
-    cells   = [tokens] + ([loc] if show_loc else []) + ([skills] if show_skills else [])
+    shown = {'context': context(bar_w)}
+    if show_tokens:
+        shown['tokens'] = tokens
+    if show_loc:
+        shown['loc'] = loc
+    if show_skills:
+        shown['skills'] = skills
+    cells = [(name, shown[name]) for name in WIDE_ROW2_ORDER if name in shown]
+
+    line = cells[0][1]
     cols: list[int] = []
-    for cell in cells:
+    for _, cell in cells[1:]:
         col = _visible_width(line) + 5
         cols.append(col)
         line = f'{line}{r.vsep_block(col, width, fill=fill, leader=True)}{cell}'
     if not cfg.labels:
-        return _ContextRow(line, tuple(cols), labels, [])
+        return _ContextRow(line, tuple(cols), [], [])
 
-    # Each anchor comes from its own cell's text plus that cell's column; the
-    # separator moves a label that collides, within its cell.
+    # Each anchor comes from its own cell's start column; the separator moves a
+    # label that collides, within its cell.
     cells_span = [(lo + 1, hi - 1) for lo, hi in zip([1, *cols], [*cols, width])]
-    spans      = [cells_span[0]] * len(labels)
+    labels: list[tuple[str, int]] = []
+    spans:  list[tuple[int, int]] = []
 
     def place(label: str, anchor: int, cell: int) -> None:
         labels.append((label, anchor))
@@ -1373,15 +1364,17 @@ def _context_row(
         slash = _ANSI_RE.sub('', text).find('/')
         place(label, fallback if slash == -1 else start + slash - len(label) // 2, cell)
 
-    start = cols[0] + 2
-    for name, group, group_w, gap in zip(('input', 'cache', 'output'), groups, group_ws, (gap1, gap2, 0)):
-        centred(name, group, start, start, 1)
-        start += group_w + gap
-    if show_loc:
-        place('loc', cols[1] + 1, 2)
-        centred('r/w', loc, cols[1] + 2, cols[1] + 1, 2)
-    if show_skills:
-        place(SKILLS_LABEL, cols[-1] + 2, len(cols))
+    for i, ((name, _), start) in enumerate(zip(cells, [3, *(col + 2 for col in cols)])):
+        if name == 'tokens':
+            at = start
+            for label, group, group_w, gap in zip(('input', 'cache', 'output'), groups, group_ws, (gap1, gap2, 0)):
+                centred(label, group, at, at, i)
+                at += group_w + gap
+        elif name == 'loc':
+            place('loc', start - 1, i)
+            centred('r/w', loc, start, start - 1, i)
+        else:
+            place('context' if name == 'context' else SKILLS_LABEL, start, i)
     return _ContextRow(line, tuple(cols), labels, spans)
 
 
