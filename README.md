@@ -270,9 +270,12 @@ columns are dropped when they would leave a row too narrow.
   the further foreground commands. The `+N` is always visible: a long command is
   cut inside the brackets (`Bash[cmd…] +N`).
 - Each running background command gets its own line directly under its owner
-  (main included), before the owner's child agents: a dashed connector (`├╌` or
-  `└╌`), the marker `bg`, that command's own cpu / mem / time, and its live child
-  text. An owner with only background commands shows `waiting` on its row. Command
+  (main included), before the owner's child agents: that command's own cpu / mem /
+  time, then `├╌ bg[<live child>]` (`└╌` on the owner's last visible line) in the
+  command column, with a grey elbow. A long command is cut inside the brackets
+  (`bg[cmd…]`). The agent column shows only the `│` bars of tree lines that
+  continue to later agent rows. An owner with only background commands shows
+  `waiting` on its row. Command
   lines count toward `tree_max_height` and are hidden before any agent row. They
   follow the agent rows' column dropping: where the command column is not shown, no
   command lines are shown either (the owner's totals stay).

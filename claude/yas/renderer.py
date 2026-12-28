@@ -46,6 +46,7 @@ from yas.constants import (
     CLR_YELLOW_BRT,
     DEFAULT_SOFT_LIMIT,
     ACTIVITY_TEXT_CAP,
+    BOX_H_DASH2,
     ELLIPSIS,
     FAINT,
     FIVE_HOUR_MINUTES,
@@ -1104,9 +1105,10 @@ class Renderer:
 
     def command_row(
         self,
-        prefix: str,
+        stem: str,
         command: str,
         *,
+        last: bool,
         content_width: int,
         stats_w: int,
         resource: str,
@@ -1115,21 +1117,37 @@ class Renderer:
     ) -> str:
         """One background command line under its owning agent.
 
-        Left: the duration gutter (blank), the tree connector `prefix` (already
-        coloured, ends in a space) and the `bg` marker. The cpu/mem/time block
-        and the command then sit at the same columns `subagent_row` gives an
-        agent row with the same `stats_w` and `resource_w`. A command that
-        does not fit is cut with an ellipsis.
+        Left: the duration gutter (blank) and `stem`, the tree's continuing
+        vertical runs (already coloured). The cpu/mem/time block and the
+        command cell then sit at the same columns `subagent_row` gives an
+        agent row with the same `stats_w` and `resource_w`. The command cell
+        is `├╌ bg[command]` (`└╌` for the owner's `last` line). A command that
+        does not fit is cut inside the brackets: `bg[comm…]`.
         """
-        line = f'{" " * dur_w} {prefix}{self.LABEL}{SHELL_BG_LABEL}{self.R}'
+        line = f'{" " * dur_w} {stem}'
         line += ' ' * max(0, stats_w - _visible_width(line))
         if resource_w and content_width - _visible_width(line) >= resource_w:
             line += f'{" " * SHELL_COL_GAP}{resource}'
         act_w = content_width - _visible_width(line) - SUBAGENT_STATS_ACTIVITY_GAP
         if act_w > 0:
-            text = fit_activity(_cap_text(command), '', act_w)
-            line += f' {self.LABEL}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{text}{self.R}'
+            line += f' {self.LABEL}{MIDDLE_DOT}{self.R} {self._command_cell(command, act_w, last=last)}'
         return line + ' ' * max(0, content_width - _visible_width(line))
+
+    def _command_cell(self, command: str, width: int, *, last: bool) -> str:
+        'The `└╌ bg[command]` cell of a background command line, at most `width` columns.'
+        elbow = f'{"└" if last else "├"}{BOX_H_DASH2}'
+        head  = f'{elbow} {SHELL_BG_LABEL}['
+        room  = width - _visible_width(head) - 1  # closing bracket
+        text  = _cap_text(command)
+        if room < 1:  # no room for the brackets: plain cut
+            return f'{self.CTX_DIM}{fit_activity(f"{head}{text}]", "", width)}{self.R}'
+        if _visible_width(text) > room:
+            text = text[:room - 1]
+            while _visible_width(text) > room - 1:  # wide characters take two columns
+                text = text[:-1]
+            text += ELLIPSIS
+        return (f'{CLR_GREY_DIM}{elbow}{self.R} {self.LABEL}{SHELL_BG_LABEL}{self.R}'
+                f'{self.CTX_DIM}[{text}]{self.R}')
 
     def subagent_row(
         self,

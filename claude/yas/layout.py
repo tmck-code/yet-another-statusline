@@ -10,7 +10,6 @@ from yas.config import Config
 from yas.constants import (
     _ANSI_RE,
     BOX_H,
-    BOX_H_DASH2,
     BOX_H_DASH4,
     BOX_V,
     BOX_V_DASH4,
@@ -315,7 +314,6 @@ def tree_columns_str(continues: tuple[bool, ...], active: tuple[bool, ...]) -> s
 
 def subagent_cells(
     visible_subs: list[RunningSubagent],
-    with_commands: Collection[str] = (),
 ) -> list[tuple[RunningSubagent, str, int]]:
     """Pair each visible subagent with its box-drawing tree prefix and depth.
 
@@ -357,9 +355,6 @@ def subagent_cells(
     sniffing the prefix string, and to callers like ``tree_columns`` that
     need the cohort's widest prefix (the deepest row's) to anchor the
     description/model/stats columns straight despite the staircase.
-
-    ``with_commands`` holds the agent ids that show background command lines
-    under their row; such an agent draws ``┬`` like one with child agents.
     """
     cells: list[tuple[RunningSubagent, str, int]] = []
     for sub, depth, last, has_children, ancestor_continues, ancestor_active, own_active in tree_order_full(
@@ -368,7 +363,7 @@ def subagent_cells(
         own_h = BOX_H if own_active else BOX_H_DASH4
         cols   = tree_columns_str(ancestor_continues, ancestor_active)
         elbow  = f'{CLR_WHITE_BRT}{"└" if last else "├"}{RESET}'
-        branch = f'{CLR_WHITE_BRT}{"┬" if has_children or sub.agent_id in with_commands else own_h}{RESET}'
+        branch = f'{CLR_WHITE_BRT}{"┬" if has_children else own_h}{RESET}'
         raw    = cols + elbow + branch
         # +1 reserves the single trailing separator space (not fill) ahead
         # of the name, so the raw connector + fill + that space together
@@ -820,7 +815,7 @@ def main_agent_subagent(
 
 
 def agents_cells(
-    view: SessionView, visible_subs: list[RunningSubagent], with_commands: Collection[str] = (),
+    view: SessionView, visible_subs: list[RunningSubagent],
 ) -> tuple[list[tuple[RunningSubagent, str, int]], dict[str, AgentUsage]]:
     'Main first, then the visible subagents in tree order, with activity labels applied.'
     usage = view.agent_usage
@@ -829,7 +824,7 @@ def agents_cells(
     ]
     cells.extend(
         (_activity_row(sub, usage.get(sub.agent_id)), prefix, depth)
-        for sub, prefix, depth in subagent_cells(visible_subs, with_commands)
+        for sub, prefix, depth in subagent_cells(visible_subs)
     )
     return cells, usage
 
@@ -847,22 +842,16 @@ def regular_agent_cells(
 TreeOrder = list[tuple[RunningSubagent, int, bool, bool, tuple[bool, ...], tuple[bool, ...], bool]]
 
 
-class CommandStem(NamedTuple):
-    'Where the command lines of one agent hang: the columns above them and whether child agents follow.'
-    continues:    tuple[bool, ...]
-    active:       tuple[bool, ...]
-    has_children: bool
+def command_stems(order: TreeOrder) -> dict[str, str]:
+    """Agent-column text of the command lines under main and under each agent.
 
-
-def command_stems(order: TreeOrder) -> dict[str, CommandStem]:
-    """Tree-connector stem of the command lines under main and under each agent.
-
-    A command line sits where a first child agent would: one column per
-    ancestor level, then the agent's own column (a run while the agent has
-    later siblings). A column is solid when a live agent still follows below
-    it, as in `subagent_cells`.
+    Only the tree's vertical runs that continue past the line: one column per
+    ancestor level, the agent's own column (a run while the agent has later
+    siblings) and its children's column (a run while it has child agents).
+    Main has only the children's column. A column is solid when a live agent
+    still follows below it, as in `subagent_cells`.
     """
-    stems = {MAIN_AGENT_ID: CommandStem((), (), bool(order))}
+    stems = {MAIN_AGENT_ID: tree_columns_str((bool(order),), (any(entry[6] for entry in order),))}
     for i, (sub, depth, last, has_children, continues, active, _) in enumerate(order):
         later = False
         child = False
@@ -874,7 +863,9 @@ def command_stems(order: TreeOrder) -> dict[str, CommandStem]:
             if nxt[1] <= depth:
                 break
             child = child or (nxt[1] == depth + 1 and nxt[6])
-        stems[sub.agent_id] = CommandStem(continues + (not last,), active + (later or child,), has_children)
+        stems[sub.agent_id] = tree_columns_str(
+            continues + (not last, has_children), active + (later or child, child),
+        )
     return stems
 
 
@@ -901,12 +892,6 @@ def visible_commands(
     return out
 
 
-def command_prefix(stem: CommandStem, last: bool) -> str:
-    'Connector of one command line: the stem columns, `├╌` (or `└╌` when nothing follows) and a space.'
-    elbow = f'{CLR_WHITE_BRT}{"└" if last else "├"}{BOX_H_DASH2}{RESET}'
-    return f'{tree_columns_str(stem.continues, stem.active)}{elbow} '
-
-
 def command_line_key(owner: str, index: int) -> str:
     'Key of one command in the usage map the resource columns are planned from.'
     return f'{owner}\0command{index}'
@@ -915,18 +900,18 @@ def command_line_key(owner: str, index: int) -> str:
 def command_lines(
     r: Renderer,
     commands: dict[str, tuple[ShellCommand, ...]],
-    stems: dict[str, CommandStem],
+    stems: dict[str, str],
     plan: UsagePlan | None,
     *, inner: int, stats_w: int, dur_w: int,
 ) -> dict[str, list[str]]:
     'Rendered command lines per owner, each exactly `inner` columns wide.'
     out: dict[str, list[str]] = {}
     for owner, cmds in commands.items():
-        stem = stems[owner]
         out[owner] = [
             _fit_column(r.command_row(
-                command_prefix(stem, last=i == len(cmds) - 1 and not stem.has_children),
+                stems[owner],
                 cmd.line_text,
+                last=i == len(cmds) - 1,
                 content_width=inner, stats_w=stats_w, dur_w=dur_w,
                 resource=plan.cells.get(command_line_key(owner, i), plan.blank) if plan else '',
                 resource_w=plan.width if plan else 0,
@@ -955,7 +940,7 @@ def agents_rows(
     inner = width - 4
     order = tree_order_full(visible_subs)
     wanted = visible_commands(view, visible_subs, order) if twoline else {}
-    cells, usage = agents_cells(view, visible_subs, wanted)
+    cells, usage = agents_cells(view, visible_subs)
     command_usage = {
         command_line_key(owner, i): AgentUsage.of((cmd,))
         for owner, cmds in wanted.items() for i, cmd in enumerate(cmds)
@@ -981,10 +966,8 @@ def agents_rows(
         cmd_stats_w = min(inner, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
         cmd_res_w   = uw if inner - cmd_stats_w >= uw else 0
         if wanted and inner - cmd_stats_w - cmd_res_w - SUBAGENT_STATS_ACTIVITY_GAP < 1:
-            # No command column at this width: no command lines either (the
-            # agent rows then show no command text, nor do they need `┬`).
+            # No command column at this width: no command lines either.
             wanted = {}
-            cells, usage = agents_cells(view, visible_subs)
         cmd_lines = command_lines(
             r, wanted, command_stems(order), plan, inner=inner, stats_w=cmd_stats_w, dur_w=dur_w,
         )

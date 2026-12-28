@@ -24,7 +24,7 @@ from yas.renderer import Renderer
 from yas.tokens import TickRecord, TokenLog
 
 NOW = time.time()
-BG = re.compile(r'[├└]╌ bg')
+BG = re.compile(r'[├└]╌ bg\[')
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_main_background_commands_get_one_line_each_under_main(view_of, make_she
     assert 'Bash[' not in block[0]
     assert [bool(BG.search(line)) for line in block] == [False, True, True]
     assert 'node dev.mjs' in block[1] and 'tail -f log' in block[2]
-    assert '├╌ bg' in block[1] and '└╌ bg' in block[2]
+    assert '├╌ bg[node dev.mjs]' in block[1] and '└╌ bg[tail -f log]' in block[2]
     assert {_visible_width(line) for line in lines} == {150}
 
 
@@ -121,26 +121,26 @@ def test_foreground_only_adds_no_line(view_of, make_shell_command, renderer) -> 
     assert '╌' not in block[0]
 
 
-def test_subagent_background_command_sits_under_its_owner_with_child_connectors(view_of, sub, make_shell_command, renderer) -> None:
+def test_subagent_background_command_sits_under_its_owner(view_of, sub, make_shell_command, renderer) -> None:
     parent = sub('orchestrator', agent_id='p', calls=[('sleep 20', 100)], bg=['sleep 20'], start_ago=300)
     child  = sub('explore', agent_id='c', parent_id='p', start_ago=100, last_activity=('text', 'done', {}))
     view = view_of([parent, child], [make_shell_command('sleep 20', elapsed=101, live_command='sleep 20')])
     block = _agent_block(_render(view, 150, renderer))
     rows = [line for line in block if 'orchestrator' in line or 'explore' in line or 'bg' in line]
-    assert 'orchestrator' in rows[0] and '└┬─' in rows[0]
+    assert 'orchestrator' in rows[0] and '└┬─' in rows[0]  # it has a child agent
     assert 'waiting' in rows[0]
-    assert re.search(r'├╌ bg', rows[1]) and 'sleep 20' in rows[1]
+    assert '└╌ bg[sleep 20]' in rows[1]
     assert 'explore' in rows[2]
-    # the command line elbow sits in the column where the child's elbow does
-    assert rows[1].index('├╌') == rows[2].index('└')
+    # the run to the child passes through the line, in the column of the child's elbow
+    assert rows[1].index('│', 1) == rows[2].index('└')
 
 
 def test_last_background_line_closes_the_tree_when_no_child_follows(view_of, sub, make_shell_command, renderer) -> None:
     worker = sub('worker', agent_id='w', calls=[('sleep 20', 100)], bg=['sleep 20'])
     view = view_of([worker], [make_shell_command('sleep 20', elapsed=101, live_command='sleep 20')])
     block = _agent_block(_render(view, 150, renderer))
-    assert '└┬─' in block[1] or '├┬─' in block[1]
-    assert '└╌ bg' in block[2]
+    assert '└──' in block[1] and '┬' not in block[1]
+    assert '└╌ bg[' in block[2]
 
 
 def test_ancestor_vertical_run_passes_through_command_lines(view_of, sub, make_shell_command, renderer) -> None:
@@ -148,8 +148,9 @@ def test_ancestor_vertical_run_passes_through_command_lines(view_of, sub, make_s
     second = sub('explore', agent_id='b', start_ago=200)
     view = view_of([first, second], [make_shell_command('sleep 20', elapsed=101, live_command='sleep 20')])
     block = _agent_block(_render(view, 150, renderer))
-    line = next(line for line in block if BG.search(line))
-    assert line.index('╌') > line.index('│')
+    owner, line = next((block[i - 1], line) for i, line in enumerate(block) if BG.search(line))
+    assert '├──' in owner
+    assert line.index('│', 1) == owner.index('├')
 
 
 def test_background_lines_are_hidden_before_any_agent_row(view_of, sub, make_shell_command, renderer) -> None:
@@ -224,6 +225,75 @@ def test_resource_values_use_the_warn_colour_like_agent_rows(view_of, make_shell
     assert f'{CLR_WARN}' in bg_line
 
 
+def _tree_column(line: str, main_line: str) -> str:
+    'The two tree columns of a line, which start right after the duration gutter.'
+    start = main_line.index(' main ') + 1
+    return line[start:start + 2]
+
+
+@pytest.mark.parametrize(('owner', 'columns'), (
+    ('__main__', '│ '),  # agents follow main
+    ('p',        '││'),  # later sibling and own child
+    ('c',        '│ '),  # last child under a non-last parent
+    ('z',        '  '),  # last top-level agent
+))
+def test_agent_column_shows_only_the_continuing_runs(view_of, sub, make_shell_command, renderer, owner: str, columns: str) -> None:
+    call = [('sleep 20', 100)]
+    kw = {'calls': call, 'bg': ['sleep 20']}
+    subs = [
+        sub('alpha', agent_id='p', start_ago=400, **(kw if owner == 'p' else {})),
+        sub('bravo', agent_id='c', parent_id='p', start_ago=300, **(kw if owner == 'c' else {})),
+        sub('delta', agent_id='z', start_ago=200, **(kw if owner == 'z' else {})),
+    ]
+    command = make_shell_command('sleep 20' if owner != '__main__' else 'main bg', elapsed=101, live_command='proc')
+    block = _agent_block(_render(view_of(subs, [command]), 150, renderer))
+    line = next(line for line in block if BG.search(line))
+    main = block[0]
+    gutter = main.index(' main ') + 1
+    assert _tree_column(line, main) == columns
+    assert line[gutter + 2:line.index('·')].strip(' 0123456789.%MG:?') == ''
+    assert 'bg' not in line[:line.index('·')]
+
+
+def test_owner_with_only_background_commands_draws_no_child_connector(view_of, sub, make_shell_command, renderer) -> None:
+    subs = [
+        sub('alpha', agent_id='a', calls=[('sleep 20', 100)], bg=['sleep 20'], start_ago=400),
+        sub('delta', agent_id='z', start_ago=200),
+    ]
+    block = _agent_block(_render(view_of(subs, [make_shell_command('sleep 20', elapsed=101)]), 150, renderer))
+    assert any(BG.search(line) for line in block)
+    assert not any('┬' in line for line in block)
+
+
+def test_command_lines_have_grey_elbows_and_white_agent_column_runs(view_of, sub, make_shell_command, renderer) -> None:
+    from yas.constants import CLR_GREY_DIM, CLR_WHITE_BRT
+    view = view_of([sub('delta', agent_id='z')], [
+        make_shell_command('a', elapsed=900, pid=1, live_command='proc-a'),
+        make_shell_command('b', elapsed=60, pid=2, live_command='proc-b'),
+    ])
+    rows = [line for line in _render(view, 150, renderer, plain=False) if BG.search(strip_ansi(line))]
+    assert f'{CLR_GREY_DIM}├╌' in rows[0] and f'{CLR_GREY_DIM}└╌' in rows[1]
+    for row in rows:
+        assert f'{CLR_WHITE_BRT}│' in row
+        assert CLR_GREY_DIM + '│' not in row
+
+
+@pytest.mark.parametrize('command', ('x' * 300, '\U0001F600' * 150))
+def test_long_command_is_cut_inside_the_brackets_at_the_column_width(view_of, make_shell_command, renderer, command: str) -> None:
+    view = view_of(commands=[make_shell_command('a', elapsed=900, live_command=command)])
+    line = _agent_block(_render(view, 150, renderer))[1]
+    assert _visible_width(line) == 150
+    cell = line[line.index('└╌ bg['):-2]  # without the right border and its pad
+    assert cell.rstrip().endswith('…]')
+    # a double-width character may leave one column unused
+    assert len(cell) - len(cell.rstrip()) <= (0 if command.isascii() else 1)
+
+
+def test_command_that_fits_is_not_cut(view_of, make_shell_command, renderer) -> None:
+    view = view_of(commands=[make_shell_command('a', elapsed=900, live_command='sleep 30')])
+    assert '└╌ bg[sleep 30] ' in _agent_block(_render(view, 150, renderer))[1]
+
+
 def test_agent_usage_counts_only_foreground_and_waits_on_background(make_shell_command) -> None:
     fg = make_shell_command('f', background=False, elapsed=10, pid=1, live_command='cargo test')
     bg = make_shell_command('b', background=True, elapsed=99, pid=2, live_command='sleep 9')
@@ -276,7 +346,7 @@ def test_waiting_and_thinking_text_use_the_bright_colour(view_of, make_shell_com
     main = next(line for line in raw if ' main ' in strip_ansi(line))
     assert f'{renderer.ACTIVITY_BRT}{GLYPH_WAITING} waiting' in main
     bg_line = next(line for line in raw if '╌' in strip_ansi(line))
-    assert f'{renderer.CTX_DIM}proc-a' in bg_line
+    assert f'{renderer.CTX_DIM}[proc-a]' in bg_line
 
 
 # ---- commands whose work runs in a container ------------------------------
@@ -377,8 +447,8 @@ def test_container_command_shows_unknown_cpu_and_mem_on_its_line_and_the_owner_r
     lines = _render(view, 150, renderer)
     block = _agent_block(lines)
     assert re.search(r'\?\s+\?\s+15:00', block[0])
-    assert re.search(r'\?\s+\?\s+15:00 · docker exec', block[1])
-    assert re.search(r'0%\s+10M\s+1:00 · sleep 9', block[2])
+    assert re.search(r'\?\s+\?\s+15:00 · ├╌ bg\[docker exec', block[1])
+    assert re.search(r'0%\s+10M\s+1:00 · └╌ bg\[sleep 9\]', block[2])
     assert {_visible_width(line) for line in lines} == {150}
 
 
