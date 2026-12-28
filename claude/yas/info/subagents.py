@@ -471,6 +471,43 @@ _ParseTuple = tuple[int, int, int, float, str, tuple[str, str, dict[str, object]
 _EMPTY_PARSE: _ParseTuple = (0, 0, 0, 0.0, '', ('', '', {}), 0.0, 0.0, 0.0)
 
 
+# Text Claude Code writes, as a `user` record, when a run is stopped (user
+# interrupt, or `TaskStop` on a parent). No notification follows for a child.
+_INTERRUPT_MARKER = '[Request interrupted by user'
+
+
+def _is_interrupt_record(d: dict[str, Any]) -> bool:
+    """True when a parsed `user` record's own text block starts with the marker.
+
+    Tool results (and assistant text) can quote the marker, so only a
+    top-level text block of a user record counts.
+    """
+    msg     = d.get('message')
+    content = msg.get('content') if isinstance(msg, dict) else None
+    return d.get('type') == 'user' and isinstance(content, list) and any(
+        isinstance(item, dict) and item.get('type') == 'text'
+        and str(item.get('text', '')).startswith(_INTERRUPT_MARKER)
+        for item in content
+    )
+
+
+def _fold_interrupt(interrupted_ts: float, ln: str) -> float:
+    """The interrupt timestamp after one transcript line (0.0 = not interrupted).
+
+    Any later `user` or `assistant` record means the agent was resumed. Lines
+    are only JSON-parsed when they could set or clear the value.
+    """
+    if not interrupted_ts and _INTERRUPT_MARKER not in ln:
+        return interrupted_ts
+    try:
+        d = json.loads(ln)
+        if not isinstance(d, dict) or d.get('type') not in ('user', 'assistant'):
+            return interrupted_ts
+        return _parse_iso_to_epoch(d.get('timestamp', '')) if _is_interrupt_record(d) else 0.0
+    except (ValueError, TypeError, AttributeError):
+        return interrupted_ts
+
+
 def _parse_init(resume_after: float) -> dict[str, Any]:
     """Fresh walk state for parse_transcript's fold (JSON-serialisable).
 
@@ -491,6 +528,7 @@ def _parse_init(resume_after: float) -> dict[str, Any]:
         'model':        '',
         'bash':         {},
         'bg_done_ts':   0.0,
+        'interrupted_ts': 0.0,
         'cur': {'mid': '', 'tool': None, 'text': None, 'has_content': False, 'ts': 0.0},
     }
 
@@ -503,6 +541,7 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
     for raw in lines:
         ln = raw.decode('utf-8', errors='ignore')
         state['bg_done_ts'] = max(state.get('bg_done_ts', 0.0), bash_fold_line(state['bash'], ln))
+        state['interrupted_ts'] = _fold_interrupt(state['interrupted_ts'], ln)
         # Keep reading timestamped lines past the first one only while a
         # resume boundary was supplied and its run_start_ts is not yet found.
         need_run_start = resume_after > 0.0 and state['run_start_ts'] == 0.0
@@ -1320,6 +1359,15 @@ class RunningSubagents:
                 bg_shell = walk is not None and bash_has_background(walk.get('bash', {}))
                 bg_texts = bash_background_texts(walk.get('bash', {})) if walk is not None else ()
                 bg_end_ts = float(walk.get('bg_done_ts', 0.0)) if walk is not None else 0.0
+
+                # An interrupted or TaskStop-cascaded child gets no
+                # notification; its own transcript is the only terminal signal.
+                # `stopped` is not `completed`, so _revive_waiting and
+                # revive_background_owner leave it finished.
+                interrupted_ts = float(walk.get('interrupted_ts', 0.0)) if walk is not None else 0.0
+                if status == 'running' and interrupted_ts > 0:
+                    status = 'stopped'
+                    end_ts = interrupted_ts
 
                 # Mark as terminal in cache if conclusively retired.
                 if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
