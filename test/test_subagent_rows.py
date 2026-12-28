@@ -2120,17 +2120,17 @@ def test_narrow_width_no_lines_matches_pre_change_output() -> None:
 
 
 def test_lines_field_uses_the_log_column_grey() -> None:
-    # The loc read/changed values render in the same grey as the activity/log
-    # column at the end of the row (CTX_DIM), not bright white.
+    # The loc read/changed values render in the dim log grey (CTX_DIM), not
+    # bright white. The reply text in the log column is non-shell activity, so it
+    # is drawn in the brighter ACTIVITY_BRT.
     sub  = _make_sub(last_activity=('text', 'ran the gates', {}))
     line = _r.subagent_row(sub, 156, twoline=True, tree_single=True,
                            tree_prefix='├ ', tree_desc_col=40,
                            tree_activity_col=110, lines=(1200, 34)).split('\n')[0]
 
     assert f'{_r.CTX_DIM}1.20K' in line
-    assert _r.white_brt not in line
-    # Same constant the log column paints with.
-    assert f'{_r.CTX_DIM}{GLYPH_REPLYING} ran the gates' in line
+    assert f'{_r.ACTIVITY_BRT}1.20K' not in line
+    assert f'{_r.ACTIVITY_BRT}{GLYPH_REPLYING} ran the gates' in line
 
 
 def test_lines_field_grey_composes_with_the_finished_strikethrough() -> None:

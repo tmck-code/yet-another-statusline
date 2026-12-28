@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from yas.config import Config
@@ -19,10 +19,11 @@ from yas.info.openspec import OpenSpec
 from yas.session import SessionInfo
 from yas.info.skills import LoadedSkills
 from yas.info.shell_commands import (
-    MAIN_AGENT_ID, AgentUsage, RunningShellCommands, main_inflight, split_by_owner,
+    MAIN_AGENT_ID, AgentUsage, RunningShellCommands, ShellCommand, main_background_texts, main_inflight,
+    mark_background, split_by_owner,
 )
 from yas.info.main_activity import MainActivity, read_main_activity
-from yas.info.subagents import RunningSubagents, _agent_is_live
+from yas.info.subagents import RunningSubagent, RunningSubagents, _agent_is_live, revive_background_owner
 from yas.info.workflows import RunningWorkflows
 from yas.info.tasks import TaskList
 from yas.tokens import compute_session_cost
@@ -79,12 +80,26 @@ def _fmt_elapsed(mtime: float | None, now: float) -> str:
     return _fmt_duration_ms(int(max(0, now - mtime) * 1000))
 
 
+def _owned_calls(sub: RunningSubagent) -> tuple[tuple[str, float], ...]:
+    """In-flight Bash calls a subagent may own a process for.
+
+    A running agent owns all of them. An agent that finished its turn owns only
+    its unresolved background calls: its shell keeps running after it ended.
+    """
+    if sub.status == 'running':
+        return sub.bash_inflight
+    if sub.status == 'completed' and sub.bg_shell:
+        return tuple((text, ts) for text, ts in sub.bash_inflight if text in sub.bg_commands)
+    return ()
+
+
 @dataclass(frozen=True)
 class ShellSplit:
     'Main-thread shell commands and the resource usage of each running subagent.'
     mine:       RunningShellCommands
     usage:      dict[str, AgentUsage]
     attributed: bool = True  # False when no process ownership was gathered
+    owned:      dict[str, tuple[ShellCommand, ...]] = field(default_factory=dict)  # commands of each subagent owner
 
 
 class SessionView:
@@ -154,15 +169,40 @@ class SessionView:
         every = self._shell_all
         if not every:
             return ShellSplit(every, {})
-        owners = {s.agent_id: s.bash_inflight for s in self._raw_subagents.subagents
-                  if s.status == 'running' and s.bash_inflight}
+        main_bg = main_background_texts(self.session.transcript_path, self.parse_cache)
+        owners = {s.agent_id: _owned_calls(s) for s in self._raw_subagents.subagents if _owned_calls(s)}
         if not owners:
-            return ShellSplit(every, {})
+            return ShellSplit(RunningShellCommands(commands=mark_background(every.commands, main_bg)), {})
         mine, theirs = split_by_owner(
             every.commands, owners,
             lambda: main_inflight(self.session.transcript_path, self.parse_cache), self.now,
         )
-        return ShellSplit(RunningShellCommands(commands=mine), {o: AgentUsage.of(cs) for o, cs in theirs.items()})
+        bg_texts = {s.agent_id: s.bg_commands for s in self._raw_subagents.subagents}
+        theirs = {o: mark_background(cs, bg_texts.get(o, ())) for o, cs in theirs.items()}
+        for sub in self._raw_subagents.subagents:
+            if sub.agent_id in theirs:
+                revive_background_owner(sub)
+        return ShellSplit(
+            RunningShellCommands(commands=mark_background(mine, main_bg)),
+            {o: AgentUsage.of(cs) for o, cs in theirs.items()},
+            owned=theirs,
+        )
+
+    @cached_property
+    def background_commands(self) -> dict[str, tuple[ShellCommand, ...]]:
+        """Running background shell commands per owner, longest-running first.
+
+        The main thread is keyed `MAIN_AGENT_ID`, a subagent by its agent id.
+        Owners with no background command are absent.
+        """
+        split = self._shell_split
+        per_owner = {MAIN_AGENT_ID: split.mine.commands, **split.owned}
+        out = {}
+        for owner, commands in per_owner.items():
+            bg = sorted((c for c in commands if c.background), key=lambda c: (-c.elapsed_s, c.pid))
+            if bg:
+                out[owner] = tuple(bg)
+        return out
 
     @cached_property
     def shell_commands(self) -> RunningShellCommands:

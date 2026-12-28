@@ -214,7 +214,7 @@ def test_parent_running_a_command_is_not_waiting(monkeypatch: pytest.MonkeyPatch
     parent = make_sub('orchestrator', commands=(('cargo build', 95),))
     parent.last_activity = ('tool_use', 'Bash', {'command': 'cargo build'})
     child = make_sub('worker', parent_id=parent.agent_id, start_ago=47)
-    view = build_view([parent, child], (make_shell_command('cargo build', elapsed=95),))
+    view = build_view([parent, child], (make_shell_command('cargo build', background=False, elapsed=95),))
     row = _agent_line(_lines(view, 160, renderer), 'orchestrator')
     assert 'Bash[cargo build]' in row
     assert 'waiting' not in row
