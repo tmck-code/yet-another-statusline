@@ -116,7 +116,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 | Knob | Env var | Legacy alias | `yas.toml` key | Default |
 |------|---------|--------------|----------------|---------|
 | `max_width` | `YAS_MAX_WIDTH` | — | `[layout].max_width` | `140` |
-| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `false` |
+| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `true` |
 | `soft_limit` | `YAS_SOFT_LIMIT` | — | `[tokens].soft_limit` | `150000` |
 | `token_window` | `YAS_TOKEN_WINDOW` | `STATUSLINE_TOKEN_WINDOW` | `[tokens].token_window` | `60` |
 | `theme` | `YAS_THEME` (also `--theme` CLI) | `CLAUDE_STATUSLINE_THEME` | `[appearance].theme` | `claude-dark` |
@@ -154,7 +154,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 - **`single_width`** — orthogonal boolean that folds double-width dynamic content (wide emoji, CJK in branch names/paths) to width-1; combinable with any `glyph_mode`. The statusline's own glyphs are already width-1, so column geometry is preserved.
 - **`show_icons`** — when `false`, drops essentially every icon/glyph the statusline draws, including the top-left home/folder glyph. The exceptions — glyphs that still render — are the task-plan checkboxes, the subagent status markers, and the box/border and workflow structural glyphs (frame, sparkline blocks, separators, row markers). Text and numbers still render; only the glyph beside each is omitted, and column/border alignment is preserved. `true` by default, preserving current behaviour.
-- **`full_width`** — when `true`, makes the box fill the terminal and ignore `max_width`.
+- **`full_width`** — when `true` (the default), makes the box fill the terminal and ignore `max_width`. Set it to `false` for `max_width` to take effect.
 - **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.
 - **`show_git_status`** — when `false`, skips `git status` entirely and shows no modified/untracked/deleted/renamed counts next to the branch (the branch name still shows). On by default. When on, counts are cached for 5 s per repo, shared across sessions, and invalidated early when `.git/index`, `HEAD` or the branch ref changes.
 - **`show_cost`** — `"auto"` (the default), `true` or `false`. Controls the cost cell on the first row (wide layout only). `"auto"` shows cost only when Claude Code's input has no `rate_limits`. Values simulated by the `[rate_limits]` config do not count. Cost is the first cell dropped from the first row when space is short, so `true` does not guarantee that it is visible. There is no CLI flag.
@@ -219,6 +219,7 @@ template; copy it to `~/.claude/yas.toml` and uncomment what you want.
 
 ```toml
 [layout]
+full_width = false
 max_width = 140
 
 [tokens]

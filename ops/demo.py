@@ -2179,6 +2179,10 @@ def render_scenario(
     else:
         snap_env.setdefault('COLUMNS', str(SNAPSHOT_COLS))
     snap_env.setdefault('STATUSLINE_TOKEN_WINDOW', str(SNAP_WINDOW))
+    # Snapshots are capped at `max_width` so their width does not follow COLUMNS.
+    # The env var beats TOML, so leave a scenario that sets the knob alone.
+    if 'full_width' not in (cfg.yas_toml or ''):
+        snap_env.setdefault('YAS_FULL_WIDTH', '0')
     if theme is not None:
         snap_env['YAS_THEME'] = theme
     if cfg.shell_commands:

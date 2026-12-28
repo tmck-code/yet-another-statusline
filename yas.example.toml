@@ -15,8 +15,8 @@
 # including YAS_SOFT_LIMIT — specificity beats source precedence.)
 
 # [layout]
-# max_width = 140      # int > 0; max box width in columns (ignored when full_width = true)
-# full_width = false   # bool; when true the box fills the terminal and ignores max_width
+# max_width = 140      # int > 0; max box width in columns (only applies when full_width = false)
+# full_width = true    # bool; when true (the default) the box fills the terminal and ignores max_width
 # labels = false       # bool; wide layout only — paint small superscript section
 #                      #   labels into the border/separator rows above each value
 #                      #   (clear/session, 5h/remain/used, input/cache/output, …).

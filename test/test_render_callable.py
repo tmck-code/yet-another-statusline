@@ -72,9 +72,16 @@ def test_yas_full_width_fills_terminal(tmp_path, monkeypatch, capsys):
 
     uncapped_w = _first_line_width({'YAS_FULL_WIDTH': '1'})
     default_w  = _first_line_width({})
+    capped_w   = _first_line_width({'YAS_FULL_WIDTH': '0'})
 
     assert uncapped_w == fake_tw - 6, f'YAS_FULL_WIDTH: expected {fake_tw-6}, got {uncapped_w}'
-    assert default_w  == max_width,   f'default: expected {max_width}, got {default_w}'
+    assert default_w  == fake_tw - 6, f'default: expected {fake_tw-6}, got {default_w}'
+    assert capped_w   == max_width,   f'full width off: expected {max_width}, got {capped_w}'
+
+    # max_width applies only with full width off.
+    monkeypatch.setenv('YAS_MAX_WIDTH', '100')
+    assert _first_line_width({}) == fake_tw - 6
+    assert _first_line_width({'YAS_FULL_WIDTH': '0'}) == 100
 
 
 def _run_main(info, tmp_path, monkeypatch, env_extra):
@@ -136,8 +143,8 @@ def test_render_matches_cli_subprocess(tmp_home, monkeypatch):
     # os.environ wholesale lets the host leak in:
     #   - TMUX_PANE / TMUX make terminal_width() query the real tmux pane and
     #     ignore COLUMNS, so the subprocess renders at the pane width, not DEFAULT_MAX_WIDTH.
-    #   - YAS_FULL_WIDTH switches main() to the uncapped (raw_tw - 6) branch.
-    # Strip both so the subprocess deterministically caps at DEFAULT_MAX_WIDTH via COLUMNS,
+    #   - YAS_FULL_WIDTH picks between the capped and the (default) full width.
+    # Strip TMUX, pin YAS_FULL_WIDTH off so the subprocess caps at max_width,
     # and pin YAS_MAX_WIDTH to DEFAULT_MAX_WIDTH so the cap matches exactly.
     env = {k: v for k, v in os.environ.items()
            if k not in ('TMUX_PANE', 'TMUX', 'YAS_FULL_WIDTH')}
@@ -147,6 +154,7 @@ def test_render_matches_cli_subprocess(tmp_home, monkeypatch):
     # paths so the model-row glyphs render identically.
     env.update({
         'COLUMNS':           str(DEFAULT_MAX_WIDTH + 6),
+        'YAS_FULL_WIDTH':    '0',
         'YAS_MAX_WIDTH':     str(DEFAULT_MAX_WIDTH),
         'YAS_RAINBOW_STEP':  '0',
         'HOME':              str(tmp_home),

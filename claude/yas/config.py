@@ -26,6 +26,7 @@ from typing import NamedTuple, TYPE_CHECKING, TypeVar
 from yas.constants import (
     DEFAULT_CONTEXT_LABELS,
     DEFAULT_CONTEXT_BAR_MAX_WIDTH,
+    DEFAULT_FULL_WIDTH,
     DEFAULT_CONTEXT_STATE,
     DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_JUSTIFY,
@@ -628,7 +629,7 @@ class Config:
     def __init__(
         self,
         max_width:          int = DEFAULT_MAX_WIDTH,
-        full_width:         bool = False,
+        full_width:         bool = DEFAULT_FULL_WIDTH,
         justify:            bool = DEFAULT_JUSTIFY,
         labels:             bool = DEFAULT_LABELS,
         soft_limit:         int = DEFAULT_SOFT_LIMIT,
@@ -758,7 +759,7 @@ class Config:
         full_width = _resolve(
             'full_width',
             _env_sources(env, 'YAS_FULL_WIDTH') + toml_src(layout, 'full_width'),
-            _parse_bool, False, errors, debug)
+            _parse_bool, DEFAULT_FULL_WIDTH, errors, debug)
         soft_limit = _resolve(
             'soft_limit',
             _env_sources(env, 'YAS_SOFT_LIMIT') + toml_src(tokens, 'soft_limit'),

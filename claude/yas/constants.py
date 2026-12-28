@@ -130,6 +130,8 @@ AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 MIN_WIDTH    = 40
 DEFAULT_MAX_WIDTH    = 140
+# Fill the terminal; `max_width` applies only when this is off.
+DEFAULT_FULL_WIDTH   = True
 # Repo-levels (not path segments) the OpenSpec downward scan descends below
 # cwd before pruning. 1 (the historic hardcoded behavior) finds a nested
 # openspec/ in a repo directly below cwd; 0 disables the downward scan

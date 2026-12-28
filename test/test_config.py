@@ -56,7 +56,7 @@ def test_toml_overrides_default(tmp_path: Path) -> None:
 def test_default_when_nothing_set(tmp_path: Path) -> None:
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.max_width == 140
-    assert cfg.full_width is False
+    assert cfg.full_width is True
     assert cfg.soft_limit == 150_000
     assert cfg.token_window == 60.0
     assert cfg.theme == 'claude-dark'
@@ -189,7 +189,7 @@ def test_invalid_env_value_records_no_error(tmp_path: Path) -> None:
 def test_toml_full_width_must_be_real_bool(tmp_path: Path) -> None:
     (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = "yes"\n')
     cfg = config.Config.load(env={}, config_dir=tmp_path)
-    assert cfg.full_width is False
+    assert cfg.full_width is True
     assert 'full_width' in cfg.errors
 
 
@@ -214,10 +214,17 @@ def test_env_full_width_falsy_values(tmp_path: Path) -> None:
 
 def test_env_full_width_invalid_falls_through_to_default(tmp_path: Path) -> None:
     cfg = config.Config.load(env={'YAS_FULL_WIDTH': 'yes'}, config_dir=tmp_path)
-    assert cfg.full_width is False  # invalid env value → default
+    assert cfg.full_width is True  # invalid env value → default
 
 
 @requires_tomllib
+@requires_tomllib
+def test_toml_full_width_false(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = false\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.full_width is False
+
+
 def test_env_full_width_zero_overrides_toml_true(tmp_path: Path) -> None:
     (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = true\n')
     cfg = config.Config.load(env={'YAS_FULL_WIDTH': '0'}, config_dir=tmp_path)
