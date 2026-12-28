@@ -75,14 +75,9 @@ def _kinds(spec: layout.LayoutSpec) -> list[str]:
 
 
 def _tokens_row_indices(spec: layout.LayoutSpec) -> list[int]:
-    """Content rows that carry the tokens/cost line.
-
-    The rate label ('t/m') used to live inline in this row but now renders
-    in its own standalone `tokens_over_time` row (off by default) -- '$' (the
-    cost figure) is the stable marker for this row instead."""
-    from helper import strip_ansi
-    return [i for i, row in enumerate(spec.rows)
-            if row.kind == 'content' and '$' in strip_ansi(row.content)]
+    'The content row under the first separator that opens dividers (row 2).'
+    return [i + 1 for i, row in enumerate(spec.rows)
+            if row.kind == 'separator_dim' and row.downs][:1]
 
 
 def test_tokens_row_is_single_content_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,8 +100,8 @@ def test_tokens_row_dividers_align_with_separators(monkeypatch: pytest.MonkeyPat
     At width=160 (>= LINES_SEGMENT_MIN_WIDTH=103) the lines read/changed
     segment (design.md Decision 8) is included, and the trailing "skills +
     plugins" divider is always present once the box has room (even with no
-    skills/plugins loaded) -- so there are 3 interior │ (tokens | lines |
-    cost | skills+plugins)."""
+    skills/plugins loaded) -- so there are 2 interior │ (tokens | lines |
+    skills+plugins)."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
     # A dynamic section below ensures the row below tokens is a (seam) separator,
@@ -526,7 +521,6 @@ def test_tokens_row_labels_square_across_width_sweep(monkeypatch: pytest.MonkeyP
     square even where the floor forces the row to grow past the requested
     width -- mirrors `test_window_tag_gap_holds_across_width_sweep` for the
     top row."""
-    from yas.constants import TOKENS_COST_MIN_WIDTH
     from yas.info.toolcounts import ToolCounts
     from yas.info.transcript import TranscriptUsage
     from yas.render.text import superscript
@@ -534,7 +528,7 @@ def test_tokens_row_labels_square_across_width_sweep(monkeypatch: pytest.MonkeyP
 
     session = _session()
 
-    for width in range(TOKENS_COST_MIN_WIDTH, 221):
+    for width in range(80, 221):
         view = SessionView(session, Config(labels=True, show_icons=False))
         view.__dict__['transcript_usage'] = TranscriptUsage(
             input_tokens=31700, cache_read_input_tokens=494100, output_tokens=8500,
@@ -547,7 +541,7 @@ def test_tokens_row_labels_square_across_width_sweep(monkeypatch: pytest.MonkeyP
         assert len(row_widths) == 1, f'width={width}: top/content/separator rows not square: {row_widths}'
 
         tok_row_idx = next(
-            (i for i, row in enumerate(spec.rows) if row.kind == 'content' and '$' in _strip(lines[i])),
+            iter(_tokens_row_indices(spec)),
             None,
         )
         if tok_row_idx is None:
@@ -558,7 +552,7 @@ def test_tokens_row_labels_square_across_width_sweep(monkeypatch: pytest.MonkeyP
         assert len(sep) == len(cont) == width, f'width={width}: tokens row not square'
         assert superscript('sess/day') not in sep, f'width={width}: stray sess/day suffix in {sep!r}'
 
-        for label in ('loc', 'cost'):
+        for label in ('loc',):
             sup = superscript(label)
             idx = sep.find(sup)
             if idx == -1:
@@ -933,27 +927,6 @@ def test_wide_bottom_band_no_overflow_no_detached_elbows(
     assert _elbow_gaps(lines) == 0, f'detached ┬/┴ elbow at box {width}'
 
 
-def test_wide_bottom_band_drops_three_segment_tokens_row(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Below the fit floor (TOKENS_COST_MIN_WIDTH == MEDIUM_WIDTH == 80) the
-    tokens │ cost row is dropped (no '$' cost content row); at/above it the
-    row is present. TOKENS_COST_MIN_WIDTH is now pinned to MEDIUM_WIDTH, so
-    the floor sits below build_wide's own box >= 80 entry point — passing a
-    sub-80 width directly to build_wide (as this seam test does) is the only
-    way left to observe the dropped row."""
-    from helper import strip_ansi
-    _silence_dynamic(monkeypatch)
-
-    def has_tokens_row(spec: layout.LayoutSpec) -> bool:
-        return any(row.kind == 'content' and '$' in strip_ansi(row.content)
-                   for row in spec.rows)
-
-    assert not has_tokens_row(layout.build_wide(_view(), _tick(), 75, _r))
-    assert has_tokens_row(layout.build_wide(_view(), _tick(), 80, _r))
-    assert has_tokens_row(layout.build_wide(_view(), _tick(), 100, _r))
-
-
 def test_workflow_two_column_pairing_threshold() -> None:
     """Section 6: at width >= TWO_COL_WF_WIDTH (120) workflow agents pair
     two-per-row; just below it each agent gets its own row. Two agents -> one
@@ -1081,7 +1054,7 @@ def test_moderate_plugins_row_fills_available_width_not_pre_clipped(monkeypatch:
                             names=['a:audiovis-design', 'a:audiovis-fractal', 'a:audiovis-whereis'])))
     monkeypatch.setattr(session_mod.Workspace, 'plugins', property(lambda self: 'dnb-expe,another-plugin'))
 
-    width = 185
+    width = 230
     spec  = layout.build_wide(_view(), _tick(), width, _r)
     lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
     plugins_lines = [ln for ln in lines if 'audiovis-design' in ln]
@@ -1260,21 +1233,17 @@ def test_clear_timer_sheds_entire_cell_on_path_protection(
 
 
 # ---------------------------------------------------------------------------
-# Task 7.8 — lines read/changed segment elbow count and TOKENS_COST_MIN_WIDTH
-# gating (design.md Decision 8)
+# Row 2 cell dividers across widths
 # ---------------------------------------------------------------------------
 
 def test_tokens_row_three_elbows_at_wide_width(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At width=140 (>= LINES_SEGMENT_MIN_WIDTH=103) the lines read/changed
-    segment is included, and the trailing "skills + plugins" divider is
-    always present once the box has room (even with no skills/plugins
-    loaded): the tokens/cost separator row threads 3 elbows (3-tuple
-    downs/ups: tokens|lines, lines|cost, cost|skills+plugins)."""
+    """At width=140 all three cells fit: the separator above row 2 threads 3
+    elbows (context|tokens, tokens|loc, loc|skills+plugins)."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
     spec = layout.build_wide(_view(), _tick(), 140, _r)
     # The tokens/cost separator is the separator_dim row immediately above the
-    # first tokens content row (the one carrying the '$' cost figure).
+    # first tokens content row.
     t_idx = _tokens_row_indices(spec)[0]
     tokens_sep = spec.rows[t_idx - 1]
     assert tokens_sep.kind == 'separator_dim'
@@ -1292,72 +1261,60 @@ def test_tokens_row_three_elbows_at_wide_width(monkeypatch: pytest.MonkeyPatch) 
         assert below[col] in ('┴', '┼'), f'no ┴ below at col {col}: {below[col]!r}'
 
 
-def test_tokens_row_two_elbows_in_85_102_band(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At width=95 (85 <= width < 103) the lines segment is shed, but the
-    trailing "skills + plugins" divider is still present (always shown once
-    the box has room): the tokens/cost separator row threads 2 elbows
-    (tokens|cost, cost|skills+plugins)."""
+def test_tokens_row_fewer_elbows_when_space_is_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At width=64 the zero-usage view cannot fit all four cells beside a
+    15-cell bar: skills+plugins goes first, leaving two dividers."""
     _silence_dynamic(monkeypatch)
-    spec = layout.build_wide(_view(), _tick(), 95, _r)
+    spec = layout.build_wide(_view(), _tick(), 64, _r)
     t_idx = _tokens_row_indices(spec)[0]
     tokens_sep = spec.rows[t_idx - 1]
     assert tokens_sep.kind == 'separator_dim'
-    assert len(tokens_sep.downs) == 2, f'expected 2 downs at width=95, got {tokens_sep.downs}'
+    assert len(tokens_sep.downs) == 2, f'expected 2 downs at width=64, got {tokens_sep.downs}'
 
 
 @pytest.mark.parametrize('width', [80, 85, 90, 100, 103, 140])
-def test_tokens_row_present_across_lines_segment_threshold(
+def test_tokens_cell_present_at_wide_widths(
     monkeypatch: pytest.MonkeyPatch, width: int,
 ) -> None:
-    """TOKENS_COST_MIN_WIDTH (== MEDIUM_WIDTH == 80) gating is unaffected by the
-    new lines segment: the tokens/cost content row (and hence the full, not
-    compact, context line) is present at every width from 80 (build_wide's own
-    floor) up through and past the 103 lines-segment threshold."""
+    """With zero usage the tokens cell (and so a divided row 2) is present at
+    every width from 80, build_wide's own floor."""
     _silence_dynamic(monkeypatch)
     spec = layout.build_wide(_view(), _tick(), width, _r)
-    assert _tokens_row_indices(spec), f'tokens/cost row missing at width={width}'
+    assert _tokens_row_indices(spec), f'row 2 has no cells at width={width}'
 
 
-def test_context_row_upgrades_at_wide_layout_floor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Task threshold-alignment: TOKENS_COST_MIN_WIDTH is pinned to
-    MEDIUM_WIDTH, so the rich context line (token total + fraction, e.g.
-    '150.0K (75%) 100%') and the tokens/cost row's dividers both appear from
-    box 80 -- the same box width build_wide itself starts at -- eliminating
-    the old 80-84 band where the plugin row showed but the context row was
-    still degraded to the compact '75%'-only form."""
+def test_context_row_is_rich_at_wide_layout_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The full context line (token total + fraction, e.g. '150.0K (75%) 100%')
+    and the cell dividers both appear from box 80."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
 
     spec = layout.build_wide(_view(), _tick(), 80, _r)
     lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
-    assert _tokens_row_indices(spec), 'tokens/cost row missing at the wide-layout floor (box 80)'
+    assert _tokens_row_indices(spec), 'row 2 has no cells at the wide-layout floor (box 80)'
     assert any('%' in ln and '(' in ln for ln in lines), \
-        'expected the rich context line (fraction form) at box 80, not the compact one'
+        'expected the rich context line (fraction form) at box 80'
 
 
-def test_plugin_row_and_rich_context_row_copresent_at_wide_layout_floor(
+def test_plugin_cell_never_shows_beside_a_degraded_context_row(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Empirical pin for the fixed inconsistency: at box 80 (terminal 86),
-    with plugin data present, the plugin row and the rich context row (token
-    total + fraction, e.g. '16.0K (8%) 11%') must both render together --
-    there must be no band where the plugin row shows while the context row
-    is still degraded to the compact percent-only form. Before
-    TOKENS_COST_MIN_WIDTH was aligned to MEDIUM_WIDTH, the plugin row (gated
-    only by MEDIUM_WIDTH=80) could appear up to 5 box-columns ahead of the
-    rich context row (previously gated at 85)."""
+    """The context row keeps its rich form (token total + fraction, e.g.
+    '16.0K (8%) 11%') at every wide width, whether or not the skills+plugins
+    cell has room beside it."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
     monkeypatch.setattr(session_mod.Workspace, 'plugins', property(lambda self: 'foo,bar'))
 
-    spec  = layout.build_wide(_view(), _tick(), 80, _r)
-    lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
+    shown = []
+    for width in range(80, 201):
+        spec  = layout.build_wide(_view(), _tick(), width, _r)
+        lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
+        context = lines[_tokens_row_indices(spec)[0]]
+        assert '%' in context and '(' in context, width
+        shown.append('foo,bar' in context)
+    assert shown[-1]
+    assert shown == sorted(shown), 'once it fits, the plugins cell stays at wider boxes'
 
-    plugin_lines = [ln for ln in lines if 'foo,bar' in ln]
-    assert plugin_lines, 'plugins row should render at box 80'
-
-    assert _tokens_row_indices(spec), 'tokens/cost row missing at box 80 alongside the plugin row'
-    assert any('%' in ln and '(' in ln for ln in lines), \
-        'expected the rich context line (fraction form) co-present with the plugin row at box 80'
 
 
 def test_clear_timer_no_additional_elbow(monkeypatch: pytest.MonkeyPatch) -> None:

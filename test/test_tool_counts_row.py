@@ -172,8 +172,8 @@ def test_row_directly_under_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     view = _view(Config(show_tool_uses=True))
     view.__dict__['tool_counts'] = ToolCounts({'Zbash': (5, 2)})
     spec = layout.build_wide(view, _tick(), 160, _r)
-    tok_idx = max(i for i, r in enumerate(spec.rows)
-                  if r.kind == 'content' and '$' in strip_ansi(r.content))
+    tok_idx = 1 + next(i for i, r in enumerate(spec.rows)
+                       if r.kind == 'separator_dim' and r.downs)
     tool_idx = next(i for i, r in enumerate(spec.rows)
                     if r.kind == 'content' and 'Zbash' in strip_ansi(r.content))
     # tokens content, then the seam separator, then the tool content row.

@@ -16,7 +16,7 @@ from yas.info import SessionView
 from yas.info.parsecache import TranscriptCache
 from yas.layout import build_narrow, build_medium, build_wide, render_layout
 from yas.renderer import Renderer
-from yas.session import RateLimits, SessionInfo, _as_str
+from yas.session import SYNTHESISED_RATE_LIMITS_KEY, RateLimits, SessionInfo, _as_str
 from yas.render.text import terminal_width, apply_glyphs
 from yas.themes import CLAUDE_DARK, THEMES, Theme
 from yas.tokens import RenderTiming, TickRecord, TokenLog, TokenRate, compute_day_cost
@@ -61,6 +61,8 @@ def _apply_rate_limit_sim(info: dict[str, object], cfg: Config, usage: Transcrip
         usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens, usage.output_tokens,
         weights=cfg.rate_limit_weights,
     )
+    if not (isinstance(rl_raw, dict) and rl_raw):
+        info[SYNTHESISED_RATE_LIMITS_KEY] = True
     info['rate_limits'] = {
         'five_hour': {'used_percentage': synth.five_hour.used_percentage, 'resets_at': synth.five_hour.resets_at},
         'seven_day': {'used_percentage': synth.seven_day.used_percentage, 'resets_at': synth.seven_day.resets_at},

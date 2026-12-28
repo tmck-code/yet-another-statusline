@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.12.1'
+VERSION    = '0.13.0'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -130,6 +130,8 @@ AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 MIN_WIDTH    = 40
 DEFAULT_MAX_WIDTH    = 140
+# Fill the terminal; `max_width` applies only when this is off.
+DEFAULT_FULL_WIDTH   = True
 # Repo-levels (not path segments) the OpenSpec downward scan descends below
 # cwd before pruning. 1 (the historic hardcoded behavior) finds a nested
 # openspec/ in a repo directly below cwd; 0 disables the downward scan
@@ -140,6 +142,8 @@ DEFAULT_SOFT_LIMIT   = 150_000
 DEFAULT_TOKEN_WINDOW = 60.0
 DEFAULT_THEME        = 'claude-dark'
 DEFAULT_SHOW_DAY_STATS = True
+# 'auto' shows the cost cell only when the raw payload carries no rate_limits.
+DEFAULT_SHOW_COST: bool | str = 'auto'
 DEFAULT_SHOW_TOOL_USES = False
 DEFAULT_SHOW_GIT_STATUS = True
 # Seconds a cached `git status` result is reused (shared across sessions).
@@ -150,6 +154,16 @@ DEFAULT_LABELS         = False
 # Context-state word (ported from Dumbometer, MIT). Opt-in: off by default so
 # the context line's byte output is unchanged unless explicitly enabled.
 DEFAULT_CONTEXT_STATE      = False
+DEFAULT_CONTEXT_BAR_MAX_WIDTH = 60
+# Threshold marker inside the wide context bar: a thin left-edge bar, so it is
+# not mistaken for a cell divider.
+GLYPH_CTX_MARKER = '\u258f'
+# Leading-edge cell of the wide context bar, 1/8 to 7/8 of a cell (U+258F..U+2589).
+# The 1/8 block is the marker's glyph: an edge is drawn in the band colour on the
+# track, a marker in the black or white text colour.
+GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
+# End of the wide context bar the amount text is drawn at: 'right' or 'left'.
+CONTEXT_AMOUNT_SIDE = 'right'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
@@ -235,22 +249,10 @@ PLAN_ONELINE_MIN_W = 12
 # column floors above. width - 4 - 3 >= PLAN_ONELINE_MIN_W +
 # SUBAGENT_ONELINE_MIN_W => width >= 7 + 12 + 26 = 45.
 NARROW_SIDE_BY_SIDE_MIN_WIDTH = PLAN_ONELINE_MIN_W + SUBAGENT_ONELINE_MIN_W + 7
-# Floor for the wide layout's three-segment tokens │ cost │ rate row. Below this
-# the row cannot hold both columns at full size plus the rate/spark leader, so
-# build_wide drops it for the compact context line instead of overflowing the
-# box. The exact, content-aware minimum is computed per-render by
-# Renderer.tokens_cost (its ``min_width`` return) — this constant is a flat
-# floor on top of that. Deliberately pinned to MEDIUM_WIDTH (the box width
-# where build_wide itself starts) rather than a higher magic number: the old
-# value of 85 opened an 80-84 band where the plugin row (gated only by
-# MEDIUM_WIDTH) had already appeared but the context/tokens row was still
-# degraded to the compact form — an inconsistent shed ladder. Aligning the
-# two floors means both upgrade together at the same box width.
-TOKENS_COST_MIN_WIDTH = MEDIUM_WIDTH
 # Cap, in columns, on each individually-distributed justify "extra" slot in
 # the wide top row (path/elapsed/5h/7d/cache breathing room — see
 # `build_wide`'s justify block). Below `Renderer.JUSTIFY_PAD_CAP=4`'s sibling
-# for the tokens/cost row, this is the same idea applied one level up: without
+# for the tokens cell, this is the same idea applied one level up: without
 # a cap, `total_slack` (which scales linearly with `width` once nothing is
 # being shed — proven unbounded above width~150 by direct comparison against
 # the pre-refactor renderer) turns into several UNCAPPED, individually-large
@@ -264,31 +266,18 @@ TOKENS_COST_MIN_WIDTH = MEDIUM_WIDTH
 # while the residual outer padding this constant permits (well under 6 cols
 # per side) stays below the width-gap audit's own gap-detection threshold.
 TOPROW_JUSTIFY_OUTER_CAP = 8
-# Floor for the wide layout's four-segment tokens │ lines │ cost │ rate row.
-# This constant gates ONLY the lines segment; TOKENS_COST_MIN_WIDTH must stay
-# at MEDIUM_WIDTH because bumping it would regress every terminal below 103
-# into the compact context line (losing the cost/rate row entirely, not just
-# the lines).
-LINES_SEGMENT_MIN_WIDTH = 103
-# Upper bound, in visible columns, on the "skills + plugins" content fed into
-# the tokens/cost row's trailing column (`tokens_cost`'s `trailing_content`).
-# That column shares the row with the tokens/lines/cost segments, so it never
-# gets anywhere near a full row's width -- pre-clipping to this fixed,
-# realistic-widest cap (rather than the box's own width-3) keeps
-# `tokens_cost`'s own include/shed gate satisfiable even at very wide boxes:
-# without a fixed cap, clipping to `width - 3` makes the trailing content's
-# measured width scale with the box itself, so the row's own min-width-with-
-# leader gate (tokens + cost + trailing + vseps <= box_width) could never be
-# satisfied for a long plugin/skill list at ANY width.
-PLUGINS_TRAILING_MAX_W = 300
+# Wide row 2 (cell order: layout.WIDE_ROW2_ORDER): the context bar is at most
+# `[layout].context_bar_max_width` cells and never under CONTEXT_BAR_MIN_W while
+# another cell is shown (1 pad + 6 amount + 1 space + 6 percentage + 1 pad). The
+# skills cell is clipped down to SKILLS_CELL_MIN_W (room for its label and a
+# full name) before it is dropped.
+CONTEXT_BAR_MIN_W = 15
+SKILLS_CELL_MIN_W = 18
 
-# Minimum trailing-column width `tokens_cost` requires before it will include
-# the "skills + plugins" column at all (few content cols + the ellipsis
-# glyph). The column is included once this minimum fits, then clipped to
-# whatever wider (or narrower) space is actually free -- gating on the full
-# measured `trailing_content` width instead would shed the whole column for
-# any list wider than the free space, rather than truncating it.
-PLUGINS_TRAILING_MIN_W = 8
+# Context-bar band colours: minimum WCAG contrast of a band against the unfilled
+# track, and minimum OKLab distance between neighbouring bands.
+BAND_TRACK_CONTRAST     = 1.5
+BAND_NEIGHBOUR_DISTANCE = 0.08
 
 # Minimum gap between the narrow tasks-header's left cluster (glyph + done/total)
 # and its right-anchored active-task timer. The timer is flush to the content
@@ -516,6 +505,13 @@ ASCII_GLYPHS: dict[str, str] = {
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
     BarChars.MID:       '>',
+    GLYPH_CTX_MARKER:   '|',
+    # Context-bar leading edge; 1/8 (the marker) and 4/8 (PILL_RIGHT) map to '|'.
+    '\u258e':            ':',
+    '\u258d':            ':',
+    '\u258b':            '#',
+    '\u258a':            '#',
+    '\u2589':            '#',
     # Box / structure.
     BOX_H:              '-',
     BOX_V:              '|',

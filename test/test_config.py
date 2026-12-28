@@ -56,7 +56,7 @@ def test_toml_overrides_default(tmp_path: Path) -> None:
 def test_default_when_nothing_set(tmp_path: Path) -> None:
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.max_width == 140
-    assert cfg.full_width is False
+    assert cfg.full_width is True
     assert cfg.soft_limit == 150_000
     assert cfg.token_window == 60.0
     assert cfg.theme == 'claude-dark'
@@ -189,7 +189,7 @@ def test_invalid_env_value_records_no_error(tmp_path: Path) -> None:
 def test_toml_full_width_must_be_real_bool(tmp_path: Path) -> None:
     (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = "yes"\n')
     cfg = config.Config.load(env={}, config_dir=tmp_path)
-    assert cfg.full_width is False
+    assert cfg.full_width is True
     assert 'full_width' in cfg.errors
 
 
@@ -214,10 +214,17 @@ def test_env_full_width_falsy_values(tmp_path: Path) -> None:
 
 def test_env_full_width_invalid_falls_through_to_default(tmp_path: Path) -> None:
     cfg = config.Config.load(env={'YAS_FULL_WIDTH': 'yes'}, config_dir=tmp_path)
-    assert cfg.full_width is False  # invalid env value → default
+    assert cfg.full_width is True  # invalid env value → default
 
 
 @requires_tomllib
+@requires_tomllib
+def test_toml_full_width_false(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = false\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.full_width is False
+
+
 def test_env_full_width_zero_overrides_toml_true(tmp_path: Path) -> None:
     (tmp_path / 'yas.toml').write_text('[layout]\nfull_width = true\n')
     cfg = config.Config.load(env={'YAS_FULL_WIDTH': '0'}, config_dir=tmp_path)
@@ -1158,3 +1165,46 @@ def test_agents_finished_display_seconds_bad_value_falls_back(tmp_path: Path, ba
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.agents.finished_display_seconds == 30
     assert 'agents.finished_display_seconds' in cfg.errors
+
+
+# show_cost
+
+@pytest.mark.parametrize('raw,expected', [('"auto"', 'auto'), ('true', True), ('false', False)])
+def test_toml_show_cost_values(tmp_path: Path, raw: str, expected: object) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[layout]\nshow_cost = {raw}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.show_cost == expected
+    assert 'show_cost' not in cfg.errors
+
+
+@pytest.mark.parametrize('raw,expected', [('auto', 'auto'), ('1', True), ('true', True), ('0', False), ('false', False)])
+def test_env_show_cost_values_beat_toml(tmp_path: Path, raw: str, expected: object) -> None:
+    other = 'false' if expected is not False else 'true'
+    (tmp_path / 'yas.toml').write_text(f'[layout]\nshow_cost = {other}\n')
+    cfg = config.Config.load(env={'YAS_SHOW_COST': raw}, config_dir=tmp_path)
+    assert cfg.show_cost == expected
+
+
+def test_show_cost_defaults_to_auto(tmp_path: Path) -> None:
+    assert config.Config.load(env={}, config_dir=tmp_path).show_cost == 'auto'
+
+
+def test_toml_show_cost_invalid_falls_back_to_auto(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[layout]\nshow_cost = "banana"\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.show_cost == 'auto'
+    assert 'show_cost' in cfg.errors
+
+
+@pytest.mark.parametrize('env, toml, expected, rejected', [
+    ({}, '', 60, False),
+    ({}, 'context_bar_max_width = 90', 90, False),
+    ({'YAS_CONTEXT_BAR_MAX_WIDTH': '30'}, 'context_bar_max_width = 90', 30, False),
+    ({}, 'context_bar_max_width = 3', 3, False),
+    ({}, 'context_bar_max_width = 0', 60, True),
+])
+def test_context_bar_max_width(tmp_path: Path, env: dict[str, str], toml: str, expected: int, rejected: bool) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[layout]\n{toml}\n')
+    cfg = config.Config.load(env=env, config_dir=tmp_path)
+    assert cfg.context_bar_max_width == expected
+    assert ('context_bar_max_width' in cfg.errors) == rejected

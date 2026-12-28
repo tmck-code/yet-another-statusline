@@ -44,7 +44,11 @@ from yas.constants import (
     CLR_WHITE_BRT,
     CLR_YELLOW,
     CLR_YELLOW_BRT,
+    DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_SOFT_LIMIT,
+    CONTEXT_AMOUNT_SIDE,
+    GLYPH_CTX_EIGHTHS,
+    GLYPH_CTX_MARKER,
     ACTIVITY_TEXT_CAP,
     BOX_H_DASH2,
     ELLIPSIS,
@@ -61,7 +65,6 @@ from yas.constants import (
     GLYPH_IN,
     GLYPH_LINES_READ,
     GLYPH_LINES_CHANGED,
-    LINES_SEGMENT_MIN_WIDTH,
     GLYPH_MODEL_LIGHT,
     GLYPH_PLUGINS,
     GLYPH_RENAMED,
@@ -95,7 +98,6 @@ from yas.constants import (
     ICON_TOK_RATE,
     PILL_LEFT,
     PILL_RIGHT,
-    PLUGINS_TRAILING_MIN_W,
     SEVEN_DAY_MINUTES,
     SEVEN_DAY_WARMUP_MINUTES,
     STRIKE,
@@ -108,6 +110,10 @@ from yas.constants import (
     WF_PHASE_GAP,
 )
 from yas.render.gradient import (
+    ansi_rgb,
+    band_rgbs,
+    mix_rgb,
+    text_rgb_on,
     GradientEngine,
     model_display,
     model_form_short,
@@ -119,8 +125,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
-from yas.compact_window import auto_compact_window
-from yas.context_state import context_state
+from yas.context_state import context_state_index
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
@@ -131,7 +136,7 @@ from yas.info.workflows import RunningWorkflow
 from yas.info.tasks import TaskList
 from yas.info.shell_commands import AgentUsage
 from yas.config import ResourceUsageConfig
-from yas.render.text import _middle_ellipsis, _visible_width, clip_visible, fmt_tok, fmt_tok_fixed, strike
+from yas.render.text import _middle_ellipsis, _visible_width, fmt_tok, fmt_tok_fixed, strike
 from yas.tokens import TokenRate
 
 if TYPE_CHECKING:
@@ -561,8 +566,8 @@ class Renderer:
     def border_separator(self, width: int, ups: tuple[int, ...] = (), downs: tuple[int, ...] = (), fill: float = 1.0, labels: tuple[tuple[str, int], ...] = ()) -> str:
         return self.border.border_separator(width, ups, downs, fill, labels)
 
-    def border_separator_dim(self, width: int, downs: tuple[int, ...] = (), ups: tuple[int, ...] = (), fill: float = 1.0, pill: Pill | None = None, pill_edge: str = 'bottom', labels: tuple[tuple[str, int], ...] = ()) -> str:
-        return self.border.border_separator_dim(width, downs, ups, fill, pill, pill_edge, labels)
+    def border_separator_dim(self, width: int, downs: tuple[int, ...] = (), ups: tuple[int, ...] = (), fill: float = 1.0, pill: Pill | None = None, pill_edge: str = 'bottom', labels: tuple[tuple[str, int], ...] = (), label_spans: tuple[tuple[int, int], ...] = ()) -> str:
+        return self.border.border_separator_dim(width, downs, ups, fill, pill, pill_edge, labels, label_spans)
 
     def border_line(self, content: str, width: int, fill: float = 1.0, bg_lead: str = '', bg_trail: str = '', pill_flush: bool = False, right_pill: str = '') -> str:
         return self.border.border_line(content, width, fill, bg_lead, bg_trail, pill_flush, right_pill)
@@ -715,6 +720,14 @@ class Renderer:
         colour = self.fill_colour(elapsed_pct)
         glyph_part = f'{GLYPH_CACHE}  ' if show_icons else ''
         text   = f'{glyph_part}{colour}-{dur}{RESET}'
+        return text, _visible_width(text)
+
+    def cost_section(self, sess_cost: float, day_cost: float, show_day_stats: bool = True, show_icons: bool = True) -> tuple[str, int]:
+        'Top-row cost cell: session cost, plus day cost when day stats are on.'
+        cost_icon = f'{self.safe}{ICON_COST}{self.R}  ' if show_icons else ''
+        text = f'{cost_icon}{self.COST}${sess_cost:,.2f}{self.R}'
+        if show_day_stats:
+            text += f'{self.LABEL} / {self.R}{self.day_cost_colour(day_cost)}${day_cost:,.2f}{self.R}'
         return text, _visible_width(text)
 
     def risk_zone_color(self, tokens: int) -> str:
@@ -1360,7 +1373,7 @@ class Renderer:
             else:
                 lines_w = 0
                 read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, fixed=True)
-            # No icons here (unlike the session-level tokens/cost row's
+            # No icons here (unlike the session-level loc cell's
             # GLYPH_LINES_READ/GLYPH_LINES_CHANGED pair) — a tight
             # '<read> /<written>' ratio notation instead, since this field
             # repeats once per cohort row and the icons added noise without
@@ -1962,330 +1975,55 @@ class Renderer:
     # after every cap is met still feeds the rate/sparkline leader (as before).
     JUSTIFY_PAD_CAP = 4
 
-    def tokens_cost(self, sess_in: int, sess_cache: int, sess_out: int, day_in: int, day_cache: int, day_out: int, sess_cost: float, day_cost: float, trailing_content: str = '', session_id: str = '', box_width: int = 80, fill: float = 1.0, show_day_stats: bool = True, justify: bool = False, lines: tuple[int, int] | None = None, show_icons: bool = True) -> tuple[list[str], tuple[int, ...], int, int, bool]:
-        """One content line: tokens │ [lines │] cost │ [trailing_content].
+    def tokens_cell(self, sess_in: int, sess_cache: int, sess_out: int, day_in: int, day_cache: int, day_out: int, session_id: str = '', show_day_stats: bool = True, show_icons: bool = True) -> tuple[str, str, str]:
+        '''The tokens cell as its (input, cache, output) groups; the caller joins them with spaces.
 
-        Invariants:
-
-        - ``show_day_stats`` merges session/day per field as ``session/day``
-          with a paired cache parenthetical; off, the row is session-only.
-        - ``justify`` (with day stats on) spends genuine slack as padding
-          *inside* the tokens/cost sections (capped at ``JUSTIFY_PAD_CAP``),
-          never touching ``min_width`` — at the tight floor the row is
-          byte-identical to ``justify`` off.
-        - The tokens/cost/lines columns are sized to their *measured* content
-          (via ``_visible_width``, never ``len()``), so their ``│`` dividers
-          always land on the rendered divider column.
-        - ``lines`` (a session-total ``(read, changed)`` pair) is included as
-          a third segment only when ``box_width >= max(min_width_with_lines,
-          LINES_SEGMENT_MIN_WIDTH)``; otherwise shed whole.
-        - ``trailing_content`` (e.g. "skills + plugins") is included as a
-          fourth segment once the box clears a small minimum
-          (``PLUGINS_TRAILING_MIN_W``) — blank-padded when empty, clipped
-          with an ellipsis when it doesn't fully fit the free width, shed
-          whole only when even the minimum doesn't fit.
-        - Shed ladder (highest-retained first, once the richest built form
-          overflows ``box_width``): tokens sess/day (never shed) ← loc r/w ←
-          cost ← trailing content. Each rung drops exactly one segment;
-          ``vsep_cols`` shrinks by one column per rung dropped.
-
-        Returns ``([line], vsep_cols, 0, min_width, has_lines)`` — the dead
-        mark_col (=0) is a leftover 5-tuple slot; ``min_width`` is the floor
-        of the never-shed tokens-sess/day-alone form; ``has_lines`` reports
-        whether the loc r/w segment survived into the returned ``line``, for
-        the caller's label anchoring (see the hazard note in ``layout.py``
-        where it's consumed).
-        """
-        day_clr = self.day_cost_colour(day_cost)
+        ``show_day_stats`` merges session/day per field as ``session/day`` with a
+        paired cache parenthetical; off, the groups are session-only.
+        '''
         in_active, out_active = TokenRate.recently_active(session_id)
+        in_icon = out_icon = ''
         if show_icons:
             in_icon  = f'{ARROW_IN_ACTIVE} '  if in_active  else f'{ARROW_IN_IDLE} '   # both 2 cols
             out_icon = f'{ARROW_OUT_ACTIVE} ' if out_active else f'{ARROW_OUT_IDLE} '  # both 2 cols
-        else:
-            # show_icons=False: number-only, no arrow glyph. The row's left
-            # margin is reserved by `sess_in`'s own rjust (below) instead of
-            # an icon-shaped space -- mirrors context_line, which has no
-            # icon-reservation either and relies solely on its rjust'd
-            # number for the margin. Reserving *both* here would double up
-            # and misalign the two rows again.
-            in_icon = out_icon = ''
-
-        # Inter-group gaps in the tokens column and the cost/leader edge pads.
-        # They start at their minimums (gaps 1 space, edge pads 0) so the
-        # measured widths and ``min_width`` below are the tight floor; ``justify``
-        # widens them from genuine slack only (see the pad block after min_width).
-        gap1 = gap2 = ' '   # ↓in/day | (cache) | ↑out/day inter-group gaps
-        cost_lpad = cost_rpad = ''
 
         if show_day_stats:
-            # Merged session/day per field; variable width, no fixed rjust (D2)
-            # -- except the row's LEADING number (`sess_in`), which is
-            # right-justified to `IN_W` (the same fixed width the
-            # session-only rung below uses) so it shares a stable right
-            # edge with row 2's context-fill number (also rjust'd, in
-            # `context_line`) and has headroom to grow (e.g. 25.9K ->
-            # 123.0K) without shifting every column after it or ending up
-            # flush against the row's left border.
-            cache = (f'{self.TOK_DIM}({fmt_tok(sess_cache)}{self.R}'
-                     f'{self.TOK_DAY_DIM}/{fmt_tok(day_cache)}{self.R}'
-                     f'{self.TOK_DIM}){self.R}')
+            # `sess_in` is the cell's leading number: rjust'd to IN_W so it has
+            # room to grow without shifting every column after it.
+            return (
+                f'{self.LABEL}{self.BOLDY}{in_icon}{self.R}'
+                f'{self.TOK}{fmt_tok(sess_in).rjust(self.IN_W)}{self.R}{self.TOK_DAY_DIM}/{fmt_tok(day_in)}{self.R}',
+                f'{self.TOK_DIM}({fmt_tok(sess_cache)}{self.R}'
+                f'{self.TOK_DAY_DIM}/{fmt_tok(day_cache)}{self.R}'
+                f'{self.TOK_DIM}){self.R}',
+                f'{self.LABEL}{self.BOLDY}{out_icon}{self.R}'
+                f'{self.TOK}{fmt_tok(sess_out)}{self.R}{self.TOK_DAY_DIM}/{fmt_tok(day_out)}{self.R}',
+            )
+        return (
+            f'{self.LABEL}{self.BOLDY}{in_icon}{self.R}{self.TOK}{fmt_tok(sess_in).rjust(self.IN_W)}{self.R}',
+            f'{self.TOK_DIM}({fmt_tok(sess_cache).rjust(self.CACHE_W)}){self.R}',
+            f'{self.LABEL}{self.BOLDY}{out_icon}{self.R}{self.TOK}{fmt_tok(sess_out).rjust(self.OUT_W)}{self.R}',
+        )
 
-            def build_tokens() -> str:
-                return (
-                    f'{self.LABEL}{self.BOLDY}{in_icon}{self.R}'
-                    f'{self.TOK}{fmt_tok(sess_in).rjust(self.IN_W)}{self.R}{self.TOK_DAY_DIM}/{fmt_tok(day_in)}{self.R}{gap1}'
-                    f'{cache}'
-                    f'{self.LABEL}{gap2}{self.BOLDY}{out_icon}{self.R}'
-                    f'{self.TOK}{fmt_tok(sess_out)}{self.R}{self.TOK_DAY_DIM}/{fmt_tok(day_out)}{self.R}'
-                )
+    def lines_cell(self, read: int, changed: int, show_icons: bool = True) -> str:
+        '''The lines-of-code cell: session-total lines read and changed.
 
-            def build_cost() -> str:
-                cost_icon = f'{self.safe}{ICON_COST}{self.R}  ' if show_icons else ''
-                return (f'{cost_lpad}{cost_icon}{self.COST}${sess_cost:,.2f}{self.R}'
-                        f'{self.LABEL} / {self.R}{day_clr}${day_cost:,.2f}{self.R}{cost_rpad}')
-
-            tokens_col = build_tokens()
-            cost_col   = build_cost()
-        else:
-            # Session-only: original per-field justification (D2).
-            sess_in_s    = fmt_tok(sess_in).rjust(self.IN_W)
-            sess_cache_s = fmt_tok(sess_cache).rjust(self.CACHE_W)
-            sess_out_s   = fmt_tok(sess_out).rjust(self.OUT_W)
-            tokens_col = (f'{self.LABEL}{self.BOLDY}{in_icon}{self.R}{self.TOK}{sess_in_s}{self.R} '
-                          f'{self.TOK_DIM}({sess_cache_s}){self.R}{self.LABEL} '
-                          f'{self.BOLDY}{out_icon}{self.R}{self.TOK}{sess_out_s}{self.R}')
-            cost_icon = f'{self.safe}{ICON_COST}{self.R}  ' if show_icons else ''
-            cost_col = f'{cost_icon}{self.COST}${sess_cost:,.2f}{self.R}'
-
-        def build_lines() -> str:
-            # With icons on, mirrors the tokens column's own glyph-pair
-            # convention (icon, bold value, a plain double-space gap before
-            # the next glyph pair) since the two read/write glyphs already
-            # separate the counters visually. With icons off there is no
-            # glyph to do that separating, so a `/` divider takes its place
-            # (the border's `r/w` label centres on this same `/` — see
-            # `layout.py`'s tok_labels build).
-            # ``build_lines`` is only ever invoked where ``lines is not None``
-            # (guarded by the caller), but mypy can't narrow a captured
-            # outer-scope variable across a closure boundary — assert it here
-            # so the tuple-unpack below type-checks honestly.
-            assert lines is not None
-            read, changed = lines
-            # width=0: this is a single, non-cohort row (no cross-row
-            # alignment needed) — see fmt_lines_pair for why the subagent
-            # tree row can't reuse this width policy wholesale.
-            read_s, changed_s = fmt_lines_pair(read, changed)
-            if show_icons:
-                read_icon    = f'{self.LABEL}{GLYPH_LINES_READ}  {self.R}'
-                changed_icon = f'{self.LABEL}  {GLYPH_LINES_CHANGED}  {self.R}'
-            else:
-                read_icon, changed_icon = '', f' {self.LABEL}/{self.R} '
-            return (f'{read_icon}{self.TOK}{read_s}{self.R}'
-                    f'{changed_icon}{self.TOK}{changed_s}{self.R}')
-
-        vsep_w          = 4
-        vsep_trailing_w = 4
-        vsep_lines_w    = 4
-
-        content_w = box_width - 3
-        inner     = content_w - vsep_w  # tokens + cost budget (lines/trailing subtracted below when included)
-
-        # Section widths track the *measured* content so each column hugs its
-        # content and the two │ dividers sit directly after it (only the vsep's
-        # built-in 2-space lead remains as the gap). There is no inflated floor:
-        # the budget IS the measured width. Measure with _visible_width (the
-        # strings carry ANSI; never len()). The honest floor further down
-        # (``w_middle = max(w_middle, tokens_w)`` etc.) still guarantees pad>=0,
-        # so col1/col2 always land on the rendered │ and never detach from their
-        # ┬/┴ elbows above/below. The intrinsic minimum box width this needs is
-        # returned to the caller (see ``min_width`` below) so the builder can fall
-        # back to a compact form rather than overflow the box.
-        tokens_w = _visible_width(tokens_col)
-        cost_w   = _visible_width(cost_col)
-        # Unpadded (pre-justify) tokens width -- this is the row's true floor:
-        # tokens sess/day is the protected survivor of the shed ladder below,
-        # so `min_width` is derived from THIS, not from the richest form.
-        tokens_base_w = tokens_w
-
-        # The trailing column is content-measured, but only needs to CLEAR
-        # PLUGINS_TRAILING_MIN_W to be included (see include_trailing below) --
-        # once included it fills whatever width is actually free, so it is
-        # shed entirely only when even that minimum doesn't fit.
-        trailing_w = _visible_width(trailing_content)
-
-        # The smallest box that holds both columns at their measured size plus
-        # the tokens│cost vsep. Derived from the measured content, so it tracks
-        # token/cost magnitude rather than being hardcoded.
-        min_width = tokens_w + cost_w + vsep_w + 3
-
-        # The lines segment's own measured width and the with-segment floor.
-        # Included only when the box clears both this floor and the fixed
-        # LINES_SEGMENT_MIN_WIDTH — never at a width where it would overflow,
-        # so ``tokens_fits`` in build_wide (gated on the WITHOUT-segment
-        # min_width, below) is unaffected either way.
-        lines_w = _visible_width(build_lines()) if lines is not None else 0
-        min_width_with_lines = min_width + lines_w + vsep_lines_w
-        include_lines = lines is not None and box_width >= max(min_width_with_lines, LINES_SEGMENT_MIN_WIDTH)
-        if include_lines:
-            inner -= vsep_lines_w  # the lines segment's own vsep
-
-        # The trailing segment's own gate: included once the box clears the
-        # SMALLER of the segment's own measured width and PLUGINS_TRAILING_MIN_W
-        # -- gating on the full measured `trailing_w` here would shed the
-        # whole column for any list wider than the free space instead of
-        # truncating it (the in-column ellipsis clip below does the actual
-        # fit-to-width work once this gate says there's room to try). Not
-        # gated on `trailing_content` being non-empty either: the "skills +
-        # plugins" section is always shown, blank-padded when there is
-        # nothing to display, so its border (divider + ┬/┴ elbows + label)
-        # never disappears just because no skills/plugins are loaded.
-        min_width_with_trailing = min_width + min(trailing_w, PLUGINS_TRAILING_MIN_W) + vsep_trailing_w
-        include_trailing = box_width >= min_width_with_trailing
-        if include_trailing:
-            inner -= vsep_trailing_w  # the trailing segment's own vsep
-
-        # Justify breathing room: spend genuine slack as padding *inside* the
-        # sections. ``free`` is the room beyond the tight minimum (min-gap
-        # content only -- the trailing segment never competes for this slack,
-        # see the NOTE below). We never touch ``min_width``, so at the floor
-        # ``free`` is 0, the gaps stay at 1, and the row is byte-for-byte the
-        # justify-off layout. Slots fill toward their caps via an even
-        # round-robin.
-        # NOTE: neither the lines segment nor the trailing segment gets a slot
-        # here — both are content-measured only (see w_lines/trailing_avail_w below),
-        # same as tokens_col/cost_col before padding. This is deliberate, not
-        # an oversight: giving them justify breathing room would make their
-        # width (and therefore the divider columns) depend on `justify`, which
-        # no other content-measured segment in this row does.
-        cap = self.JUSTIFY_PAD_CAP
-        if justify and show_day_stats:
-            free = max(0, inner - tokens_w - cost_w)
-            # (slot extra above its 1-space/0-space minimum, per-slot cap).
-            #  gap1, gap2 sit at 1 already → extra cap is cap-1; the edge pads
-            #  sit at 0 → extra cap is the full cap.
-            slots = [cap - 1, cap - 1, cap, cap]  # gap1, gap2, cost_l, cost_r
-            give  = [0, 0, 0, 0]
-            budget = min(free, sum(slots))
-            while budget > 0 and any(give[i] < slots[i] for i in range(len(slots))):
-                for i in range(len(slots)):
-                    if budget <= 0:
-                        break
-                    if give[i] < slots[i]:
-                        give[i] += 1
-                        budget  -= 1
-            gap1 = ' ' * (1 + give[0])
-            gap2 = ' ' * (1 + give[1])
-            cost_lpad = ' ' * give[2]
-            cost_rpad = ' ' * give[3]
-            # Rebuild the padded strings and grow the measured widths by the
-            # injected pad so the budget split and col1/col2 follow the new
-            # divider positions exactly. min_width above stays on the unpadded
-            # floor.
-            tokens_col = build_tokens()
-            cost_col   = build_cost()
-            tokens_w  += give[0] + give[1]
-            cost_w    += give[2] + give[3]
-
-        # Budgets track the (possibly padded) measured widths, so the column
-        # sizing and col1/col2 always land on the rendered │.
-        TOKENS_BUDGET = tokens_w
-        COST_BUDGET   = cost_w
-
-        if TOKENS_BUDGET + COST_BUDGET <= inner:
-            w_middle, w_end = TOKENS_BUDGET, COST_BUDGET
-        else:
-            # Over budget: give each column at least its measured content, then
-            # share any slack proportionally. Clamping at content (not the inflated
-            # proportional share) keeps the cell sum from spilling past col1/col2.
-            w_middle = max(tokens_w, inner * TOKENS_BUDGET // (TOKENS_BUDGET + COST_BUDGET))
-            w_end    = max(cost_w, inner - w_middle)
-
-        # Honest floor: never allocate a cell narrower than its own content. This
-        # keeps the trailing pad >= 0 so the │ lands exactly at col1/col2.
-        w_middle = max(w_middle, tokens_w)
-        w_end    = max(w_end, cost_w)
-
-        # The lines segment (when included) is content-measured only, floored
-        # at its own rendered width — same "honest floor" pattern as
-        # w_middle/w_end above, but it never competes for slack: it always
-        # gets exactly its measured width.
-        w_lines = lines_w if include_lines else 0
-
-        # Left-justify each column to its (content-floored) width. The trailing pad
-        # lands the │ at the divider column col1/col2 regardless of content.
-        tokens_col += ' ' * max(0, w_middle - tokens_w)
-        cost_col   += ' ' * max(0, w_end   - cost_w)
-
-        col1 = w_middle + 5                                          # 1-indexed position of the tokens│ vsep
-        if include_lines:
-            col2 = col1 + vsep_w + w_lines                           # 1-indexed position of the lines│ vsep
-            trailing_col = col2 + vsep_lines_w + w_end                # 1-indexed position of the trailing │
-        else:
-            trailing_col = w_middle + vsep_w + w_end + 5              # 1-indexed position of the trailing │ (today's shape)
-        vsep = self.vsep_block(col1, box_width, fill=fill, leader=True)
-        if include_lines:
-            lines_col  = build_lines()
-            vsep_lines = self.vsep_block(col2, box_width, fill=fill, leader=True)
-
-        if include_trailing:
-            vsep_trailing = self.vsep_block(trailing_col, box_width, fill=fill, leader=True)
-            # The actual free width for this column, independent of `trailing_w`
-            # -- it fills this whether the content is narrower (blank-padded),
-            # wider (clipped with an ellipsis), or empty (blank).
-            trailing_avail_w = max(0, inner - w_middle - w_lines - w_end)
-            if trailing_w <= trailing_avail_w:
-                trailing = trailing_content + ' ' * (trailing_avail_w - trailing_w)
-            elif trailing_avail_w > 0:
-                trailing = clip_visible(trailing_content, trailing_avail_w)
-            else:
-                trailing = ''
-
-        vsep_cols: tuple[int, ...]
-        if include_trailing:
-            if include_lines:
-                line = f'{tokens_col}{vsep}{lines_col}{vsep_lines}{cost_col}{vsep_trailing}{trailing}'
-                vsep_cols = (col1, col2, trailing_col)
-            else:
-                line = f'{tokens_col}{vsep}{cost_col}{vsep_trailing}{trailing}'
-                vsep_cols = (col1, trailing_col)
-        elif include_lines:
-            line = f'{tokens_col}{vsep}{lines_col}{vsep_lines}{cost_col}'
-            vsep_cols = (col1, col2)
-        else:
-            line = f'{tokens_col}{vsep}{cost_col}'
-            vsep_cols = (col1,)
-
-        # Shed ladder rungs (see the docstring's Invariants for the ordering).
-        # `has_lines_final` is set explicitly per rung actually used, rather
-        # than assumed from `include_lines`, so it always names the segment
-        # in the returned `line` -- see layout.py's tok_labels build for why
-        # the caller can't safely re-derive this by sniffing rendered content.
-        content_w = box_width - 3
-        has_lines_final = include_lines
-        if _visible_width(line) > content_w:
-            if include_lines:
-                rung_b = f'{tokens_col}{vsep}{lines_col}{vsep_lines}{cost_col}'
-                rung_b_cols: tuple[int, ...] = (col1, col2)
-            else:
-                rung_b = f'{tokens_col}{vsep}{cost_col}'
-                rung_b_cols = (col1,)
-            if _visible_width(rung_b) <= content_w:
-                line, vsep_cols, has_lines_final = rung_b, rung_b_cols, include_lines
-            elif include_lines and _visible_width(f'{tokens_col}{vsep}{lines_col}') <= content_w:
-                line, vsep_cols, has_lines_final = f'{tokens_col}{vsep}{lines_col}', (col1,), True
-            else:
-                line, vsep_cols, has_lines_final = tokens_col, (), False
-
-        min_width = tokens_base_w + 3
-
-        return [line], vsep_cols, 0, min_width, has_lines_final
+        With icons off there is no glyph to separate the two counters, so a `/`
+        takes its place (the border's `r/w` label centres on it).
+        '''
+        # fmt_lines_pair's default width=0: a single row, no cohort alignment.
+        read_s, changed_s = fmt_lines_pair(read, changed)
+        read_icon, changed_icon = '', f' {self.LABEL}/{self.R} '
+        if show_icons:
+            read_icon    = f'{self.LABEL}{GLYPH_LINES_READ}  {self.R}'
+            changed_icon = f'{self.LABEL}  {GLYPH_LINES_CHANGED}  {self.R}'
+        return (f'{read_icon}{self.TOK}{read_s}{self.R}'
+                f'{changed_icon}{self.TOK}{changed_s}{self.R}')
 
     def tokens_over_time(self, tok_rate: int, session_id: str, box_width: int, fill: float = 1.0, show_icons: bool = True) -> str:
         """Full-width content line: rate label + live sparkline leader.
 
-        Formerly the trailing segment of ``tokens_cost`` ("tokens over time");
-        now its own standalone row so ``tokens_cost``'s trailing column is free
-        for other content (e.g. "skills + plugins"). ``session_id`` empty (no
+        ``session_id`` empty (no
         history available) renders a blank span instead of a sparkline.
         """
         rate_icon    = f'{self.TOK_ICON}{ICON_TOK_RATE}  ' if show_icons else ''
@@ -2372,95 +2110,140 @@ class Renderer:
             parts.append(f'{self.BAR_EMPTY}{BarChars.EMPTY * (empty - n)}')
         return ''.join(parts)
 
-    # Minimum bar cells that must survive after the optional context-state word
-    # is added; below this the word sheds so the bar stays legible.
-    _CTX_WORD_MIN_BAR = 8
+    def context_bar_colors(self, n: int) -> tuple[list[tuple[int, int, int]], tuple[int, int, int]]:
+        """Cell backgrounds of the wide context bar: `n` band colours and the track.
 
-    def _ctx_state_word(
-        self,
-        pct_soft: float,
-        available: int,
-        prefix_w: int,
-        badge_w: int,
-        color: str,
-        state_labels: Sequence[str] | None,
-        state_thresholds: Sequence[int],
-    ) -> tuple[str, int]:
-        """Build the optional context-state word segment (ported from Dumbometer).
-
-        Returns ``(segment, visible_width)``. The label (Smart..Dumb) is padded
-        to the widest configured label for a jitter-free left edge, tinted with
-        the bar's threshold ``color``, and followed by one space. Returns
-        ``('', 0)`` when disabled or when rendering it would leave fewer than
-        ``_CTX_WORD_MIN_BAR`` cells for the bar (shed-first behaviour).
+        Bands run along the theme's safe -> warn -> alert colours, adjusted in
+        lightness by `band_rgbs`. The track is `BAR_EMPTY`, lifted a little on
+        a dark theme so it stays visible there.
         """
-        if not state_labels:
-            return '', 0
-        label = context_state(pct_soft, state_labels, state_thresholds)
-        label = label.ljust(max(len(s) for s in state_labels))
-        word_w = len(label) + 1  # trailing space
-        if available - prefix_w - word_w - 3 - badge_w < self._CTX_WORD_MIN_BAR:
-            return '', 0
-        return f'{color}{label}{self.R} ', word_w
+        stops = [ansi_rgb(esc) for esc in (self.safe, self.warn, self.alert)]
+        track = ansi_rgb(self.BAR_EMPTY)
+        lum   = (track[0] * 299 + track[1] * 587 + track[2] * 114) // 1000
+        if lum < BG_LUM_THRESHOLD:
+            track = mix_rgb(track, (255, 255, 255), 0.10)
+        return band_rgbs(stops, track, n), track
+
+    def _context_cells(
+        self,
+        used:             int,
+        pct_soft:         float,
+        bar_w:            int,
+        scale:            int,
+        soft_limit:       int,
+        state_labels:     Sequence[str] | None,
+        state_thresholds: Sequence[int],
+    ) -> str:
+        """The wide context bar: exactly `bar_w` cells with the text drawn on them.
+
+        The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
+        markers or word). Markers sit at the threshold percentages of
+        `soft_limit`. The amount text is at the `CONTEXT_AMOUNT_SIDE` end. No
+        marker or word is drawn in the amount or in the one blank beside it.
+
+        The fill is measured in eighths of a cell and the leading-edge cell is a
+        partial block. A cell holding text or a marker cannot be partial: it is
+        filled from half a cell up (the first cell: from any usage).
+        """
+        if bar_w <= 0:
+            return ''
+        right  = CONTEXT_AMOUNT_SIDE == 'right'
+        chars  = [' '] * bar_w
+        amount = fmt_tok(used) if right else f' {fmt_tok(used):>6}'
+        fill   = 0  # eighths of a cell
+        marks: list[int] = []
+        if scale > 0:
+            pct    = f'({used / scale * 100:.0f}%)'
+            amount = f'{amount} {pct}' if right else f'{amount} {pct:<6}'.rstrip()
+            if used >= scale:
+                fill = bar_w * 8
+            elif used > 0:
+                fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
+            if soft_limit > 0:
+                marks = [t * soft_limit * bar_w // (100 * scale) for t in state_thresholds]
+        # [lo, hi) is where markers and the word may go; `start` is the amount's.
+        if right:
+            start = max(0, bar_w - len(amount) - 1)
+            lo, hi = 0, start - 1
+        else:
+            start = 0
+            lo, hi = len(amount) + 1, bar_w
+        marked = {at for at in marks if lo <= at < hi}
+        for at in marked:
+            chars[at] = GLYPH_CTX_MARKER
+
+        text: set[int] = set()  # cells holding the word or the amount
+        if state_labels and scale > 0 and soft_limit > 0:
+            idx    = min(context_state_index(pct_soft, state_thresholds), len(state_labels) - 1)
+            word   = state_labels[idx]
+            word_w = _visible_width(word)
+            first  = max(lo, 1) if right else lo  # one blank before the word
+            at     = max(marks[idx - 1] if idx else 0, first)
+            at     = min(at, hi - word_w)
+            if at >= first:
+                text.update(range(at, at + word_w))
+                for ch in word:
+                    ch_w = _visible_width(ch)
+                    if not ch_w:
+                        chars[at - 1] += ch
+                        continue
+                    chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
+                    at += ch_w
+
+        span = range(start + len(amount) - len(amount.lstrip()), min(start + len(amount), bar_w))
+        text.update(span)
+        for i in span:
+            chars[i] = amount[i - start]
+
+        bands, track = self.context_bar_colors(len(state_thresholds) + 1)
+        parts: list[str] = []
+        last = ''
+        for i, ch in enumerate(chars):
+            if not ch:  # second column of a wide character
+                continue
+            eighths = min(max(fill - i * 8, 0), 8)
+            if 0 < eighths < 8 and (i in text or i in marked):
+                eighths = 8 if eighths >= 4 or i == 0 else 0
+            band = bands[sum(at <= i for at in marks)]
+            bg   = band if eighths == 8 else track
+            if 0 < eighths < 8:
+                ch, fg = GLYPH_CTX_EIGHTHS[eighths - 1], band
+            else:
+                fg = text_rgb_on(bg)
+            style = f'\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m'
+            if style != last:
+                parts.append(style)
+                last = style
+            parts.append(ch)
+        return f'{"".join(parts)}{self.R}'
 
     def context_line(
         self,
-        ctx: ContextWindow,
-        available: int = 76,
-        soft_limit: int = DEFAULT_SOFT_LIMIT,
-        exceeds_200k: bool = False,
-        state_labels: Sequence[str] | None = None,
-        state_thresholds: Sequence[int] = (),
-        show_icons: bool = True,
-        model_id: str = '',
+        ctx:              ContextWindow,
+        bar_w:            int,
+        scale:            int,
+        soft_limit:       int = DEFAULT_SOFT_LIMIT,
+        exceeds_200k:     bool = False,
+        state_labels:     Sequence[str] | None = None,
+        state_thresholds: Sequence[int] = DEFAULT_CONTEXT_THRESHOLDS,
+        show_icons:       bool = True,
     ) -> str:
+        """Wide context cell: `!200K` badge and icon, then a `bar_w`-cell bar.
+
+        `scale` is the token count at the bar's right end (the auto-compact
+        window). `state_labels` adds the current state's word; the threshold
+        markers are drawn either way.
+        """
         fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
-        total_tokens         = _ctx_used_tokens(ctx)
+        used                 = _ctx_used_tokens(ctx)
 
-        badge   = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
-        badge_w = 6 if exceeds_200k else 0
-
+        badge = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
+        clr   = self.risk_zone_color(used)
         if fill_ratio >= 1.0:
-            a = BOLD + self.risk_zone_color(total_tokens)
-            # Right-justify the visible text into fixed-width fields (applied to
-            # the plain string before ANSI wrapping, since a colour-coded string
-            # cannot be rjust-ed) so the token/window/soft columns hold a stable
-            # right edge regardless of magnitude — `194.0K (97%) 100%` lines up
-            # under `30.0K (3%) 20%` from the normal branch below.
-            secondary = ''
-            window = auto_compact_window(ctx.context_window_size, model_id)
-            if window > 0:
-                pct_model = total_tokens / window * 100
-                secondary = f' {a}{f"({pct_model:.0f}%)":>5}{self.R}'
-            prefix = f'{a}{fmt_tok(total_tokens):>6}{self.R}{secondary} {a}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
-            prefix_w = _visible_width(prefix)
-            word_seg, word_w = self._ctx_state_word(pct_soft, available, prefix_w, badge_w, a, state_labels, state_thresholds)
-            bar_w  = max(0, max(4, available - prefix_w - word_w - 3) - badge_w)
-            filled = int(min(fill_ratio, 1.0) * bar_w)
-            empty  = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-            bar    = f'{self.gradient_bar(filled, bar_w)}{self.R}{a}{BarChars.EMPTY * empty}{self.R}'
-            icon = f'{a}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-            return f'{badge}{icon}{prefix}{word_seg}{bar}'
-
-        bar_clr = self.risk_zone_color(total_tokens)
-        # Fixed-width right-justified fields (rjust applied to the plain text
-        # before ANSI wrapping) keep the token/window/soft columns aligned with
-        # the over-limit branch above, so short and long magnitudes share a
-        # stable right edge under the `context`/`fill`/`dumb` labels.
-        secondary = ''
-        window    = auto_compact_window(ctx.context_window_size, model_id)
-        if window > 0:
-            pct_model = total_tokens / window * 100
-            secondary = f' {self.DIM_GREEN}{f"({pct_model:.0f}%)":>5}{self.R}'
-        prefix = f'{bar_clr}{self.R}{self.DIM_GREEN}{fmt_tok(total_tokens):>6}{self.R}{secondary} {bar_clr}{BOLD}{f"{pct_soft:.0f}%":>4}{self.R} '
-        prefix_w = _visible_width(prefix)
-        word_seg, word_w = self._ctx_state_word(pct_soft, available, prefix_w, badge_w, bar_clr, state_labels, state_thresholds)
-        bar_w  = max(0, max(4, available - prefix_w - word_w - 3) - badge_w)
-        filled = int(fill_ratio * bar_w)
-        empty  = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-        bar    = f'{self.gradient_bar(filled, bar_w)}{self.R}{self._empty_section(empty, blend=filled > 0)}{self.R}'
-        icon = f'{bar_clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-        return f'{badge}{icon}{prefix}{word_seg}{bar}'
+            clr = BOLD + clr
+        icon = f'{clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
+        bar  = self._context_cells(used, pct_soft, bar_w, scale, soft_limit, state_labels, state_thresholds)
+        return f'{badge}{icon}{bar}'
 
     def context_line_compact(
         self,

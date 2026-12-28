@@ -116,7 +116,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 | Knob | Env var | Legacy alias | `yas.toml` key | Default |
 |------|---------|--------------|----------------|---------|
 | `max_width` | `YAS_MAX_WIDTH` | — | `[layout].max_width` | `140` |
-| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `false` |
+| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `true` |
 | `soft_limit` | `YAS_SOFT_LIMIT` | — | `[tokens].soft_limit` | `150000` |
 | `token_window` | `YAS_TOKEN_WINDOW` | `STATUSLINE_TOKEN_WINDOW` | `[tokens].token_window` | `60` |
 | `theme` | `YAS_THEME` (also `--theme` CLI) | `CLAUDE_STATUSLINE_THEME` | `[appearance].theme` | `claude-dark` |
@@ -129,6 +129,8 @@ aliases when both are set — the aliases keep working but are deprecated.
 | `context_thresholds` | `YAS_CONTEXT_THRESHOLDS` | — | `[context].thresholds` | `25,50,70,90` |
 | `show_render_time` | `YAS_SHOW_RENDER_TIME` | — | `[layout].show_render_time` | `false` |
 | `show_git_status` | `YAS_SHOW_GIT_STATUS` | — | `[layout].show_git_status` | `true` |
+| `show_cost` | `YAS_SHOW_COST` | — | `[layout].show_cost` | `"auto"` |
+| `context_bar_max_width` | `YAS_CONTEXT_BAR_MAX_WIDTH` | — | `[layout].context_bar_max_width` | `60` |
 | `show_tool_uses` | `YAS_SHOW_TOOL_USES` | — | `[layout].show_tool_uses` | `false` |
 | `show_tokens_over_time` | `YAS_SHOW_TOKENS_OVER_TIME` | — | `[layout].show_tokens_over_time` | `false` |
 | `labels` | `YAS_LABELS` | — | `[layout].labels` | `false` |
@@ -152,11 +154,13 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 - **`single_width`** — orthogonal boolean that folds double-width dynamic content (wide emoji, CJK in branch names/paths) to width-1; combinable with any `glyph_mode`. The statusline's own glyphs are already width-1, so column geometry is preserved.
 - **`show_icons`** — when `false`, drops essentially every icon/glyph the statusline draws, including the top-left home/folder glyph. The exceptions — glyphs that still render — are the task-plan checkboxes, the subagent status markers, and the box/border and workflow structural glyphs (frame, sparkline blocks, separators, row markers). Text and numbers still render; only the glyph beside each is omitted, and column/border alignment is preserved. `true` by default, preserving current behaviour.
-- **`full_width`** — when `true`, makes the box fill the terminal and ignore `max_width`.
+- **`full_width`** — when `true` (the default), makes the box fill the terminal and ignore `max_width`. Set it to `false` for `max_width` to take effect.
 - **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.
 - **`show_git_status`** — when `false`, skips `git status` entirely and shows no modified/untracked/deleted/renamed counts next to the branch (the branch name still shows). On by default. When on, counts are cached for 5 s per repo, shared across sessions, and invalidated early when `.git/index`, `HEAD` or the branch ref changes.
-- **`show_tool_uses`** — when `true`, adds a row (wide layout only) under the tokens/cost band, listing per-tool `tool_use` counts.
-- **`show_tokens_over_time`** — when `true`, adds a full-width "tokens over time" row (wide layout only) under the tokens/cost band, showing the `t/m` rate and live sparkline. The trailing column of the tokens/cost row always shows skills + plugins; the sparkline is opt-in via this row.
+- **`show_cost`** — `"auto"` (the default), `true` or `false`. Controls the cost cell on the first row (wide layout only). `"auto"` shows cost only when Claude Code's input has no `rate_limits`. Values simulated by the `[rate_limits]` config do not count. Cost is the first cell dropped from the first row when space is short, so `true` does not guarantee that it is visible. There is no CLI flag.
+- **`context_bar_max_width`** — the widest the context bar on the second row may be, in cells (wide layout only). The default is `60`. Values under `15` act as `15`. The bar takes free width up to this value before the skills + plugins cell gets more than its minimum. Width that no cell uses stays blank at the right of the row. There is no CLI flag.
+- **`show_tool_uses`** — when `true`, adds a row (wide layout only) under the context row, listing per-tool `tool_use` counts.
+- **`show_tokens_over_time`** — when `true`, adds a full-width "tokens over time" row (wide layout only) under the context row, showing the `t/m` rate and live sparkline. This setting alone controls the row.
 - **`labels`** — when `true`, paints small superscript field captions into the border/separator rows (wide layout only). **Note:** this is a different knob from `[context].labels`, which is the five-word state list — see [Context state word](#context-state-word). The two share a key name but live in different sections and take different types.
 - **`justify`** — when `true`, aligns fields into columns instead of packing them left (wide layout only).
 - **`show_day_stats`** — when `true` (the default), shows today's cumulative token and cost totals alongside the session's, as `session/day` pairs. **Note:** this key lives under **`[tokens]`**, not `[layout]`, unlike the other display toggles.
@@ -171,25 +175,40 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 ### Context state word
 
-`context_state` adds a morphing word to the context line that names how full the
+`context_state` adds a morphing word to the context bar that names how full the
 context window is — `Smart → Coasting → Foggy → Cooked → Dumb` — so you can read
 the state at a glance instead of doing percentage math. It is **off by default**;
 enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
-The word is tinted with the same threshold colour as the context bar and sits
-just before it; in a narrow box it sheds first (the bar and percentage stay).
+In the wide layout the context bar holds its own text. The token count and the
+percentage are at its right end. The bar's full length is the auto-compact window
+(or the full context window when there is none), and the percentage uses the
+same value. A thin vertical marker shows where each threshold is, and each
+filled cell takes the colour of its band. The markers are drawn even when
+`context_state` is off; that option controls the word only.
+
+The fill advances in eighths of a cell: the cell at the leading edge is drawn as
+a partial block. A cell that holds text cannot be partial, so it is filled once
+the fill reaches half of it.
+
+The word is drawn inside the bar. It starts at the current state's marker (the
+first state starts at the left), and moves left so that it does not cover the token
+count. If it cannot fit, it is not drawn. No marker is
+drawn under the token count and percentage. The narrow and medium layouts show
+no word and no markers, and their bar fills against the `soft_limit`.
 
 - `context_labels` — exactly 5 comma-separated words (`Smart,Coasting,Foggy,Cooked,Dumb` by default).
 - `context_thresholds` — exactly 4 strictly-ascending integers in `1..99` (`25,50,70,90` by default), the start percentage of bands 2–5.
 
-The percentage driving the word is YAS's **soft-limit fill ratio** (the same
-basis as the context bar), so the word and the bar always agree — the word turns
-`Dumb` exactly as the bar fills toward the compaction `soft_limit`.
+The percentage driving the word and the markers is YAS's **soft-limit fill
+ratio**: a threshold of `50` is at half of `soft_limit` tokens. The percentage
+printed in the wide bar is a different figure (the share of the auto-compact
+window).
 
 > Credit: the state-word idea and its default labels/thresholds are ported from
 > [**Dumbometer**](https://github.com/MaximoCorrea1/dumbometer) by Maximo Correa
 > Rosas (MIT). See [`NOTICE`](NOTICE). Dumbometer maps the word to the *full
-> context window*; YAS maps it to the soft-limit fill ratio for bar consistency.
+> context window*; YAS maps it to the soft-limit fill ratio.
 
 ### `yas.toml`
 
@@ -200,6 +219,7 @@ template; copy it to `~/.claude/yas.toml` and uncomment what you want.
 
 ```toml
 [layout]
+full_width = false
 max_width = 140
 
 [tokens]

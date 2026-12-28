@@ -1,5 +1,7 @@
 import re
 
+import pytest
+
 import yas.renderer as renderer
 from yas.constants import CLR_ALERT, CLR_WARN, GLYPH_HOURGLASS
 from yas.renderer import _ctx_fill_ratio, _ctx_used_tokens
@@ -23,7 +25,7 @@ def test_context_line_under_soft_limit() -> None:
         context_window_size=200_000,
     )
     available = 76
-    out = r.context_line(ctx, available)
+    out = r.context_line(ctx, 60, 200_000)
     assert _visible_width(out) <= available
     assert CLR_ALERT not in out
 
@@ -36,31 +38,29 @@ def test_context_line_over_soft_limit() -> None:
         context_window_size=200_000,
     )
     available = 76
-    out = r.context_line(ctx, available)
+    out = r.context_line(ctx, 60, 200_000)
     assert CLR_ALERT in out
     assert _visible_width(out) <= available
 
 
-def test_context_line_fields_right_justified_and_aligned() -> None:
-    # Token count, the context-window `(N%)`, and the soft-limit `N%` sit in
-    # fixed-width right-justified fields (6 / 5 / 4) so their columns hold a
-    # stable right edge across magnitudes — small values pad left, the widest
-    # values sit flush. This keeps the `context`/`fill`/`dumb` labels anchored.
-    # Covers both the normal branch (small) and the fill_ratio>=1.0 branch (large).
+def test_context_line_amount_and_percentage_sit_in_fixed_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Left side: 1 pad + 6 (amount, right-aligned) + 1 space + percentage.
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'left')
     r = Renderer()
     small = ContextWindow(total_input_tokens=30_000, context_window_size=1_000_000)
     large = ContextWindow(total_input_tokens=194_000, context_window_size=200_000)
 
-    def fields(ctx: ContextWindow, soft_limit: int) -> tuple[str, str, str]:
-        plain = _strip(r.context_line(ctx, available=76, soft_limit=soft_limit))
-        h = plain.index(GLYPH_HOURGLASS)
-        return plain[h + 2:h + 8], plain[h + 9:h + 14], plain[h + 15:h + 19]
+    for ctx, scale, amount, pct in ((small, 400_000, ' 30.0K', '(8%)'), (large, 200_000, '194.0K', '(97%)')):
+        plain = _strip(r.context_line(ctx, 60, scale, show_icons=False))
+        assert plain[1:7] == amount
+        assert plain[8:8 + len(pct)] == pct
 
-    s_tok, s_lim, s_soft = fields(small, 150_000)   # normal branch (20%)
-    l_tok, l_lim, l_soft = fields(large, 194_000)   # over-limit branch (100%)
 
-    assert (s_tok, s_lim, s_soft) == (' 30.0K', ' (8%)', ' 20%')
-    assert (l_tok, l_lim, l_soft) == ('194.0K', '(97%)', '100%')
+def test_context_line_amount_ends_one_blank_before_the_right_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'right')
+    ctx   = ContextWindow(total_input_tokens=194_000, context_window_size=200_000)
+    plain = _strip(Renderer().context_line(ctx, 60, 200_000, show_icons=False))
+    assert plain.endswith(' 194.0K (97%) ')
 
 
 def test_context_line_compact_respects_available() -> None:
@@ -100,7 +100,7 @@ def test_fill_ratio_renders_correct_label() -> None:
         total_output_tokens=99_000,
         context_window_size=200_000,
     )
-    out = r.context_line(ctx, available=76, soft_limit=200_000)
+    out = r.context_line(ctx, 60, 200_000, 200_000)
     assert '43%' in _strip(out)
 
 
@@ -181,11 +181,11 @@ def test_label_and_fill_share_one_source() -> None:
         total_input_tokens=16_000,
         context_window_size=200_000,
     )
-    out = _strip(r.context_line(ctx, available=120, soft_limit=150_000))
+    out = _strip(r.context_line(ctx, 60, 200_000, 150_000))
     assert '16.0K' in out
     assert '(8%)' in out
-    # 16K / 150K soft limit ≈ 11%
-    assert '11%' in out
+    # The soft-limit share (11%) is drawn as markers, not as a figure.
+    assert '11%' not in out
 
 
 def test_fill_ratio_fallback_input_only() -> None:
@@ -210,7 +210,7 @@ def test_fill_ratio_fallback_renders_correct_label() -> None:
         total_output_tokens=5_000,
         context_window_size=200_000,
     )
-    out = r.context_line(ctx, available=76)
+    out = r.context_line(ctx, 60, 200_000)
     assert '40%' in _strip(out)
 
 
@@ -301,7 +301,7 @@ def test_context_line_badge_present_when_exceeds_200k() -> None:
         total_output_tokens=0,
         context_window_size=1_000_000,
     )
-    out = r.context_line(ctx, available=76, exceeds_200k=True)
+    out = r.context_line(ctx, 40, 200_000, exceeds_200k=True)
     assert '!200K' in _strip(out)
 
 
@@ -313,28 +313,17 @@ def test_context_line_badge_absent_when_not_exceeds_200k() -> None:
         total_output_tokens=0,
         context_window_size=1_000_000,
     )
-    out = r.context_line(ctx, available=76, exceeds_200k=False)
+    out = r.context_line(ctx, 40, 200_000, exceeds_200k=False)
     assert '!200K' not in _strip(out)
 
 
-def test_context_line_badge_reduces_bar_width() -> None:
-    # Task 6.3: exceeds_200k=True, available=60 → bar fills at most 54 columns.
-    # We measure by comparing the bar width with badge vs without badge.
+def test_context_line_badge_sits_before_the_bar() -> None:
     r = Renderer()
-    ctx = ContextWindow(
-        total_input_tokens=30_000,
-        total_output_tokens=0,
-        context_window_size=200_000,
-    )
-    available = 60
-    out_badge  = r.context_line(ctx, available=available, exceeds_200k=True)
-    out_no_badge = r.context_line(ctx, available=available, exceeds_200k=False)
-    # The badged version must be no wider than the un-badged version.
-    # Both must fit within `available` visible columns.
-    assert _visible_width(out_badge)    <= available
-    assert _visible_width(out_no_badge) <= available
-    # The bar in the badged version is shorter (badge_w=6 columns deducted).
-    assert _visible_width(out_badge) <= _visible_width(out_no_badge)
+    ctx = ContextWindow(total_input_tokens=30_000, context_window_size=200_000)
+    badged = r.context_line(ctx, 40, 200_000, exceeds_200k=True)
+    plain  = r.context_line(ctx, 40, 200_000)
+    assert _visible_width(badged) == _visible_width(plain) + len('!200K ')
+    assert _strip(badged) == '!200K ' + _strip(plain)
 
 
 def test_context_line_badge_colour_is_clr_warn() -> None:
@@ -345,7 +334,7 @@ def test_context_line_badge_colour_is_clr_warn() -> None:
         total_output_tokens=0,
         context_window_size=1_000_000,
     )
-    out = r.context_line(ctx, available=76, exceeds_200k=True)
+    out = r.context_line(ctx, 40, 200_000, exceeds_200k=True)
     # CLR_WARN escape must precede the badge text
     idx_warn  = out.find(CLR_WARN)
     idx_badge = out.find('!200K')
@@ -383,14 +372,14 @@ def test_context_line_compact_badge_absent_by_default() -> None:
 def test_context_line_show_icons_true_keeps_hourglass() -> None:
     r = Renderer()
     ctx = ContextWindow(total_input_tokens=10_000, total_output_tokens=5_000, context_window_size=200_000)
-    out = r.context_line(ctx, available=76, show_icons=True)
+    out = r.context_line(ctx, 40, 200_000, show_icons=True)
     assert GLYPH_HOURGLASS in out
 
 
 def test_context_line_show_icons_false_drops_hourglass() -> None:
     r = Renderer()
     ctx = ContextWindow(total_input_tokens=10_000, total_output_tokens=5_000, context_window_size=200_000)
-    out = r.context_line(ctx, available=76, show_icons=False)
+    out = r.context_line(ctx, 40, 200_000, show_icons=False)
     assert GLYPH_HOURGLASS not in out
     assert '10.0K' in _strip(out) or '15.0K' in _strip(out)  # value still rendered
     assert _visible_width(out) <= 76
@@ -399,7 +388,7 @@ def test_context_line_show_icons_false_drops_hourglass() -> None:
 def test_context_line_show_icons_false_over_soft_limit_drops_hourglass() -> None:
     r = Renderer()
     ctx = ContextWindow(total_input_tokens=200_000, total_output_tokens=0, context_window_size=200_000)
-    out = r.context_line(ctx, available=76, show_icons=False)
+    out = r.context_line(ctx, 40, 200_000, show_icons=False)
     assert GLYPH_HOURGLASS not in out
     assert _visible_width(out) <= 76
 
@@ -412,6 +401,6 @@ def test_context_line_window_pct_uses_auto_compact_window() -> None:
         used_percentage=14,
         context_window_size=1_000_000,
     )
-    out = _strip(Renderer().context_line(ctx, available=120, soft_limit=150_000))
+    out = _strip(Renderer().context_line(ctx, 60, 400_000, 150_000, state_labels=('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')))
     assert '55.1K' in out
     assert '(14%)' in out

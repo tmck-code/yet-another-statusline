@@ -25,6 +25,8 @@ from typing import NamedTuple, TYPE_CHECKING, TypeVar
 
 from yas.constants import (
     DEFAULT_CONTEXT_LABELS,
+    DEFAULT_CONTEXT_BAR_MAX_WIDTH,
+    DEFAULT_FULL_WIDTH,
     DEFAULT_CONTEXT_STATE,
     DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_JUSTIFY,
@@ -38,6 +40,7 @@ from yas.constants import (
     DEFAULT_SOFT_LIMIT,
     DEFAULT_TOKEN_WINDOW,
     DEFAULT_THEME,
+    DEFAULT_SHOW_COST,
     DEFAULT_SHOW_DAY_STATS,
     DEFAULT_SHOW_TOOL_USES,
     DEFAULT_SHOW_GIT_STATUS,
@@ -122,6 +125,13 @@ def _parse_show_day_stats(raw: object, origin: str) -> bool:
     if origin == 'cli' or origin.startswith('env'):
         return str(raw).strip().lower() not in ('0', 'false', 'no')
     raise ValueError('expected a boolean')
+
+
+def _parse_show_cost(raw: object, origin: str) -> bool | str:
+    "'auto' or a boolean; CLI/env booleans follow _parse_bool."
+    if isinstance(raw, str) and raw.strip().lower() == 'auto':
+        return 'auto'
+    return _parse_bool(raw, origin)
 
 
 def _parse_theme(raw: object, origin: str) -> str:
@@ -580,7 +590,7 @@ class Config:
     __slots__ = (
         'max_width', 'full_width', 'justify', 'labels', 'soft_limit',
         'token_window', 'theme', 'bg_shift', 'glyph_mode', 'single_width',
-        'show_day_stats', 'context_state', 'context_labels', 'context_thresholds',
+        'show_day_stats', 'show_cost', 'context_bar_max_width', 'context_state', 'context_labels', 'context_thresholds',
         'show_render_time', 'show_git_status', 'show_tool_uses', 'show_tokens_over_time', 'soft_limit_models',
         'openspec_scan_depth', 'show_icons', 'transcript_cache', 'rate_limit_rules',
         'rate_limit_weights', 'agents', 'errors', 'debug_lines',
@@ -597,6 +607,8 @@ class Config:
     glyph_mode:         str
     single_width:       bool
     show_day_stats:     bool
+    show_cost:          bool | str
+    context_bar_max_width: int
     context_state:      bool
     context_labels:     tuple[str, ...]
     context_thresholds: tuple[int, ...]
@@ -617,7 +629,7 @@ class Config:
     def __init__(
         self,
         max_width:          int = DEFAULT_MAX_WIDTH,
-        full_width:         bool = False,
+        full_width:         bool = DEFAULT_FULL_WIDTH,
         justify:            bool = DEFAULT_JUSTIFY,
         labels:             bool = DEFAULT_LABELS,
         soft_limit:         int = DEFAULT_SOFT_LIMIT,
@@ -627,6 +639,8 @@ class Config:
         glyph_mode:         str = 'nerdfont',
         single_width:       bool = False,
         show_day_stats:     bool = DEFAULT_SHOW_DAY_STATS,
+        show_cost:          bool | str = DEFAULT_SHOW_COST,
+        context_bar_max_width: int = DEFAULT_CONTEXT_BAR_MAX_WIDTH,
         context_state:      bool = DEFAULT_CONTEXT_STATE,
         context_labels:     tuple[str, ...] = DEFAULT_CONTEXT_LABELS,
         context_thresholds: tuple[int, ...] = DEFAULT_CONTEXT_THRESHOLDS,
@@ -656,6 +670,8 @@ class Config:
         s(self, 'glyph_mode', glyph_mode)
         s(self, 'single_width', single_width)
         s(self, 'show_day_stats', show_day_stats)
+        s(self, 'show_cost', show_cost)
+        s(self, 'context_bar_max_width', context_bar_max_width)
         s(self, 'context_state', context_state)
         s(self, 'context_labels', context_labels)
         s(self, 'context_thresholds', context_thresholds)
@@ -684,7 +700,7 @@ class Config:
                 f'justify={self.justify}, labels={self.labels}, soft_limit={self.soft_limit}, '
                 f'token_window={self.token_window}, theme={self.theme!r}, bg_shift={self.bg_shift!r}, '
                 f'glyph_mode={self.glyph_mode!r}, single_width={self.single_width}, '
-                f'show_day_stats={self.show_day_stats}, context_state={self.context_state}, '
+                f'show_day_stats={self.show_day_stats}, show_cost={self.show_cost!r}, context_bar_max_width={self.context_bar_max_width}, context_state={self.context_state}, '
                 f'context_labels={self.context_labels!r}, context_thresholds={self.context_thresholds!r}, '
                 f'show_render_time={self.show_render_time}, show_git_status={self.show_git_status}, show_tool_uses={self.show_tool_uses}, '
                 f'show_tokens_over_time={self.show_tokens_over_time}, '
@@ -743,7 +759,7 @@ class Config:
         full_width = _resolve(
             'full_width',
             _env_sources(env, 'YAS_FULL_WIDTH') + toml_src(layout, 'full_width'),
-            _parse_bool, False, errors, debug)
+            _parse_bool, DEFAULT_FULL_WIDTH, errors, debug)
         soft_limit = _resolve(
             'soft_limit',
             _env_sources(env, 'YAS_SOFT_LIMIT') + toml_src(tokens, 'soft_limit'),
@@ -784,6 +800,14 @@ class Config:
             'show_day_stats',
             _env_sources(env, 'YAS_SHOW_DAY_STATS') + toml_src(tokens, 'show_day_stats'),
             _parse_show_day_stats, DEFAULT_SHOW_DAY_STATS, errors, debug)
+        show_cost = _resolve(
+            'show_cost',
+            _env_sources(env, 'YAS_SHOW_COST') + toml_src(layout, 'show_cost'),
+            _parse_show_cost, DEFAULT_SHOW_COST, errors, debug)
+        context_bar_max_width = _resolve(
+            'context_bar_max_width',
+            _env_sources(env, 'YAS_CONTEXT_BAR_MAX_WIDTH') + toml_src(layout, 'context_bar_max_width'),
+            _parse_pos_int, DEFAULT_CONTEXT_BAR_MAX_WIDTH, errors, debug)
         show_render_time = _resolve(
             'show_render_time',
             _env_sources(env, 'YAS_SHOW_RENDER_TIME') + toml_src(layout, 'show_render_time'),
@@ -855,6 +879,8 @@ class Config:
             glyph_mode=glyph_mode,
             single_width=single_width,
             show_day_stats=show_day_stats,
+            show_cost=show_cost,
+            context_bar_max_width=context_bar_max_width,
             context_state=context_state,
             context_labels=context_labels,
             context_thresholds=context_thresholds,

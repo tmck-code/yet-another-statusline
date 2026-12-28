@@ -11,6 +11,8 @@ import pytest
 
 import yas.config as config
 import yas.renderer as renderer
+from yas import renderer as renderer_mod
+from yas.constants import GLYPH_CTX_MARKER
 from yas.constants import (
     DEFAULT_CONTEXT_LABELS,
     DEFAULT_CONTEXT_THRESHOLDS,
@@ -145,48 +147,76 @@ def _ctx(used: int, window: int = 200_000) -> ContextWindow:
     return ContextWindow(total_input_tokens=used, total_output_tokens=0, context_window_size=window)
 
 
-def test_word_absent_by_default() -> None:
-    # No state args → byte output unchanged (opt-in feature).
-    r = Renderer()
-    out = _strip(r.context_line(_ctx(30_000), available=76))
-    assert not any(lbl in out for lbl in DEFAULT_CONTEXT_LABELS)
+def _bar(used: int, bar_w: int = 120, scale: int = 200_000, enabled: bool = True, labels: tuple[str, ...] = L) -> str:
+    return _strip(Renderer().context_line(
+        _ctx(used), bar_w, scale, 150_000, show_icons=False,
+        state_labels=labels if enabled else None, state_thresholds=T,
+    ))
 
 
-def test_word_present_when_enabled() -> None:
-    r = Renderer()
-    out = _strip(r.context_line(_ctx(30_000), available=76, state_labels=L, state_thresholds=T))
-    # 30k / 150k soft limit = 20% → Smart.
-    assert 'Smart' in out
+def _marks(bar_w: int = 120, scale: int = 200_000) -> list[int]:
+    'Marker columns: each threshold percentage of the 150K soft limit.'
+    return [t * 150_000 * bar_w // (100 * scale) for t in T]
 
 
-def test_word_tracks_fill() -> None:
-    r = Renderer()
-    # 120k / 150k = 80% → Cooked.
-    out = _strip(r.context_line(_ctx(120_000), available=76, state_labels=L, state_thresholds=T))
-    assert 'Cooked' in out
+def test_word_off_keeps_the_markers() -> None:
+    out = _bar(30_000, enabled=False)
+    assert not any(lbl in out for lbl in L)
+    assert [i for i, ch in enumerate(out) if ch == GLYPH_CTX_MARKER] == _marks()
 
 
-def test_word_padded_to_widest_label() -> None:
-    r = Renderer()
-    out = _strip(r.context_line(_ctx(30_000), available=76, state_labels=L, state_thresholds=T))
-    # 'Smart' padded to width of 'Coasting' (8) → followed by spaces before the bar.
-    assert 'Smart   ' in out
+@pytest.mark.parametrize('used, word', [(60_000, 'Coasting'), (90_000, 'Foggy'), (120_000, 'Cooked')])
+def test_word_starts_at_its_own_marker_and_replaces_it(used: int, word: str) -> None:
+    out = _bar(used)
+    at  = _marks()[L.index(word) - 1]
+    assert out.index(word) == at
+    assert [i for i, ch in enumerate(out) if ch == GLYPH_CTX_MARKER] == [m for m in _marks() if m != at]
+    assert sum(lbl in out for lbl in L) == 1
 
 
-def test_word_respects_width_budget() -> None:
-    r = Renderer()
-    out = r.context_line(_ctx(30_000), available=76, state_labels=L, state_thresholds=T)
-    assert _visible_width(out) <= 76
+@pytest.fixture
+def left(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(renderer_mod, 'CONTEXT_AMOUNT_SIDE', 'left')
 
 
-def test_word_sheds_when_too_narrow() -> None:
-    # A tight available width must drop the word so the bar stays legible.
-    r = Renderer()
-    out = _strip(r.context_line(_ctx(30_000), available=28, state_labels=L, state_thresholds=T))
-    assert 'Smart' not in out
+@pytest.mark.parametrize('used', [0, 30_000])
+def test_word_shifts_right_of_the_amount_text(left: None, used: int) -> None:
+    out = _bar(used)
+    end = out.index(')') + 1
+    assert out.index('Smart') == end + 1
 
 
-def test_word_renders_over_soft_limit() -> None:
-    r = Renderer()
-    out = _strip(r.context_line(_ctx(300_000), available=76, state_labels=L, state_thresholds=T))
-    assert 'Dumb' in out
+def test_word_shifts_left_to_end_in_the_last_cell(left: None) -> None:
+    # Soft limit at the end of a short bar: the Dumb marker leaves too few cells.
+    out = _bar(150_000, bar_w=24, scale=150_000)
+    assert out.endswith('Dumb') and len(out) == 24
+
+
+def test_word_is_dropped_when_it_would_touch_the_amount_text() -> None:
+    out = _bar(150_000, bar_w=15, scale=150_000)
+    assert 'Dumb' not in out and '(100%)' in out and len(out) == 15
+
+
+@pytest.mark.parametrize('bar_w, scale', [(40, 100_000), (30, 150_000)])
+def test_word_ends_one_blank_before_a_right_side_amount(bar_w: int, scale: int) -> None:
+    out = _bar(150_000, bar_w=bar_w, scale=scale)
+    assert out.index('Dumb') + len('Dumb') + 1 == out.index('150.0K') and len(out) == bar_w
+    assert out[out.index('Dumb') + 4] == ' '
+
+
+def test_right_side_word_starts_after_one_pad_cell() -> None:
+    assert _bar(0).index('Smart') == 1
+
+
+def test_word_beyond_the_bar_end_is_pulled_back_in(left: None) -> None:
+    out = _bar(150_000, bar_w=40, scale=100_000)
+    assert out.endswith('Dumb')
+
+
+def test_wide_character_word_keeps_the_bar_width() -> None:
+    bar = _bar(90_000, labels=('a', 'b', '🔥🔥', 'd', 'e'))
+    assert '🔥🔥' in bar and _visible_width(bar) == 120
+
+
+def test_word_over_soft_limit() -> None:
+    assert 'Dumb' in _bar(300_000)
