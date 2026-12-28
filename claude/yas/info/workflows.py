@@ -22,7 +22,12 @@ from yas.constants import (
     projects_dir,
 )
 from yas.info.parsecache import TranscriptCache
-from yas.info.subagents import RunningSubagent, parse_transcript
+from yas.info.subagents import (
+    _EMPTY_PARSE,
+    RunningSubagent,
+    _parse_result,
+    parse_transcript_state,
+)
 from yas.render.text import _middle_ellipsis
 
 
@@ -214,7 +219,15 @@ class RunningWorkflows:
             except OSError:
                 continue
             agent_id = jsonl.stem[len('agent-'):]  # 'agent-<id>.jsonl' -> '<id>'
-            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _, last_activity_ts = parse_transcript(jsonl, cache=cache, st=st)
+            walk = parse_transcript_state(jsonl, cache=cache, st=st)
+            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _, last_activity_ts = (
+                _EMPTY_PARSE if walk is None else _parse_result(walk, False)
+            )
+            # An interrupted worker never calls StructuredOutput (see from_session).
+            interrupted_ts = float(walk.get('interrupted_ts', 0.0)) if walk is not None else 0.0
+            status = 'running'
+            if end_ts == 0.0 and interrupted_ts > 0:
+                status, end_ts = 'stopped', interrupted_ts
             # Fallback identity: the label defaults to the first prompt line and
             # lives in agent_type so subagent_row renders it as the primary
             # identity at every width. run-JSON enrichment may override it.
@@ -230,6 +243,7 @@ class RunningWorkflows:
                 total_input     = billed_in + cache_read_in,
                 last_activity   = last_activity,
                 end_ts          = end_ts,
+                status          = status,
                 mtime           = mtime,
                 agent_id        = agent_id,
                 last_activity_ts = last_activity_ts,
