@@ -7,8 +7,6 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 import yas.layout as layout
 import yas.renderer as renderer_mod
 import yas.session as session_mod
@@ -49,10 +47,10 @@ def _top_border(lines: list[str]) -> str:
 
 
 def _tokens_separator(lines: list[str]) -> str:
-    # The dim separator immediately above the tokens row carries input/cost.
+    # The dim separator immediately above the tokens row carries input.
     for ln in lines:
         plain = strip_ansi(ln)
-        if superscript('input') in plain or superscript('cost') in plain:
+        if superscript('input') in plain:
             return plain
     return ''
 
@@ -64,7 +62,6 @@ def test_labels_on_paints_top_border_and_tokens_separator():
     assert superscript('5h') in _top_border(lines)
     sep = _tokens_separator(lines)
     assert superscript('input') in sep
-    assert superscript('cost') in sep
 
 
 def test_labels_off_has_no_superscripts():
@@ -155,16 +152,15 @@ def test_tokens_separator_has_no_sessday_suffix():
     sep = _tokens_separator(lines)
     blob = '\n'.join(strip_ansi(ln) for ln in lines)
     assert superscript('input') in sep
-    assert superscript('cost') in sep
     assert superscript('sess/day') not in blob
 
 
 def _tok_sep_and_content(lines: list[str]) -> tuple[str, str]:
     """The dim tokens separator and the tokens content row directly below it."""
-    for i, ln in enumerate(lines):
+    for i, ln in enumerate(lines[:-1]):
         plain = strip_ansi(ln)
-        if '$' in plain:
-            return strip_ansi(lines[i - 1]), plain
+        if superscript('input') in plain:
+            return plain, strip_ansi(lines[i + 1])
     return '', ''
 
 
@@ -202,23 +198,10 @@ def _short_labels_view(with_trailing: bool = False) -> SessionView:
     if with_trailing:
         # Inject a skill to populate the tokens/cost row's trailing
         # "skills + plugins" segment with content -- the segment (and its
-        # right-hand vsep) is present either way (see `tokens_cost`'s
-        # `include_leader`, which no longer requires non-empty content), but
-        # this exercises the populated case explicitly.
+        # vsep) is present either way, but this exercises the populated case.
         from yas.info.skills import LoadedSkills
         view.__dict__['skills'] = LoadedSkills(names=['demo:skill'])
     return view
-
-
-@pytest.mark.parametrize('with_trailing', [True, False])
-def test_cost_label_anchored_at_cell_start(with_trailing: bool):
-    # `cost` is a section TITLE now (no `sess/day` suffix to centre against),
-    # so it anchors flush at its own cell's left edge -- immediately after
-    # the leading `┬` -- rather than being centred in the cell.
-    lines = _render_view(_realistic_usage_view(with_trailing=with_trailing))
-    sep, _cont = _tok_sep_and_content(lines)
-    idx = sep.index(superscript('cost'))
-    assert sep[idx - 1] == '┬'
 
 
 def test_skills_plugins_label_present_even_when_empty():
@@ -229,22 +212,17 @@ def test_skills_plugins_label_present_even_when_empty():
     assert superscript('skills + plugins') in sep
 
 
-def test_lines_and_cost_labels_present_with_icons_off():
-    # Regression: with show_icons=False, tokens_cost's rendered row never
-    # carries the read-lines glyph layout.py used to sniff for -- it used to
-    # silently drop the 'loc' caption and mis-anchor 'cost' onto the elbow
-    # between the loc and cost cells (dropped as well) whenever the lines
-    # segment was actually present. Both labels must still render.
+def test_lines_labels_present_with_icons_off():
+    # With icons off there is no read-lines glyph to detect the segment by.
     view = SessionView(session_mod.SessionInfo.from_dict(_full_limits_dict()),
                        Config(labels=True, show_day_stats=False, show_icons=False))
     sep, _cont = _tok_sep_and_content(_render_view(view))
     assert superscript('loc') in sep
     assert superscript('r/w') in sep
-    assert superscript('cost') in sep
 
 
 def test_loc_label_anchored_at_cell_start():
-    # `loc` is a section TITLE (like `cost`) -- it anchors flush after its
+    # `loc` is a section TITLE -- it anchors flush after its
     # own cell's leading `┬`, not centred or fill-led.
     lines = _render_view(_realistic_usage_view(with_trailing=True))
     sep, _cont = _tok_sep_and_content(lines)
@@ -254,12 +232,12 @@ def test_loc_label_anchored_at_cell_start():
 
 def test_rw_label_centered_over_lines_slash():
     # `r/w` (the loc segment's read/write divider caption) centres over the
-    # `/` that `tokens_cost`'s `build_lines` renders between the read and
-    # changed values (icons off -- see the `build_lines` docstring).
+    # `/` that `lines_cell` renders between the read and changed values
+    # (icons off).
     lines = _render_view(_realistic_usage_view(with_trailing=True, show_icons=False))
     sep, cont = _tok_sep_and_content(lines)
     bars = [i for i, ch in enumerate(cont) if ch == '│']
-    loc_start, loc_end = bars[1], bars[2]                    # loc cell's own bounding vseps
+    loc_start, loc_end = bars[2], bars[3]                    # loc cell's own bounding vseps
     slash_i = cont.index('/', loc_start, loc_end)
     assert abs(_label_center(sep, 'r/w') - slash_i) <= 1
 
@@ -267,7 +245,9 @@ def test_rw_label_centered_over_lines_slash():
 def test_cache_label_centered_over_slash():
     lines = _render_view(_realistic_usage_view(with_trailing=True))
     sep, cont = _tok_sep_and_content(lines)
-    open_i, close_i = cont.index('('), cont.index(')')
+    cell = cont.index('│', 1)                        # tokens cell's divider
+    open_i  = cont.index('(', cell)                  # the context has its own `(`
+    close_i = cont.index(')', cell)
     slash_i = cont.index('/', open_i, close_i)
     assert abs(_label_center(sep, 'cache') - slash_i) <= 1
 

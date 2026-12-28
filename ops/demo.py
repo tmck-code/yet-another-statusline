@@ -1391,6 +1391,7 @@ SCENARIOS: list[ScenarioConfig] = [
     ),
     ScenarioConfig(
         name        = 'kitchen-sink',
+        main_lines  = (1_840, 312),
         model_id    = 'claude-opus-4-7',
         model_name  = 'Opus 4.7',
         effort      = 'high',

@@ -11,7 +11,7 @@ from yas.render.text import fmt_tok, fmt_tok_fixed
 def fmt_lines_pair(read: int, changed: int, *, width: int = 0, fixed: bool = False) -> tuple[str, str]:
     """Format the Lines Read / Lines Changed numeric pair.
 
-    Shared by the wide tokens/cost row's session-level segment (`width=0`,
+    Shared by the wide layout's loc cell's session-level segment (`width=0`,
     `fixed=False` — a single, non-cohort row where each value renders at its
     own natural `fmt_tok` width, no cross-row alignment needed) and the
     per-subagent row cluster (`width=` the cohort's measured max — see

@@ -1158,3 +1158,32 @@ def test_agents_finished_display_seconds_bad_value_falls_back(tmp_path: Path, ba
     cfg = config.Config.load(env={}, config_dir=tmp_path)
     assert cfg.agents.finished_display_seconds == 30
     assert 'agents.finished_display_seconds' in cfg.errors
+
+
+# show_cost
+
+@pytest.mark.parametrize('raw,expected', [('"auto"', 'auto'), ('true', True), ('false', False)])
+def test_toml_show_cost_values(tmp_path: Path, raw: str, expected: object) -> None:
+    (tmp_path / 'yas.toml').write_text(f'[layout]\nshow_cost = {raw}\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.show_cost == expected
+    assert 'show_cost' not in cfg.errors
+
+
+@pytest.mark.parametrize('raw,expected', [('auto', 'auto'), ('1', True), ('true', True), ('0', False), ('false', False)])
+def test_env_show_cost_values_beat_toml(tmp_path: Path, raw: str, expected: object) -> None:
+    other = 'false' if expected is not False else 'true'
+    (tmp_path / 'yas.toml').write_text(f'[layout]\nshow_cost = {other}\n')
+    cfg = config.Config.load(env={'YAS_SHOW_COST': raw}, config_dir=tmp_path)
+    assert cfg.show_cost == expected
+
+
+def test_show_cost_defaults_to_auto(tmp_path: Path) -> None:
+    assert config.Config.load(env={}, config_dir=tmp_path).show_cost == 'auto'
+
+
+def test_toml_show_cost_invalid_falls_back_to_auto(tmp_path: Path) -> None:
+    (tmp_path / 'yas.toml').write_text('[layout]\nshow_cost = "banana"\n')
+    cfg = config.Config.load(env={}, config_dir=tmp_path)
+    assert cfg.show_cost == 'auto'
+    assert 'show_cost' in cfg.errors

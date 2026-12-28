@@ -116,6 +116,51 @@ def _overlay_labels(chars: list[str], fills: list[bool], labels: tuple[tuple[str
         _place_displaced(chars, fills, placed, text, start_col - 1)
 
 
+def _free_starts(fills: list[bool], size: int, floor: int, hi: int) -> list[int]:
+    'Starts of the all-fill windows of `size` columns in 0-indexed `[floor, hi)`.'
+    return [s for s in range(floor, min(hi, len(fills)) - size + 1) if all(fills[s:s + size])]
+
+
+def _packs(fills: list[bool], forms: list[str], floor: int, hi: int) -> bool:
+    'Whether every form fits in `[floor, hi)`, in order, a fill column apart.'
+    for form in forms:
+        starts = _free_starts(fills, len(form), floor, hi)
+        if not starts:
+            return False
+        floor = starts[0] + len(form) + 1
+    return True
+
+
+def _overlay_cell_labels(
+    chars:  list[str],
+    fills:  list[bool],
+    labels: tuple[tuple[str, int], ...],
+    spans:  tuple[tuple[int, int], ...],
+) -> None:
+    """Overlay labels that each belong to a cell, never over a non-fill column.
+
+    `spans[i]` is the inclusive 1-indexed column range of the cell `labels[i]`
+    names. Labels are given left to right. Each takes the free position in its
+    span nearest its anchor (ties go left), at least one column past the label
+    before it, preferring positions that leave room for the rest of its cell.
+    The full text is tried first, then its `LABEL_ABBREVIATIONS` entry; with
+    room for neither the label is dropped.
+    """
+    floor = 0  # first 0-indexed column the next label may start on
+    for i, ((text, col), (lo, hi)) in enumerate(zip(labels, spans)):
+        rest = [superscript(t) for (t, _), span in zip(labels[i + 1:], spans[i + 1:]) if span == (lo, hi)]
+        for form in filter(None, (text, LABEL_ABBREVIATIONS.get(text))):
+            out    = superscript(form)
+            size   = len(out)
+            starts = _free_starts(fills, size, max(lo - 1, floor), hi)
+            if starts:
+                roomy = [s for s in starts if _packs(fills, rest, s + size + 1, hi)]
+                start = min(roomy or starts, key=lambda s: (abs(s - (col - 1)), s))
+                chars[start:start + size] = out
+                floor = start + size + 1
+                break
+
+
 def _claim(chars: list[str], fills: list[bool], placed: list[bool], out: str, start: int) -> None:
     for offset, g in enumerate(out):
         chars[start + offset] = g
@@ -496,7 +541,7 @@ class BorderRenderer:
             return 1.0
         return max(self.DIM_MIN, 1.0 - (1.0 - self.DIM_MIN) * (d / self.DIM_RAMP))
 
-    def border_separator_dim(self, width: int, downs: tuple[int, ...] = (), ups: tuple[int, ...] = (), fill: float = 1.0, pill: Pill | None = None, pill_edge: str = 'bottom', labels: tuple[tuple[str, int], ...] = ()) -> str:
+    def border_separator_dim(self, width: int, downs: tuple[int, ...] = (), ups: tuple[int, ...] = (), fill: float = 1.0, pill: Pill | None = None, pill_edge: str = 'bottom', labels: tuple[tuple[str, int], ...] = (), label_spans: tuple[tuple[int, int], ...] = ()) -> str:
         downs_set = set(downs)
         ups_set = set(ups)
         elbow_cols = {1, width} | downs_set | ups_set
@@ -537,7 +582,13 @@ class BorderRenderer:
         else:
             prefix[width - 1] = self.gradient.grad_at(width - 1, width, self._dim_for_col(width, elbow_cols), fill=fill)
             chars[width - 1] = BOX_T_LEFT
-        _overlay_labels(chars, fills, labels)
+        if label_spans:
+            # A border column stays between a cell label and the pill.
+            if p.active and p.start > 1:
+                fills[p.start - 2] = False
+            _overlay_cell_labels(chars, fills, labels, label_spans)
+        else:
+            _overlay_labels(chars, fills, labels)
         parts: list[str] = []
         for i in range(width):
             parts += [prefix[i], chars[i]]
