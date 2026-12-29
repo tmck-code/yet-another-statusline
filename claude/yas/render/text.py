@@ -1,20 +1,27 @@
 """Text measurement and formatting helpers."""
 
 from __future__ import annotations
+import bisect
+import functools
 import os
-import unicodedata
 
 from yas.constants import (
     _ANSI_RE,
+    ARROWS_C_FIRST,
+    ARROWS_C_LAST,
     ASCII_TRANSLATE,
     DEFAULT_MAX_WIDTH,
     ELLIPSIS,
+    EMOJI_FIRST,
+    EMOJI_LAST,
     GITHUB_TRANSLATE,
     MIDDLE_DOT,
     RESET,
     STRIKE,
     UNICODE_TRANSLATE,
     UNSTRIKE,
+    WIDE_FIRSTS,
+    WIDE_RANGES,
     terminal_width_path,
 )
 
@@ -75,21 +82,57 @@ def terminal_width() -> int:
     return DEFAULT_MAX_WIDTH
 
 
-def _is_wide(ch: str) -> bool:
+def _replaced_in_single_width(ch: str) -> bool:
+    'True for the emoji that single-width mode swaps for a placeholder.'
     cp = ord(ch)
-    # Supplemental Arrows-C (U+1F800-U+1F8FF) are EAW=N despite being in the
-    # emoji range — exclude them so arrow icons like 🡅/🡇 count as 1 col.
-    if 0x1F800 <= cp <= 0x1F8FF:
-        return False
-    return 0x1F300 <= cp <= 0x1FAFF
+    return EMOJI_FIRST <= cp <= EMOJI_LAST and not ARROWS_C_FIRST <= cp <= ARROWS_C_LAST
+
+
+@functools.cache
+def _is_wide(ch: str) -> bool:
+    'True when ``ch`` occupies 2 terminal columns.'
+    # The table covers CJK, fullwidth forms and BMP emoji. Nerd Font PUA and
+    # Supplemental Arrows-C are not in it, so they stay narrow.
+    if _replaced_in_single_width(ch):
+        return True
+    cp = ord(ch)
+    i = bisect.bisect_right(WIDE_FIRSTS, cp) - 1
+    return i >= 0 and cp <= WIDE_RANGES[i][1]
 
 
 def _visible_width(s: str) -> int:
     plain = _ANSI_RE.sub('', s) if '\x1b' in s else s
-    # Every wide codepoint is >= U+1F300, so text below that is its own width.
-    if plain.isascii() or max(plain) < '\U0001F300':
+    # U+1100 is the first wide codepoint, so text below it is its own width.
+    if plain.isascii() or max(plain) < '\u1100':
         return len(plain)
-    return sum(2 if _is_wide(ch) else 1 for ch in plain)
+    return len(plain) + sum(map(_is_wide, plain))
+
+
+def cut_width(s: str, w: int) -> str:
+    """Longest prefix of escape-free ``s`` that fits in ``w`` columns.
+
+    A wide char that would straddle the limit is dropped, so the result can be
+    one column short of ``w``.
+    """
+    head = s[:max(0, w)]  # every char is at least one column
+    if head.isascii():
+        return head
+    used = 0
+    for i, ch in enumerate(head):
+        used += 2 if _is_wide(ch) else 1
+        if used > w:
+            return head[:i]
+    return head
+
+
+def pad_right(s: str, w: int) -> str:
+    'Column-aware ``str.ljust``.'
+    return s + ' ' * max(0, w - _visible_width(s))
+
+
+def pad_left(s: str, w: int) -> str:
+    'Column-aware ``str.rjust``.'
+    return ' ' * max(0, w - _visible_width(s)) + s
 
 
 def _ansi_byte_offset(ansi: str, plain_idx: int) -> int:
@@ -131,8 +174,10 @@ def clip_visible(s: str, w: int) -> str:
         return s
     if w == 1:
         return f'{ELLIPSIS}{RESET}'
-    cut = _ansi_byte_offset(s, w - 2)
-    return f'{s[:cut]}{ELLIPSIS}{RESET} '
+    kept = cut_width(_ANSI_RE.sub('', s), w - 2)
+    cut  = _ansi_byte_offset(s, len(kept))
+    gap  = ' ' * (w - 1 - _visible_width(kept))  # 2 when a wide char was dropped
+    return f'{s[:cut]}{ELLIPSIS}{RESET}{gap}'
 
 
 def strike(s: str) -> str:
@@ -162,28 +207,19 @@ def to_ascii(s: str) -> str:
     return s.translate(ASCII_TRANSLATE)
 
 
-SINGLEWIDTH_PLACEHOLDER = MIDDLE_DOT  # width-1 stand-in for an unfoldable wide char
+# Narrow glyph plus a pad: 2 columns, like the emoji it replaces.
+SINGLEWIDTH_PLACEHOLDER = f'{MIDDLE_DOT} '
 
 
 def to_singlewidth(s: str) -> str:
-    """Fold every double-width char in ``s`` to a width-1 equivalent.
+    """Replace every emoji in ``s`` with ``SINGLEWIDTH_PLACEHOLDER``.
 
-    Walks char-by-char (ANSI escape bytes are ASCII, so ``_is_wide`` is False for
-    them and they pass through untouched). For each wide char, try an NFKC
-    single-char narrow form (e.g. Fullwidth Forms -> ASCII); if none exists, emit
-    SINGLEWIDTH_PLACEHOLDER. Already-width-1 chars (including the statusline's own
-    PUA glyphs) are left unchanged, so only genuinely wide dynamic content folds."""
-    out: list[str] = []
-    for ch in s:
-        if not _is_wide(ch):
-            out.append(ch)
-            continue
-        folded = unicodedata.normalize('NFKC', ch)
-        if len(folded) == 1 and not _is_wide(folded):
-            out.append(folded)
-        else:
-            out.append(SINGLEWIDTH_PLACEHOLDER)
-    return ''.join(out)
+    Width-preserving: it runs on a finished render, so a shorter replacement
+    would pull that row's right border out of line. Other wide characters (CJK,
+    fullwidth forms) are kept and measure 2 columns, as in normal mode."""
+    if s.isascii():
+        return s
+    return ''.join(SINGLEWIDTH_PLACEHOLDER if _replaced_in_single_width(ch) else ch for ch in s)
 
 
 def apply_glyph_mode(s: str, mode: str) -> str:
@@ -193,7 +229,7 @@ def apply_glyph_mode(s: str, mode: str) -> str:
     unicode -> PUA-only non-PUA Unicode table; github -> browser-wide+PUA fold to
     EAW-narrow/ASCII (paste-safe). An unknown mode is treated as nerdfont
     (identity) — defensive; config already validates the value upstream.
-    Single-width folding is orthogonal (see ``apply_glyphs``)."""
+    Single-width mode is orthogonal (see ``apply_glyphs``)."""
     if mode == 'ascii':
         return s.translate(ASCII_TRANSLATE).translate(_SUPERSCRIPT_TO_ASCII)
     if mode == 'unicode':
@@ -204,11 +240,10 @@ def apply_glyph_mode(s: str, mode: str) -> str:
 
 
 def apply_glyphs(s: str, mode: str, single_width: bool) -> str:
-    """Combine the glyph ``mode`` with the orthogonal ``single_width`` fold.
+    """Combine the glyph ``mode`` with the orthogonal ``single_width`` replacement.
 
-    Runs ``apply_glyph_mode`` first, then folds double-width chars to width-1
-    when ``single_width`` is set, so single-width folding can pair with any
-    mode (nerdfont, ascii, or unicode)."""
+    Runs ``apply_glyph_mode`` first, then replaces emoji when ``single_width``
+    is set, so the replacement can pair with any mode."""
     out = apply_glyph_mode(s, mode)
     if single_width:
         out = to_singlewidth(out)
@@ -224,13 +259,10 @@ def _middle_ellipsis(text: str, max_w: int) -> str:
     right_vis = max_w - 1 - left_vis
 
     # Escape-free text (the common case: long prompt lines) needs no
-    # tokeniser; the cut is plain slicing, with the same wide-char trim below.
+    # tokeniser; both ends are cut by column width.
     if '\x1b' not in text:
-        prefix_s = text[:left_vis]
-        suffix_s = text[len(text) - right_vis:] if right_vis > 0 else ''
-        if _visible_width(prefix_s + ELLIPSIS + suffix_s) > max_w:
-            prefix_s = prefix_s[:-1]
-        return prefix_s + ELLIPSIS + suffix_s
+        suffix_s = cut_width(text[::-1], right_vis)[::-1]
+        return cut_width(text, left_vis) + ELLIPSIS + suffix_s
 
     # Tokenise into (is_escape, string) pairs to preserve ANSI across the cut.
     tokens: list[tuple[bool, str]] = []
@@ -250,25 +282,17 @@ def _middle_ellipsis(text: str, max_w: int) -> str:
         for is_esc, tok in toks:
             if is_esc:
                 out.append(tok)
-            elif seen < n:
-                out.append(tok)
-                seen += 1
             else:
-                break
+                seen += 2 if _is_wide(tok) else 1
+                if seen > n:
+                    break
+                out.append(tok)
         return out
 
     prefix = _take(tokens, left_vis)
     suffix = _take(list(reversed(tokens)), right_vis)
     suffix.reverse()
 
-    result = ''.join(prefix) + ELLIPSIS + ''.join(suffix)
-    if _visible_width(result) <= max_w:
-        return result
-    # Trim one visible char from prefix to fix wide-char overshoot.
-    for j in range(len(prefix) - 1, -1, -1):
-        if not _ANSI_RE.fullmatch(prefix[j]):
-            prefix.pop(j)
-            break
     return ''.join(prefix) + ELLIPSIS + ''.join(suffix)
 
 

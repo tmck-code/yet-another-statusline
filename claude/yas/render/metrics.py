@@ -161,7 +161,7 @@ def subagent_cluster_width(lines_w: int, *, tok_w: int = 5) -> int:
     column before it would have to start shedding cluster fields — the
     description truncates first under width pressure, the cluster only once
     the description is already at its floor. Mirrors
-    `Renderer.subagent_row.build_cluster(True, True)`'s plain-text width
+    `Renderer.subagent_row.build_cluster(True)`'s plain-text width
     exactly (dot + tok + sep + lines_field); see
     `subagent_cluster_field_offsets` for the matching per-field offsets.
     """

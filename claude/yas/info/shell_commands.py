@@ -14,9 +14,9 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, TypedDict
+from typing import TYPE_CHECKING, Callable, Collection, Iterable, TypedDict, TypeVar
 
 from yas.constants import SHELL_FLIGHT_FOLD_VERSION, _sanitize, claude_sessions_dir, shell_cpu_cache_path
 from yas.info import bash_inflight
@@ -25,6 +25,8 @@ from yas.info.parsecache import fold_file
 if TYPE_CHECKING:
     from yas.config import ResourceUsageConfig
     from yas.info.parsecache import TranscriptCache
+
+_T = TypeVar('_T')
 
 FIXTURE_ENV = 'YAS_SHELL_COMMANDS_FIXTURE'
 CLAUDE_NAME = 'claude'
@@ -191,9 +193,15 @@ class AgentUsage:
         )
 
 
+# `{pid: {'start', 'cpu', 't'}}`, the previous-refresh sample `current` CPU is a delta against.
+CpuSamples = dict[str, dict[str, float]]
+
+
 @dataclass(frozen=True)
 class RunningShellCommands:
     commands: tuple[ShellCommand, ...] = ()
+    # Samples this gather took, for app.py to persist; None when there is nothing to write.
+    cpu_samples: CpuSamples | None = field(default=None, compare=False)
 
     def __bool__(self) -> bool:
         return bool(self.commands)
@@ -201,19 +209,6 @@ class RunningShellCommands:
     @property
     def count(self) -> int:
         return len(self.commands)
-
-    @property
-    def longest_elapsed_s(self) -> float:
-        return max((c.elapsed_s for c in self.commands), default=0.0)
-
-    @property
-    def total_cpu_percent(self) -> float | None:
-        vals = [c.cpu_percent for c in self.commands if c.cpu_percent is not None]
-        return sum(vals) if vals else None
-
-    @property
-    def total_rss_kb(self) -> int:
-        return sum(c.rss_kb for c in self.commands)
 
     @classmethod
     def from_session(
@@ -287,7 +282,7 @@ class RunningShellCommands:
                 targets.append((current, subtree(current.pid, by_pid, kids), live))
             else:
                 targets.append((entry, tree, live))
-        cpus = cpu_percents(
+        cpus, cpu_samples = cpu_percents(
             [(target, sum(t.cpu_s for t in stats_tree)) for target, stats_tree, _ in targets],
             mode, session_id, now,
         )
@@ -304,7 +299,10 @@ class RunningShellCommands:
                 live_command=_sanitize(' '.join(live.split())),
                 work_elsewhere=runs_elsewhere(tree),
             ))
-        return cls(commands=mark_background(tuple(out), background_call_texts(transcript_path, cache)))
+        return cls(
+            commands    = mark_background(tuple(out), background_call_texts(transcript_path, cache)),
+            cpu_samples = cpu_samples,
+        )
 
 
 def _subcommand(name: str, args: list[str]) -> tuple[str, list[str]]:
@@ -412,7 +410,7 @@ def _basename(argv: str) -> str:
     return os.path.basename(first)
 
 
-def read_session_file(pid: int, needle: bytes) -> dict[str, Any] | None:
+def read_session_file(pid: int, needle: bytes) -> dict[str, object] | None:
     """Claude Code's `sessions/<pid>.json` for `pid`, or None.
 
     Only a file whose bytes contain `needle` (the session's 8-character job
@@ -435,7 +433,7 @@ def read_session_file(pid: int, needle: bytes) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def same_session(info: dict[str, Any], session_id: str) -> bool:
+def same_session(info: dict[str, object], session_id: str) -> bool:
     'True when a session file names `session_id`, or a job id equal to its first 8 characters.'
     job = session_id[:8]
     return (
@@ -445,7 +443,7 @@ def same_session(info: dict[str, Any], session_id: str) -> bool:
     )
 
 
-def same_process(entry: ProcEntry, info: dict[str, Any]) -> bool:
+def same_process(entry: ProcEntry, info: dict[str, object]) -> bool:
     """Guard against PID reuse: the process is a `claude` whose start matches the file.
 
     `procStart` is the /proc start time in clock ticks since boot, the same
@@ -457,9 +455,12 @@ def same_process(entry: ProcEntry, info: dict[str, Any]) -> bool:
         return False
     if entry.start_ticks is None:
         return True
+    start = info.get('procStart')
+    if not isinstance(start, (int, float, str)):
+        return True
     try:
-        return int(info.get('procStart')) == entry.start_ticks  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        return int(start) == entry.start_ticks
+    except ValueError:
         return True
 
 
@@ -708,9 +709,10 @@ def cpu_percents(
     mode: str,
     session_id: str,
     now: float,
-) -> list[float | None]:
+) -> tuple[list[float | None], CpuSamples | None]:
+    'CPU percent per item, and the samples to persist for the next refresh (None in `average` mode).'
     if mode == 'average':
-        return [cpu / e.elapsed_s * 100 if e.elapsed_s > 0 else None for e, cpu in items]
+        return [cpu / e.elapsed_s * 100 if e.elapsed_s > 0 else None for e, cpu in items], None
 
     path = shell_cpu_cache_path(session_id)
     try:
@@ -721,7 +723,7 @@ def cpu_percents(
         prev = {}
 
     out: list[float | None] = []
-    fresh: dict[str, dict[str, float]] = {}
+    fresh: CpuSamples = {}
     for e, cpu in items:
         start = now - e.elapsed_s
         fresh[str(e.pid)] = {'start': start, 'cpu': cpu, 't': now}
@@ -736,15 +738,7 @@ def cpu_percents(
         except (KeyError, TypeError):
             pass
         out.append(pct)
-
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-        tmp.write_text(json.dumps(fresh))
-        os.replace(tmp, path)
-    except OSError:
-        pass
-    return out
+    return out, fresh
 
 
 class _BackgroundState(TypedDict):
@@ -788,13 +782,9 @@ def background_call_texts(transcript_path: str | None, cache: TranscriptCache | 
         return []
 
 
-def background_commands(transcript_path: str | None, cache: TranscriptCache | None = None) -> set[str]:
-    return set(background_call_texts(transcript_path, cache))
-
-
 class _FlightState(TypedDict):
     # `bash_inflight.fold_line` stores JSON triples `[command, ts, background]`.
-    calls: dict[str, list[Any]]
+    calls: bash_inflight.InflightState
 
 
 def _flight_init() -> _FlightState:
@@ -813,28 +803,30 @@ def _flight_fold(state: _FlightState, lines: list[bytes]) -> _FlightState:
     return state
 
 
-def main_inflight(transcript_path: str | None, cache: TranscriptCache | None = None) -> tuple[tuple[str, float], ...]:
-    'In-flight `(command, timestamp)` Bash calls of the main transcript.'
+def _read_flight(
+    transcript_path: str | None,
+    cache: TranscriptCache | None,
+    read: Callable[[bash_inflight.InflightState], tuple[_T, ...]],
+) -> tuple[_T, ...]:
+    'Apply `read` to the main transcript\'s Bash call state; empty on any failure.'
     if not transcript_path:
         return ()
     try:
         st = os.stat(transcript_path) if cache is not None else None
         state = fold_file(cache, transcript_path, st, 'shellflight', '', _flight_init, _flight_fold, SHELL_FLIGHT_FOLD_VERSION)
-        return bash_inflight.inflight(state.get('calls', {}))
+        return read(state.get('calls', {}))
     except Exception:
         return ()
+
+
+def main_inflight(transcript_path: str | None, cache: TranscriptCache | None = None) -> tuple[tuple[str, float], ...]:
+    'In-flight `(command, timestamp)` Bash calls of the main transcript.'
+    return _read_flight(transcript_path, cache, bash_inflight.inflight)
 
 
 def main_background_texts(transcript_path: str | None, cache: TranscriptCache | None = None) -> tuple[str, ...]:
     'Command texts of the main transcript\'s unresolved background Bash calls.'
-    if not transcript_path:
-        return ()
-    try:
-        st = os.stat(transcript_path) if cache is not None else None
-        state = fold_file(cache, transcript_path, st, 'shellflight', '', _flight_init, _flight_fold, SHELL_FLIGHT_FOLD_VERSION)
-        return bash_inflight.background_texts(state.get('calls', {}))
-    except Exception:
-        return ()
+    return _read_flight(transcript_path, cache, bash_inflight.background_texts)
 
 
 def mark_background(commands: tuple[ShellCommand, ...], texts: Collection[str]) -> tuple[ShellCommand, ...]:

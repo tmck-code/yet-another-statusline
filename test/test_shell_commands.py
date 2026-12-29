@@ -6,8 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from yas import app
+from yas.app import save_cpu_samples
+from yas.config import Config
+from yas.info import SessionView
 from yas.info import shell_commands as sc
 from yas.info.shell_commands import ProcEntry, RunningShellCommands, first_command, strip_leading_cd
+from yas.session import SessionInfo
 
 NOW = 10_000.0
 CFG_AVG = SimpleNamespace(cpu='average')
@@ -192,31 +197,67 @@ def test_current_process_keeps_background_matching_on_the_chain(tmp_path):
     assert cmd.background is True
 
 
-def test_totals():
-    table = base_table(
-        pe(40, 10, wrapper('a'), cpu=10, elapsed=100, rss=1),
-        pe(41, 10, wrapper('b'), cpu=30, elapsed=200, rss=2),
-    )
-    res = run(table)
-    assert res.total_rss_kb == 3
-    assert res.total_cpu_percent == pytest.approx(25.0)
-    assert res.longest_elapsed_s == 200
-
-
 def test_current_first_none_then_value_and_pid_reuse(tmp_home):
     def table(cpu, elapsed, pid=40):
         return base_table(pe(pid, 10, wrapper('w'), cpu=cpu, elapsed=elapsed))
 
     def go(t, now):
-        return RunningShellCommands.from_session(
+        got = RunningShellCommands.from_session(
             's1', None, CFG_CUR, now=now, table=t, self_pid=30,
-        ).commands[0].cpu_percent
+        )
+        save_cpu_samples('s1', got.cpu_samples)
+        return got.commands[0].cpu_percent
 
     # first refresh has no delta: blank until a previous sample exists
     assert go(table(10, 100), NOW) is None
     assert go(table(15, 110), NOW + 10) == pytest.approx(50.0)
     # same pid, different start time: reused pid is ignored and stays blank
     assert go(table(1, 5), NOW + 20) is None
+
+
+def test_gathering_takes_cpu_samples_but_writes_nothing(tmp_home):
+    res = run(base_table(pe(40, 10, wrapper('w'), cpu=10)), cfg=CFG_CUR)
+    assert res.cpu_samples == {'40': {'start': NOW - 100.0, 'cpu': 10.0, 't': NOW}}
+    assert not sc.shell_cpu_cache_path('s1').exists()
+
+
+def test_average_mode_takes_no_cpu_samples():
+    assert run(base_table(pe(40, 10, wrapper('w'), cpu=10))).cpu_samples is None
+
+
+def test_cpu_samples_property_never_starts_the_gather(monkeypatch):
+    def fail(*_a, **_kw):
+        raise AssertionError('gathered')
+
+    monkeypatch.setattr(RunningShellCommands, 'from_session', fail)
+    view = SessionView(SessionInfo.from_dict({'session_id': 's1'}), Config())
+    assert view.cpu_samples is None
+
+
+def test_save_cpu_samples_swallows_oserror(monkeypatch):
+    def fail(*_a, **_kw):
+        raise OSError
+
+    monkeypatch.setattr(app, 'atomic_write_text', fail)
+    app.save_cpu_samples('s1', {})
+
+
+def test_render_writes_cpu_samples_for_the_next_render(tmp_home, tmp_path, monkeypatch):
+    transcript_path = tmp_path / 't.jsonl'
+    transcript_path.write_text('')
+    fixture = tmp_path / 'fx.json'
+    monkeypatch.setenv(sc.FIXTURE_ENV, str(fixture))
+    info = {'session_id': 's1', 'transcript_path': str(transcript_path)}
+    cpus = []
+    for now, cpu in ((NOW, 10), (NOW + 10, 15)):
+        table = base_table(pe(40, 10, wrapper('w'), cpu=cpu, elapsed=now - NOW + 100))
+        fixture.write_text(json.dumps({'self_pid': 30, 'processes': [p.__dict__ for p in table]}))
+        monkeypatch.setattr(sc.time, 'time', lambda: now)
+        view = SessionView(SessionInfo.from_dict(info), Config())
+        app.render(info, 160, view=view)
+        cpus.append(view.shell_commands.commands[0].cpu_percent)
+    assert cpus == [None, pytest.approx(50.0)]
+    assert set(json.loads(sc.shell_cpu_cache_path('s1').read_text())) == {'40'}
 
 
 def test_ps_time_parsing():
@@ -358,14 +399,14 @@ def test_background_scan_resumes_from_last_offset(tmp_path, tmp_home, monkeypatc
 
     tp.write_text(line('sleep 1'))
     cache = parsecache.TranscriptCache('s1')
-    assert sc.background_commands(str(tp), cache) == {'sleep 1'}
+    assert set(sc.background_call_texts(str(tp), cache)) == {'sleep 1'}
 
     with tp.open('a') as f:
         f.write(line('sleep 2'))
     seen = []
     real = sc._bg_fold
     monkeypatch.setattr(sc, '_bg_fold', lambda st, lines: (seen.extend(lines), real(st, lines))[1])
-    assert sc.background_commands(str(tp), cache) == {'sleep 1', 'sleep 2'}
+    assert set(sc.background_call_texts(str(tp), cache)) == {'sleep 1', 'sleep 2'}
     assert len(seen) == 1
 
 

@@ -11,7 +11,6 @@ import pytest
 
 import yas.config as config
 import yas.renderer as renderer
-from yas import renderer as renderer_mod
 from yas.constants import GLYPH_CTX_MARKER
 from yas.constants import (
     DEFAULT_CONTEXT_LABELS,
@@ -174,24 +173,6 @@ def test_word_starts_at_its_own_marker_and_replaces_it(used: int, word: str) -> 
     assert sum(lbl in out for lbl in L) == 1
 
 
-@pytest.fixture
-def left(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(renderer_mod, 'CONTEXT_AMOUNT_SIDE', 'left')
-
-
-@pytest.mark.parametrize('used', [0, 30_000])
-def test_word_shifts_right_of_the_amount_text(left: None, used: int) -> None:
-    out = _bar(used)
-    end = out.index(')') + 1
-    assert out.index('Smart') == end + 1
-
-
-def test_word_shifts_left_to_end_in_the_last_cell(left: None) -> None:
-    # Soft limit at the end of a short bar: the Dumb marker leaves too few cells.
-    out = _bar(150_000, bar_w=24, scale=150_000)
-    assert out.endswith('Dumb') and len(out) == 24
-
-
 def test_word_is_dropped_when_it_would_touch_the_amount_text() -> None:
     out = _bar(150_000, bar_w=15, scale=150_000)
     assert 'Dumb' not in out and '(100%)' in out and len(out) == 15
@@ -206,11 +187,6 @@ def test_word_ends_one_blank_before_a_right_side_amount(bar_w: int, scale: int) 
 
 def test_right_side_word_starts_after_one_pad_cell() -> None:
     assert _bar(0).index('Smart') == 1
-
-
-def test_word_beyond_the_bar_end_is_pulled_back_in(left: None) -> None:
-    out = _bar(150_000, bar_w=40, scale=100_000)
-    assert out.endswith('Dumb')
 
 
 def test_wide_character_word_keeps_the_bar_width() -> None:

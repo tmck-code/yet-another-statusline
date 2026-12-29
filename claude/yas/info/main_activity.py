@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from yas.info.subagents import parse_transcript
+from yas.info.subagents import Activity, parse_transcript
 
 if TYPE_CHECKING:
     from yas.info.parsecache import TranscriptCache
@@ -25,7 +25,7 @@ class MainActivity:
     kind:     str   = ''        # 'tool_use' | 'text' | 'thinking' | ''
     since:    float = 0.0       # epoch of the first line of the current message
     mtime:    float = 0.0       # transcript mtime
-    activity: tuple[str, str, dict[str, object]] = ('', '', {})  # full last_activity tuple
+    activity: Activity = Activity('', '', {})  # full last_activity
 
     @property
     def thinking(self) -> bool:
@@ -49,11 +49,10 @@ def read_main_activity(
         parsed = parse_transcript(path, cache=cache, st=st)
     except Exception:
         return MainActivity()
-    _billed, _cache_read, _out, first_ts, _model, last_activity, _end, _run_start, last_ts = parsed
     return MainActivity(
-        first_ts   = first_ts,
-        kind       = last_activity[0],
-        since      = last_ts,
+        first_ts   = parsed.first_ts,
+        kind       = parsed.last_activity.kind,
+        since      = parsed.last_activity_ts,
         mtime      = st.st_mtime,
-        activity   = last_activity,
+        activity   = parsed.last_activity,
     )

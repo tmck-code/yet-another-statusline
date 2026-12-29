@@ -10,7 +10,7 @@ import yas.renderer as renderer_mod
 import yas.session as session_mod
 import yas.info.subagents as subagents_mod
 from helper import strip_ansi
-from yas.config import Config
+from yas.config import AgentsConfig, Config
 from yas.constants import ICON_TERMINAL
 from yas.info import SessionView
 from yas.info.main_activity import MainActivity
@@ -257,7 +257,7 @@ def test_main_row_shows_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
         first_ts=now - 30, kind='thinking', since=now - 30,
         activity=('thinking', '', {}),
     ))
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
     assert main.log_text == f'{GLYPH_THINKING} thinking'
@@ -268,7 +268,7 @@ def test_main_row_shows_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_main_row_shows_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     usage = AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True)
     view = _activity_view(monkeypatch, MainActivity(), usage)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
     assert main.log_text == f'{GLYPH_WAITING} waiting'
@@ -281,7 +281,7 @@ def test_main_row_shows_bash_command_and_plus_n(monkeypatch: pytest.MonkeyPatch)
                        command='pytest -q', command_count=2)
     activity = MainActivity(kind='tool_use', activity=('tool_use', 'Bash', {'command': 'pytest -q'}))
     view = _activity_view(monkeypatch, activity, usage)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
     assert main.log_text == f'{GLYPH_TOOL} Bash[pytest -q] +1'
@@ -293,7 +293,7 @@ def test_main_row_shows_non_bash_tool_call(monkeypatch: pytest.MonkeyPatch) -> N
     usage = AgentUsage(cpu_percent=5.0, rss_kb=0, elapsed_s=20, command='make demo')
     activity = MainActivity(kind='tool_use', activity=('tool_use', 'Read', {'file_path': 'x'}))
     view = _activity_view(monkeypatch, activity, usage)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.agent_type == 'main'
     assert main.description == ''
     assert main.log_text == f'{GLYPH_TOOL} Read[x]'
@@ -307,15 +307,13 @@ def test_main_row_shows_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
     # The log column renders only alongside the resource-usage columns.
     usage = AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=False)
     view = _activity_view(monkeypatch, activity, usage)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.agent_type == 'main'
     assert main.log_text == f'{GLYPH_REPLYING} {message}'
-    # The agents layout builds main via agents_cells, which never shows a
-    # reply snippet for main (see main_agent_subagent).
-    narrow = _content_lines(layout.build_narrow(view, 80, _r))
+    narrow = _content_lines(layout.build_narrow(view, 98, _r))
     wide = _content_lines(layout.build_wide(view, _tick(), 140, _r))
-    assert not any(message in line for line in wide)
-    assert not any(message in line for line in narrow)
+    assert any(message in line for line in wide)
+    assert any(message in line for line in narrow)
 
 
 def test_main_row_waiting_while_showing_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,7 +321,7 @@ def test_main_row_waiting_while_showing_text_message(monkeypatch: pytest.MonkeyP
     activity = MainActivity(kind='text', activity=('text', message, {}))
     usage = AgentUsage(cpu_percent=0.0, rss_kb=0, elapsed_s=120, waiting=True)
     view = _activity_view(monkeypatch, activity, usage)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.log_text == f'{GLYPH_WAITING} waiting'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
     assert any('waiting' in line for line in lines)
@@ -334,7 +332,7 @@ def test_main_row_shows_stale_bash_call_without_usage(monkeypatch: pytest.Monkey
         kind='tool_use', activity=('tool_use', 'Bash', {'command': 'pytest -q'}),
     )
     view = _activity_view(monkeypatch, activity)
-    main = layout.regular_agent_cells(view, [])[0][0]
+    main = layout.agents_cells(view, [])[0][0][0]
     assert main.log_text == f'{GLYPH_TOOL} Bash[pytest -q]'
     lines = _content_lines(layout.build_narrow(view, 80, _r))
     assert any('Bash[pytest -q]' in line for line in lines)
@@ -405,3 +403,24 @@ def test_named_cohort_header_labels_never_touch(monkeypatch: pytest.MonkeyPatch,
     _inject(monkeypatch, [_make_sub()])
     spec = layout.build_wide(_labelled(_view()), _tick(), width, _r)
     _assert_no_touching_labels(spec)
+
+
+@pytest.mark.parametrize('height, shown', [(1, 0), (2, 1)])
+@pytest.mark.parametrize('width', [80, 140])
+def test_tree_max_height_counts_the_main_row(
+    monkeypatch: pytest.MonkeyPatch, width: int, height: int, shown: int,
+) -> None:
+    def render(subs: list[subagents_mod.RunningSubagent], h: int) -> list[str]:
+        _inject(monkeypatch, subs)
+        view = SessionView(_session(), Config(agents=AgentsConfig(tree_max_height=h)))
+        view.__dict__['agent_usage']      = {}
+        view.__dict__['main_activity']    = MainActivity()
+        view.__dict__['background_commands'] = {}
+        spec = (layout.build_wide(view, _tick(), width, _r) if width > 100
+                else layout.build_narrow(view, width, _r))
+        return [strip_ansi(line) for line in layout.render_layout(spec, _r)]
+
+    subs  = [_make_sub('Explore'), _make_sub('Explore')]
+    lines = render(subs, height)
+    assert sum('Explore' in line for line in lines) == shown
+    assert len(lines) == len(render([], height)) + shown

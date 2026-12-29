@@ -16,6 +16,7 @@ from yas.constants import (
     ITALIC,
     MIDDLE_DOT,
     RESET,
+    SGR_BG_FG_RGB,
     ARROW_IN_ACTIVE,
     ARROW_IN_IDLE,
     ARROW_OUT_ACTIVE,
@@ -46,7 +47,6 @@ from yas.constants import (
     CLR_YELLOW_BRT,
     DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_SOFT_LIMIT,
-    CONTEXT_AMOUNT_SIDE,
     GLYPH_CTX_EIGHTHS,
     GLYPH_CTX_MARKER,
     ACTIVITY_TEXT_CAP,
@@ -131,12 +131,21 @@ from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str,
 from yas.render.pill import Pill
 from yas.render.tasks_view import fmt_duration, select_window, total_elapsed
 from yas.session import ContextWindow, RateBucket, RateLimits
-from yas.info.subagents import BASH_TOOL_NAMES, RunningSubagent
+from yas.info.subagents import BASH_TOOL_NAMES, Activity, RunningSubagent
 from yas.info.workflows import RunningWorkflow
 from yas.info.tasks import TaskList
 from yas.info.shell_commands import AgentUsage
 from yas.config import ResourceUsageConfig
-from yas.render.text import _middle_ellipsis, _visible_width, fmt_tok, fmt_tok_fixed, strike
+from yas.render.text import (
+    _middle_ellipsis,
+    _visible_width,
+    cut_width,
+    fmt_tok,
+    fmt_tok_fixed,
+    pad_left,
+    pad_right,
+    strike,
+)
 from yas.tokens import TokenRate
 
 if TYPE_CHECKING:
@@ -175,7 +184,7 @@ def _cap_text(raw: str) -> str:
     'First line of `raw`, cut to ACTIVITY_TEXT_CAP columns plus an ellipsis.'
     raw = raw.split('\n')[0]
     if _visible_width(raw) > ACTIVITY_TEXT_CAP:
-        raw = raw[:ACTIVITY_TEXT_CAP] + ELLIPSIS
+        raw = cut_width(raw, ACTIVITY_TEXT_CAP) + ELLIPSIS
     return raw
 
 
@@ -213,12 +222,27 @@ def fit_activity(activity: str, suffix: str, width: int) -> str:
         body = activity[:-len(suffix) - 1]
         keep = width - _visible_width(suffix) - 2  # closing bracket and ellipsis
         if keep > 0:
-            return f'{body[:keep]}{ELLIPSIS}]{suffix}'
-    return activity[:max(0, width - 1)] + ELLIPSIS
+            return f'{cut_width(body, keep)}{ELLIPSIS}]{suffix}'
+    return cut_width(activity, width - 1) + ELLIPSIS
+
+
+_THINKING_STATUS = f'{GLYPH_THINKING} thinking'
+_WAITING_STATUS  = f'{GLYPH_WAITING} waiting'
+# Activity kinds whose status needs neither the tool input nor live usage.
+_KIND_STATUS: dict[str, Callable[[str], str]] = {
+    'thinking': lambda name: _THINKING_STATUS,
+    'waiting':  lambda name: _WAITING_STATUS,
+    'text':     lambda name: f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}',
+}
+
+
+def _tool_status(name: str, inp: dict[str, object]) -> str:
+    glyph, label = _tool_label(name, inp)
+    return f'{glyph} {label}'
 
 
 def agent_status_text(
-    last_activity: tuple[str, str, dict[str, object]],
+    last_activity: Activity,
     usage: AgentUsage | None = None,
 ) -> str:
     'The status text of `agent_status_parts`, suffix included.'
@@ -226,7 +250,7 @@ def agent_status_text(
 
 
 def agent_status_parts(
-    last_activity: tuple[str, str, dict[str, object]],
+    last_activity: Activity,
     usage: AgentUsage | None = None,
 ) -> tuple[str, str]:
     """The one status/activity formatter for every agent-section row.
@@ -241,27 +265,22 @@ def agent_status_parts(
     an empty suffix.
     """
     kind, name, inp = last_activity
-    if kind == 'thinking':
-        return f'{GLYPH_THINKING} thinking', ''
-    if kind == 'waiting':
-        return f'{GLYPH_WAITING} waiting', ''
-    if kind == 'text':
-        return f'{GLYPH_REPLYING} {_cap_text(name) or "replying"}', ''
+    of_kind = _KIND_STATUS.get(kind)
+    if of_kind is not None:
+        return of_kind(name), ''
     if kind == 'tool_use' and name not in BASH_TOOL_NAMES:
-        glyph, label = _tool_label(name, inp)
-        return f'{glyph} {label}', ''
+        return _tool_status(name, inp), ''
     if usage is not None:
         if usage.command:
             extra = usage.command_count - 1
             suffix = f' +{extra}' if extra > 0 else ''
             return f'{GLYPH_TOOL} Bash[{_cap_text(usage.command)}]{suffix}', suffix
         if usage.waiting:
-            return f'{GLYPH_WAITING} waiting', ''
+            return _WAITING_STATUS, ''
         if usage.thinking:
-            return f'{GLYPH_THINKING} thinking', ''
+            return _THINKING_STATUS, ''
     if kind == 'tool_use':
-        glyph, label = _tool_label(name, inp)
-        return f'{glyph} {label}', ''
+        return _tool_status(name, inp), ''
     return '', ''
 
 
@@ -315,27 +334,18 @@ def _ctx_fill_ratio(ctx: ContextWindow, soft_limit: int) -> tuple[float, float]:
 
 
 def _best_fit_cluster(
-    build_cluster: Callable[[bool, bool, bool], str],
+    build_cluster: Callable[[bool], str],
     fits: Callable[[str], bool],
 ) -> str:
     """Pick the richest subagent stats cluster that satisfies `fits`.
 
-    Shared shed ladder (Decision 10, inverted) for `Renderer.subagent_row`'s
-    anchored and right-aligned branches: timer + tok + loc is now the
-    PROTECTED unit — start from the richest form (lines+tok+model), and the
-    only rung this cluster ever sheds down to is dropping model (lines+tok
-    survive). There is no model-only or empty fallback any more; loc/tok are
-    never shed from here. The two call sites differ only in what "fits"
-    means (slack past a fixed anchor column vs. slack alongside the front
-    field), which is why `fits` is a caller-supplied predicate.
+    `build_cluster(show_model)`. Timer + tok + loc is the PROTECTED unit: model
+    is the only field this cluster sheds under width pressure. `fits` is
+    caller-supplied because the anchored and right-aligned forms of
+    `subagent_row` measure slack differently.
     """
-    cluster = build_cluster(True, True, False)  # protected floor: tok + loc, no model
-    for show_lines, show_tok, show_model in ((True, True, True),):
-        cand = build_cluster(show_lines, show_tok, show_model)
-        if fits(cand):
-            cluster = cand
-            break
-    return cluster
+    full = build_cluster(True)
+    return full if fits(full) else build_cluster(False)
 
 
 def _is_pua(ch: str) -> bool:
@@ -388,6 +398,49 @@ def clear_label_start(
         if not any(c in blocked for c in range(start, start + width)):
             return start
     return None
+
+
+# NamedTuple, not a frozen dataclass: dataclass generates its methods at every process start.
+class _RowState(NamedTuple):
+    'Per-agent values shared by the two forms of `Renderer.subagent_row`.'
+    content_width: int
+    status:        str
+    is_done:       bool
+    is_resumed:    bool
+    mark:          Callable[[str], str]  # strikes text on a finished row
+    done_clr:      str
+    name_style:    str
+    dur_s:         str
+    type_text:     str
+    short_model:   str
+    model_clr:     str
+    ctx_clr:       str
+    resume_clr:    str
+    elbow:         str  # the styled tree prefix, '' on a flat row
+    prefix_w:      int
+
+
+class _TreeColumns(NamedTuple):
+    'Column anchors of the two-line form (see `layout.tree_columns`).'
+    stats_col:    int | None
+    single:       bool
+    desc_col:     int | None
+    activity_col: int | None
+    model_w:      int | None
+    lines_w:      int | None
+
+
+class _OnelineColumns(NamedTuple):
+    'Cohort field widths of the one-line form.'
+    name_w:  int | None
+    model_w: int | None
+    lines_w: int | None
+
+
+class _Cell(NamedTuple):
+    'A styled row segment and its visible width.'
+    text:  str
+    width: int
 
 
 class UsagePlan(NamedTuple):
@@ -811,7 +864,7 @@ class Renderer:
 
         base_w      = _visible_width(_build('', rate_pct)[0])
         name_budget = max(3, max_width - base_w - 1)
-        return _build(model_name[:name_budget] + ELLIPSIS, rate_pct)
+        return _build(cut_width(model_name, name_budget) + ELLIPSIS, rate_pct)
 
     def _rate_helpers(self, rate_limits: RateLimits, gap_5h: int = 1, gap_7d: int = 1, show_icons: bool = True) -> tuple[str, str]:
         """Build the 5h and (optional) 7d limit sub-sections.
@@ -963,7 +1016,7 @@ class Renderer:
         if right_w > max_right_width and max_right_width > 0:
             _, base_w = _make_right('')
             budget    = max(3, max_right_width - base_w - 1)
-            right_text, right_w = _make_right(model_name[:budget] + ELLIPSIS)
+            right_text, right_w = _make_right(cut_width(model_name, budget) + ELLIPSIS)
         return rate_text, right_text, right_w
 
     def plugins_skills(self, skills_count: int, skills_names: str, plugin_names: str, show_icons: bool = True) -> str:
@@ -1054,7 +1107,7 @@ class Renderer:
         if not desc_text or desc_max <= 0:
             return '', 0
         if _visible_width(desc_text) > desc_max:
-            desc_text = desc_text[:desc_max - 1] + '…'  # U+2026 HORIZONTAL ELLIPSIS
+            desc_text = cut_width(desc_text, desc_max - 1) + '…'  # U+2026 HORIZONTAL ELLIPSIS
         desc_w = _visible_width(desc_text)
         if is_done:
             # Strikethrough the description (not the type/model/token fields)
@@ -1155,10 +1208,7 @@ class Renderer:
         if room < 1:  # no room for the brackets: plain cut
             return f'{self.CTX_DIM}{fit_activity(f"{head}{text}]", "", width)}{self.R}'
         if _visible_width(text) > room:
-            text = text[:room - 1]
-            while _visible_width(text) > room - 1:  # wide characters take two columns
-                text = text[:-1]
-            text += ELLIPSIS
+            text = cut_width(text, room - 1) + ELLIPSIS
         return (f'{CLR_GREY_DIM}{elbow}{self.R} {self.LABEL}{SHELL_BG_LABEL}{self.R}'
                 f'{self.CTX_DIM}[{text}]{self.R}')
 
@@ -1185,566 +1235,411 @@ class Renderer:
         resource: str = '',
         resource_w: int = 0,
     ) -> str:
-        # Tree view: a plain branch prefix ('├ ', '└ ', indented deeper) eats
-        # visible columns out of the front-field budget (between the duration
-        # and the agent name — see below), so the stats/activity anchors
-        # shift left by the same amount to keep those columns straight across
-        # mixed depths.
-        # The branch elbow now renders INLINE between the duration and the
-        # agent name (`<time> <elbow> <name>`, not `<elbow> <time> <name>`),
-        # so it occupies columns inside `content_width`/`front_w` rather than
-        # being prepended ahead of it. `content_width` therefore stays the
-        # full row width — no coordinate shift here — and `stats_col`/
-        # `tree_desc_col`/`tree_activity_col` (already absolute, row-start-
-        # relative offsets per `layout.tree_columns`) are used as-is.
-        prefix_w = _visible_width(tree_prefix)
-        # Top-level agents (tree_depth 0 — direct children of the implicit,
-        # never-rendered main thread) render their name BOLD; depth-1+ rows
-        # (their descendants) render REGULAR — no BOLD, no ITALIC. Both
-        # depths share the exact same colour (self.SKILLS while running,
-        # self.CTX_DIM once finished — set where `name_style` is used below);
-        # bold-vs-regular is the ONLY remaining visual distinction between a
-        # top-level agent and its descendants. `tree_depth` is threaded
-        # through explicitly from `layout.subagent_cells` (`tree_order_full`'s
-        # own depth) rather than re-derived from the prefix string — every
-        # tree row's prefix now starts with an elbow glyph regardless of
-        # depth, so the glyph alone can't disambiguate. A flat (non-tree) row
-        # passes NO `tree_depth` at all (``None``) and keeps its pre-existing
-        # ITALIC look — that code path is untouched, only the tree view's
-        # depth-1+ style changed from ITALIC to regular.
+        """One agent row: two-line / tree form when `twoline`, else the one-line collapse.
+
+        `content_width` is the full row width; `stats_col`, `tree_desc_col` and
+        `tree_activity_col` are absolute offsets from the row start (see
+        `layout.tree_columns`). The tree elbow in `tree_prefix` renders inline,
+        `<time> <elbow> <name>`, so it is part of the front-field budget.
+        `resource` is the styled cpu/mem/time cell; `resource_w` includes its
+        leading gap.
+        """
+        state         = self._row_state(sub, content_width, tree_prefix, tree_depth, tree_dur_w)
+        resource_cell = _Cell(resource, resource_w)
+        if twoline:
+            tree = _TreeColumns(
+                stats_col, tree_single, tree_desc_col, tree_activity_col, tree_model_w, tree_lines_w,
+            )
+            return self._twoline_row(state, sub, tree, lines, resource_cell)
+        cohort = _OnelineColumns(oneline_name_w, oneline_model_w, oneline_lines_w)
+        return self._oneline_row(state, sub, cohort, lines, resource_cell)
+
+    def _row_state(
+        self,
+        sub: RunningSubagent,
+        content_width: int,
+        tree_prefix: str,
+        tree_depth: int | None,
+        tree_dur_w: int | None,
+    ) -> _RowState:
+        'The values both forms of `subagent_row` derive from the agent itself.'
+        # Depth 0 (direct children of the never-rendered main thread) is bold,
+        # deeper tree rows regular, flat rows (no depth) italic. The depth is
+        # passed in: every tree prefix starts with an elbow, so the glyph alone
+        # cannot tell the depths apart.
         if tree_depth == 0:
             name_style = BOLD
         elif tree_depth is None:
             name_style = ITALIC
         else:
             name_style = ''
-        now         = time.time()
-        status      = subagent_status(sub)
-        is_done     = subagent_is_terminal(status)
-        # Terminal tint for the duration/name/marker fields: green for a
-        # successful finish, red for any other ending (failed, killed,
-        # stopped). Only meaningful when is_done.
-        done_clr    = self.safe if status == 'completed' else self.alert
-        # A finished row strikes through every TEXT field (duration, name,
-        # model, token/lines counts, description, activity) on top of the
-        # existing grey. `str` is the identity for the running case — SGR 9
-        # is zero-width either way, so none of the width math below shifts;
-        # `mark` is only ever applied at paint time, never to a measured
-        # string. Glyphs, elbows and padding cells are excluded: the ✓/✗
-        # marker keeps its unstruck done_clr so pass-vs-fail stays readable,
-        # and `strike` leaves a field's own pad spaces outside the escape.
-        mark        = strike if is_done else str
-        run_count   = getattr(sub, 'run_count', 0)
-        is_resumed  = (not is_done) and (getattr(sub, 'resumed', False) or run_count >= 1)
+        now       = time.time()
+        status    = subagent_status(sub)
+        is_done   = subagent_is_terminal(status)
+        run_count = getattr(sub, 'run_count', 0)
         # Pad the timer to the cohort's measured width (see
-        # `layout.tree_duration_width`). Past one hour `subagent_dur_str`
-        # grows from `M:SS` to `H:MM:SS`; without a shared width that row's
-        # elbow/name/description all shift two columns right of its siblings.
-        # No-op for a standalone row (no cohort width supplied).
-        dur_s   = subagent_dur_str(sub, now)
+        # `layout.tree_duration_width`): past one hour it grows from `M:SS` to
+        # `H:MM:SS` and would shift that row's columns right of its siblings.
+        dur_s = subagent_dur_str(sub, now)
         if tree_dur_w:
             dur_s = dur_s.rjust(tree_dur_w)
-
         # Display form keeps any bracketed context-size suffix (e.g. 'sonnet[1m]')
         # from agent frontmatter; colour lookup still keys off the bare family.
         short_model = model_display(sub.model)
         model_clr   = self.model_colour(sub.model)
         ctx_clr     = self.risk_zone_color(sub.total_input)
-
-        step      = rainbow_step()
-        c_marker  = rainbow_at(step, 12)
-        # Shared with layout's column-width measurement (see
-        # metrics.subagent_type_label). Capped at
-        # SUBAGENT_NAME_MAX so one pathological agent type can't push the
-        # model/description columns off the row (the layout's cohort
-        # measurements apply the same cap).
+        c_marker    = rainbow_at(rainbow_step(), 12)
+        # Shared with layout's column-width measurement, capped the same way so
+        # one pathological agent type cannot push the other columns off the row.
         type_text = subagent_type_label(sub)
         if _visible_width(type_text) > SUBAGENT_NAME_MAX:
-            type_text = type_text[:SUBAGENT_NAME_MAX - 1] + ELLIPSIS
+            type_text = cut_width(type_text, SUBAGENT_NAME_MAX - 1) + ELLIPSIS
+        prefix_w = _visible_width(tree_prefix)
+        return _RowState(
+            content_width = content_width,
+            status        = status,
+            is_done       = is_done,
+            is_resumed    = (not is_done) and (getattr(sub, 'resumed', False) or run_count >= 1),
+            # SGR 9 is zero-width, so `mark` is applied at paint time only and
+            # never shifts the width math. Glyphs, elbows and padding stay plain.
+            mark          = strike if is_done else str,
+            done_clr      = self.safe if status == 'completed' else self.alert,
+            name_style    = name_style,
+            dur_s         = dur_s,
+            type_text     = type_text,
+            short_model   = short_model,
+            model_clr     = model_clr,
+            ctx_clr       = ctx_clr,
+            resume_clr    = c_marker,
+            # `tree_prefix` carries its own colour codes and resets, so it is used as-is.
+            elbow         = tree_prefix if prefix_w else '',
+            prefix_w      = prefix_w,
+        )
 
-        target_w = content_width  # explicit content width supplied by the builder
+    def _name_cell(self, state: _RowState, name: str) -> str:
+        '`<time> <elbow><name>`: a finished row greys and strikes the frozen timer and the name.'
+        if state.is_done:
+            return (f'{self.CTX_DIM}{state.mark(state.dur_s)}{self.R} '
+                    f'{state.elbow}{self.CTX_DIM}{state.name_style}{state.mark(name)}{self.R}')
+        return f'{self.CTX}{state.dur_s}{self.R} {state.elbow}{self.SKILLS}{state.name_style}{name}{self.R}'
 
-        if twoline:
-            # --- line 1: duration-first identity + right-aligned cluster (D6) ---
-            # Outside tree mode there's no run-state marker here: a Done
-            # agent dims every field and freezes its duration; a running one
-            # keeps live colours and a ticking duration. In tree mode the
-            # run-state glyph rides in the name/model separator (see
-            # `mid_marker` below) rather than a leading marker column.
-            # The right cluster is `· {share%}  {tok} · {model}`; under width
-            # pressure the description truncates first, then the cluster sheds
-            # share% and then tok. The model and the front duration always stay.
-            # Tree-single mode embeds the model label directly in the front
-            # field — `<time> <elbow> <name> <marker> <model>` — immediately
-            # after the name, ahead of the ' · description' separator, padded
-            # to the cohort's widest label (tree_model_w) when a cohort-wide
-            # width is supplied, else shown unpadded (a lone row rendered
-            # outside a cohort anchor). The separator between name and model
-            # doubles as the run-state marker: '✓'/'✗' when finished, '↺' on
-            # a resumed run, a plain '·' while running — saving the leading
-            # marker column the row used to reserve. Gated on `tree_single`
-            # itself (not on `tree_desc_col` being set) so a standalone
-            # tree_single row still gets its model field. Outside tree_single
-            # the model stays in the stats cluster (see `model_str` below).
-            front_model_gap = 3 if tree_single else 0  # ' X ' marker/separator before the model field
-            front_model_str = ''
-            if tree_single:
-                front_model_str = short_model.ljust(tree_model_w) if tree_model_w else short_model
-            front_model_w = _visible_width(front_model_str)
-            # dur_s is NOT fixed-width: fmt_dur grows an extra digit past 9
-            # minutes/hours ('3m36s' is 5 chars, '40m23s' is 6), so measure
-            # the actual string rather than assuming 5 — see subagent_dur_str.
-            dur_w    = _visible_width(dur_s)
-            # dur + ' ' + elbow + type + model; the elbow sits between the
-            # duration and the name (`<time> <elbow> <name>`), so it's part
-            # of the front-field budget rather than a separate leading
-            # segment.
-            front_w  = (dur_w + 1 + prefix_w + _visible_width(type_text)
-                        + front_model_gap + front_model_w)
+    def _mid_marker(self, state: _RowState) -> str:
+        """The one-column name/model separator, which doubles as the run-state marker.
 
-            # Tree view: pad the type field so the front (duration + elbow +
-            # type + model) reaches a caller-supplied common width across the
-            # whole cohort — every row's ' · description' then starts at the
-            # same absolute column regardless of prefix depth or type-name
-            # length.
-            if tree_desc_col is not None:
-                front_w = max(front_w, tree_desc_col - 1)  # -1: leading space of ' · '
-                type_text = type_text.ljust(max(
-                    0, front_w - dur_w - 1 - prefix_w - front_model_gap - front_model_w,
-                ))
+        '✓'/'✗' when finished (never struck, so pass-vs-fail stays readable),
+        '↺' on a resumed run, a plain '·' while running.
+        """
+        if state.is_done:
+            return f'{state.done_clr}{subagent_marker_glyph(state.status)}{self.R}'
+        if state.is_resumed:
+            return f'{state.resume_clr}{BOLD}{GLYPH_SUBAGENT_RESUME}{self.R}'
+        return f'{self.LABEL}{MIDDLE_DOT}{self.R}'
 
-            # Tree single-line: the current-activity continuation moves onto
-            # line 1 as a right-hand column. The stats/model cluster right-
-            # aligns to a fixed `stats_w` (leaving a reserved activity column to
-            # its right) instead of flushing to the full content width, so the
-            # activity column starts at a consistent offset down the cohort.
-            stats_w = target_w
-            if tree_single:
-                if tree_activity_col is not None:
-                    # Caller-anchored: the cluster right-aligns so the ' · '
-                    # separator (SUBAGENT_STATS_ACTIVITY_GAP cols) lands the
-                    # activity text exactly at tree_activity_col.
-                    stats_w = max(front_w + 1, min(target_w, tree_activity_col - SUBAGENT_STATS_ACTIVITY_GAP))
-                else:
-                    # Legacy fallback (no cohort-wide anchor supplied): reserve
-                    # sized off the pre-prefix width so its absolute position
-                    # is identical at every tree depth.
-                    activity_reserve = min(48, content_width // 3)
-                    stats_w          = max(front_w + 1, target_w - activity_reserve)
+    def _twoline_front(self, state: _RowState, tree: _TreeColumns) -> _Cell:
+        """Line 1's front field: `<time> <elbow> <name>`, plus `<marker> <model>` in tree-single mode.
 
-            # `fmt_tok_fixed` (3 significant figures) instead of `fmt_tok`: a
-            # subagent-row-only formatter so every row's tok reading lands at
-            # the SAME width regardless of mantissa digit count ('7.52M' /
-            # '3.50M' / '56.8K' are all 5 chars) — never applied to the
-            # session-level input/cache/output row or day totals, which keep
-            # `fmt_tok`'s original 1-decimal behaviour. `rjust(5)`:
-            # `fmt_tok_fixed`'s own docstring caps its output at 5 visible
-            # chars ("7.52M"); below 1000 it's an unsuffixed int of at most 3
-            # digits, so 5 is the guaranteed ceiling — same "measure the
-            # ceiling" reasoning the old `fmt_tok().rjust(6)` relied on.
-            # (The `(N.N%)` session-share suffix that used to follow this
-            # field has been removed — just the bare token count now.)
-            tok_field = fmt_tok_fixed(sub.total_input).rjust(5)
-            # Self-scoped lines read/changed (Decision 10): each of read/
-            # changed sheds independently — a subagent that read but didn't
-            # write (or vice versa) shows a blank for the zero side rather
-            # than a literal '0', while the OTHER side still renders. Every
-            # blank occupies exactly the width the populated field would have
-            # (the value's own width — no glyph any more, see below), so the
-            # cluster's total width — and therefore the constant activity gap
-            # after it in tree_single mode — stays deterministic regardless of
-            # which fields are populated.
-            # A subagent with no lines data at all (lines is None or (0, 0))
-            # still reserves the field's full column width — both sides
-            # blank-padded, same as the existing per-side blanking below —
-            # rather than omitting the field, so cohort rows without data
-            # stay aligned under sibling rows that do have data. Only the
-            # width-pressure shed ladder (`build_cluster`'s `show_lines`)
-            # drops the field entirely now.
-            read_lc, changed_lc = lines if lines is not None else (0, 0)
-            if tree_single:
-                # `tree_lines_w`: the cohort's own MEASURED max fmt_tok_fixed
-                # width (`layout.tree_lines_width`), not a hardcoded guess —
-                # sized to what this cohort's read/changed counts actually
-                # need. Falls back to 5 (fmt_tok_fixed's guaranteed max width)
-                # for callers that don't supply a cohort measurement.
-                lines_w = tree_lines_w if tree_lines_w is not None else 5
-                read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, width=lines_w, fixed=True)
-            else:
-                lines_w = 0
-                read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, fixed=True)
-            # No icons here (unlike the session-level loc cell's
-            # GLYPH_LINES_READ/GLYPH_LINES_CHANGED pair) — a tight
-            # '<read> /<written>' ratio notation instead, since this field
-            # repeats once per cohort row and the icons added noise without
-            # adding information the '/' doesn't already convey. A space on
-            # both sides of the '/' keeps the two right-justified figures
-            # visually distinct.
-            read_blank_w    = _visible_width(read_s)
-            changed_blank_w = _visible_width(changed_s)
-            read_part    = read_s if (lines is not None and read_lc) else ' ' * read_blank_w
-            changed_part = changed_s if (lines is not None and changed_lc) else ' ' * changed_blank_w
-            lines_field  = f'{mark(read_part)} / {mark(changed_part)}'
-            # Whether this row has ANY lines data at all — gates whether the
-            # non-tree cluster reserves the field's width when there's
-            # nothing to show. tree_single always reserves it (see
-            # `build_cluster` below) regardless of `has_lines`.
-            has_lines = lines is not None and bool(read_lc or changed_lc)
-            if not tree_single:
-                # Tree-single mode moves the model field into the front
-                # cluster (see `front_model_str` above); the flat two-line
-                # form keeps it in the stats cluster, unchanged.
-                model_str = short_model.rjust(6)
+        Tree-single pads the model to the cohort's widest label (`model_w`);
+        outside it the model stays in the stats cluster.
+        """
+        front_model_gap = 3 if tree.single else 0  # ' X ' marker/separator before the model field
+        front_model_str = ''
+        if tree.single:
+            front_model_str = pad_right(state.short_model, tree.model_w) if tree.model_w else state.short_model
+        front_model_w = _visible_width(front_model_str)
+        # dur_s is NOT fixed-width ('3m36s' is 5 chars, '40m23s' is 6): measure it.
+        dur_w     = _visible_width(state.dur_s)
+        type_text = state.type_text
+        front_w   = (dur_w + 1 + state.prefix_w + _visible_width(type_text)
+                     + front_model_gap + front_model_w)
+        # Tree view: pad the type field so every row's ' · description' starts at
+        # the same column regardless of prefix depth or type-name length.
+        if tree.desc_col is not None:
+            front_w = max(front_w, tree.desc_col - 1)  # -1: leading space of ' · '
+            type_text = pad_right(type_text, max(
+                0, front_w - dur_w - 1 - state.prefix_w - front_model_gap - front_model_w,
+            ))
+        front_c = self._name_cell(state, type_text)
+        if tree.single:
+            model_field_clr = self.CTX_DIM if state.is_done else state.model_clr
+            front_c += f' {self._mid_marker(state)} {model_field_clr}{state.mark(front_model_str)}{self.R}'
+        return _Cell(front_c, front_w)
 
-            # Elbow sits between the duration and the name — '<time> <elbow>
-            # <name>'. `tree_prefix` (built by `layout.subagent_cells`)
-            # already carries its own per-segment bright-white/grey colour
-            # codes and RESETs — active ancestry paints white, finished paths
-            # grey — so it's used as-is, not force-tinted with CTX_DIM.
-            elbow = tree_prefix if prefix_w else ''
-            # Agent name (type_text) renders BOLD at depth 0, regular at
-            # depth 1+ (`name_style`, computed above) — the style code is
-            # opened right before the text and self.R (RESET) closes it
-            # along with the colour (open code, then a bare RESET at the
-            # end).
-            # The type/name text greys via CTX_DIM when finished, same as the
-            # model field below — only the ✓/✗ status marker keeps done_clr
-            # (green/alert) so pass-vs-fail stays visually distinguishable.
-            # The duration/elapsed field greys with the text: a finished
-            # agent's timer is frozen, so keeping it in a live colour read as
-            # if it were still ticking.
-            if is_done:
-                front_c = f'{self.CTX_DIM}{mark(dur_s)}{self.R} {elbow}{self.CTX_DIM}{name_style}{mark(type_text)}{self.R}'
-            else:
-                front_c = f'{self.CTX}{dur_s}{self.R} {elbow}{self.SKILLS}{name_style}{type_text}{self.R}'
-            if tree_single:
-                # Model sits in the front field now (see `front_model_str`
-                # above), immediately after the name/type. The single-glyph
-                # separator ahead of it doubles as the run-state marker —
-                # '✓'/'✗' when finished, '↺' on a resumed run, a plain '·'
-                # while running — always exactly one column, so the model/
-                # description columns never shift with run state.
-                model_field_clr = self.CTX_DIM if is_done else model_clr
-                if is_done:
-                    mid_marker = f'{done_clr}{subagent_marker_glyph(status)}{self.R}'
-                elif is_resumed:
-                    mid_marker = f'{c_marker}{BOLD}{GLYPH_SUBAGENT_RESUME}{self.R}'
-                else:
-                    mid_marker = f'{self.LABEL}{MIDDLE_DOT}{self.R}'
-                front_c += f' {mid_marker} {model_field_clr}{mark(front_model_str)}{self.R}'
+    def _stats_width(self, tree: _TreeColumns, front_w: int, target_w: int) -> int:
+        """The column the stats cluster right-aligns to on line 1.
 
-            # Cluster order (tree_single mode): '· tok · lines'. The model
-            # field has already moved into the front (see above) and is no
-            # longer part of this cluster. A dot-separated field precedes
-            # every field after the first — see
-            # `render.metrics.subagent_cluster_field_offsets`, the single
-            # source of truth this mirrors for the header-label anchors.
-            # Outside tree_single, the cluster still carries the model field
-            # (unchanged legacy '· lines · tok · model' order).
-            dot = f'{MIDDLE_DOT} '
+        Tree-single leaves a log column to the cluster's right, so the cohort's
+        log text starts at one offset; other forms flush to the content width.
+        """
+        if not tree.single:
+            return target_w
+        if tree.activity_col is not None:
+            # Caller-anchored: the ' · ' separator lands the log text at activity_col.
+            return max(front_w + 1, min(target_w, tree.activity_col - SUBAGENT_STATS_ACTIVITY_GAP))
+        # No cohort anchor: size the reserve off the pre-prefix width so its
+        # position is identical at every tree depth.
+        activity_reserve = min(48, target_w // 3)
+        return max(front_w + 1, target_w - activity_reserve)
 
-            def build_cluster(show_lines: bool, show_tok: bool, show_model: bool = True) -> str:
-                d = self.CTX_DIM if is_done else self.LABEL
-                # The loc read/changed field renders in the SAME grey as the
-                # activity/log column at the end of the row (`self.CTX_DIM`,
-                # theme `ctx_dim`) in both run states — it used to be the only
-                # white text on the row and drew the eye away from the tok
-                # reading beside it. Deliberately not `tok_clr`: tok keeps its
-                # risk-zone tint.
-                lines_clr = self.CTX_DIM
-                fields: list[str] = []
-                if tree_single:
-                    if show_tok:
-                        tok_clr = d if is_done else ctx_clr
-                        fields.append(f'{tok_clr}{mark(tok_field)}{self.R}')
-                    # tree_single ALWAYS reserves the lines field's width
-                    # when show_lines (width-pressure hasn't shed it) — even
-                    # with no data — so sibling rows in the cohort stay
-                    # column-aligned. The non-tree path below omits the
-                    # field entirely when there's no data (`has_lines`).
-                    if show_lines:
-                        fields.append(f'{lines_clr}{lines_field}{self.R}')
-                else:
-                    if show_lines and has_lines:
-                        fields.append(f'{lines_clr}{lines_field}{self.R}')
-                    if show_tok:
-                        tok_clr = d if is_done else ctx_clr
-                        fields.append(f'{tok_clr}{mark(tok_field)}{self.R}')
-                    if show_model:
-                        model_clr_use = d if is_done else model_clr
-                        fields.append(f'{model_clr_use}{mark(model_str)}{self.R}')
-                if not fields:
-                    return ''
-                sep = f' {d}{dot}{self.R}'
-                return f'{d}{dot}{self.R}' + sep.join(fields)
+    def _lines_field(
+        self, state: _RowState, tree: _TreeColumns, lines: tuple[int, int] | None,
+    ) -> str:
+        """The `<read> / <changed>` field of the two-line stats cluster, '' when omitted.
 
-            # Decide whether the stats cluster anchors at a fixed content
-            # column (wide layouts) or right-aligns to the content edge. The
-            # anchor only applies when even the protected floor fits within
-            # the slack to the right of `stats_col`; otherwise we fall
-            # through to the right-aligned path so very narrow widths stay
-            # sane. In tree_single mode the model field already lives in the
-            # front (not this cluster), so its own floor is unchanged (``''``,
-            # same as before); in flat mode this cluster's floor is now
-            # tok + loc with model dropped (see Decision 10 below).
-            floor_w  = _visible_width(build_cluster(False, False, False) if tree_single
-                                       else build_cluster(True, True, False))
-            anchored = stats_col is not None and (stats_w - stats_col) >= floor_w
+        A zero or missing side is blank at the width its value would take. Tree-
+        single always keeps the field so cohort rows stay aligned; the flat form
+        drops it when the agent has no lines at all.
+        """
+        read_lc, changed_lc = lines if lines is not None else (0, 0)
+        if tree.single:
+            # `lines_w` is the cohort's measured max (`layout.tree_lines_width`);
+            # 5 is fmt_tok_fixed's guaranteed ceiling.
+            lines_w = tree.lines_w if tree.lines_w is not None else 5
+            read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, width=lines_w, fixed=True)
+        else:
+            if lines is None or not (read_lc or changed_lc):
+                return ''
+            read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, fixed=True)
+        read_part    = read_s if (lines is not None and read_lc) else ' ' * _visible_width(read_s)
+        changed_part = changed_s if (lines is not None and changed_lc) else ' ' * _visible_width(changed_s)
+        return f'{state.mark(read_part)} / {state.mark(changed_part)}'
 
-            if anchored:
-                assert stats_col is not None  # narrowed by `anchored`
-                avail = stats_w - stats_col  # slack to the right of the anchor
-                # Pick the richest cluster that fits within the anchored slack.
-                # Shed ladder (Decision 10, inverted from the original):
-                # timer + tok + loc is now a PROTECTED unit that is never
-                # shed — model is the only field this cluster ever drops
-                # under width pressure. (type/name and the activity/log
-                # column shed even earlier, ahead of model — see
-                # `subagent_row`'s front-field and activity handling above/
-                # below; they are not part of this cluster.)
-                cluster = _best_fit_cluster(
-                    build_cluster, lambda cand: _visible_width(cand) <= avail,
-                )
-                cluster_w = _visible_width(cluster)
+    def _stats_cluster(
+        self,
+        state: _RowState,
+        sub: RunningSubagent,
+        tree_single: bool,
+        lines_field: str,
+        show_model: bool,
+    ) -> str:
+        """The dot-led stats cluster: '· tok · lines' in tree-single, else '· lines · tok · model'.
 
-                # Truncate the description so it stops before the stats column
-                # with at least a 1-col gap. ' · ' separator is 3 cols wide.
-                desc_text  = sub.description or ''
-                desc_max   = stats_col - front_w - 3 - 1
-                sep_desc, sep_desc_w = self._subagent_desc_tint(desc_text, desc_max, is_done)
+        `render.metrics.subagent_cluster_field_offsets` mirrors this order for
+        the header-label anchors. The lines field takes the log column's grey,
+        not the token count's risk-zone tint.
+        """
+        d = self.CTX_DIM if state.is_done else self.LABEL
+        # `fmt_tok_fixed` (3 significant figures, at most 5 chars) keeps every
+        # row's token reading the same width.
+        tok_field = fmt_tok_fixed(sub.total_input).rjust(5)
+        tok_clr   = d if state.is_done else state.ctx_clr
+        tok       = f'{tok_clr}{state.mark(tok_field)}{self.R}'
+        loc       = [f'{self.CTX_DIM}{lines_field}{self.R}'] if lines_field else []
+        if tree_single:
+            fields = [tok, *loc]
+        else:
+            fields = [*loc, tok]
+            if show_model:
+                model_clr_use = d if state.is_done else state.model_clr
+                fields.append(f'{model_clr_use}{state.mark(pad_left(state.short_model, 6))}{self.R}')
+        dot = f'{MIDDLE_DOT} '
+        sep = f' {d}{dot}{self.R}'
+        return f'{d}{dot}{self.R}' + sep.join(fields)
 
-                # Anchor the cluster's first `·` at content-offset stats_col.
-                pad1  = max(1, stats_col - front_w - sep_desc_w)
-                line1 = f'{front_c}{sep_desc}{" " * pad1}{cluster}'
-                line1 += ' ' * max(0, stats_w - _visible_width(line1))
-            else:
-                # Pick the richest cluster that fits alongside the front + a 1-col gap.
-                # Same shed ladder as the anchored branch above: model is the
-                # only field ever dropped from this cluster (tok + loc are
-                # protected — see Decision 10 above).
-                cluster = _best_fit_cluster(
-                    build_cluster,
-                    lambda cand: front_w + 1 + _visible_width(cand) <= stats_w,
-                )
-                cluster_w = _visible_width(cluster)
+    def _describe_and_cluster(
+        self,
+        state: _RowState,
+        sub: RunningSubagent,
+        tree: _TreeColumns,
+        lines: tuple[int, int] | None,
+        front: _Cell,
+    ) -> str:
+        """Line 1 up to the stats cluster: front, description, cluster.
 
-                # Fill the description into the space left over (truncates first).
-                desc_text  = sub.description or ''
-                desc_max   = stats_w - front_w - cluster_w - 1 - 3  # 1-col gap + ' · '
-                sep_desc, sep_desc_w = self._subagent_desc_tint(desc_text, desc_max, is_done)
+        The cluster anchors at `stats_col` when its protected floor fits to the
+        right of it, else right-aligns. The description truncates first.
+        """
+        stats_w     = self._stats_width(tree, front.width, state.content_width)
+        lines_field = self._lines_field(state, tree, lines)
 
-                pad1  = max(1, stats_w - front_w - sep_desc_w - cluster_w)
-                line1 = f'{front_c}{sep_desc}{" " * pad1}{cluster}'
+        def build_cluster(show_model: bool) -> str:
+            return self._stats_cluster(state, sub, tree.single, lines_field, show_model)
 
-            if tree_single:
-                # Full row precedence (highest-retained first): (1) timer +
-                # tokens + loc — the protected cluster, never shed; (2) type
-                # (`type_text`, baked into the front field below and only
-                # ever hard-capped at SUBAGENT_NAME_MAX, never width-shed);
-                # (3) model (also baked into the front field in tree_single
-                # mode via `front_model_str` — never width-shed here either;
-                # only the FLAT/non-tree_single cluster in `build_cluster`
-                # above sheds model, per Decision 10); (4) log — this
-                # activity column, appended below only when `avail_act`
-                # allows; (5) name (`sub.description`, rendered above as
-                # `sep_desc`) — the row's genuinely elastic field, truncated
-                # via `desc_max`/`stats_col` before anything else gives way.
-                # `layout.tree_columns` reserves this activity column's floor
-                # (`activity_floor`) ahead of the description's extra growth,
-                # so (4) already outranks (5) by construction; (2)/(3) never
-                # varying with width in tree_single mode trivially outranks
-                # everything that does.
-                # Append the current-activity column after the stats cluster.
-                # The model label (and, when tree_single, the share field) is
-                # now padded to a fixed width, so the cluster's own width is
-                # deterministic across rows and a CONSTANT
-                # SUBAGENT_STATS_ACTIVITY_GAP-col gap — rather than a variable
-                # fill-to-column pad — is enough to keep the activity column
-                # aligned down the cohort. The activity (tool glyph + verb, no
-                # `└` continuation marker) truncates with the usual ellipsis
-                # when tight. Dimmed like the old line 2.
-                # The gap now carries a '·' separator (' · ' plus trailing pad
-                # to the constant width) rather than bare spaces, matching the
-                # design mock's 'sonnet ·   <activity>'.
-                gap     = SUBAGENT_STATS_ACTIVITY_GAP  # ' · ' separator, no extra padding
-                dot_clr = self.CTX_DIM if is_done else self.LABEL
-                # Resource columns (cpu/mem/time) sit between the stats
-                # cluster and the activity/log column, so the log stays the
-                # last elastic field. `resource` is the styled cell; its width
-                # includes the leading gap.
-                if resource_w:
-                    avail_res = target_w - _visible_width(line1)
-                    if avail_res >= resource_w:
-                        line1 = f'{line1}{" " * SHELL_COL_GAP}{resource}'
-                # Only append the separator + activity when the row actually
-                # has room past the stats cluster — a tight side-by-side
-                # column can leave less slack than the separator itself, and
-                # appending unconditionally used to push the row past the
-                # border. The '·' renders even when the activity itself is
-                # blank (a finished row), keeping the column separator
-                # continuous down the cohort.
-                avail_act = target_w - _visible_width(line1)
-                if avail_act >= gap:
-                    act_w    = avail_act - gap
-                    activity = self._row_activity(sub)
-                    act_clr  = self._activity_clr(activity)
-                    activity = fit_activity(activity, sub.log_suffix, act_w)
-                    if is_done:
-                        activity = _strike_activity(activity)  # after truncation
-                    line1 = f'{line1} {dot_clr}{MIDDLE_DOT}{self.R} {act_clr}{activity}{self.R}'
-                line1 += ' ' * max(0, target_w - _visible_width(line1))
-                # Elbow is already embedded in front_c (between the duration
-                # and the name), so line1 needs no further prefixing here.
-                return line1
+        # Tree-single has no floor: its model lives in the front field.
+        floor_w   = 0 if tree.single else _visible_width(build_cluster(False))
+        stats_col = tree.stats_col
+        desc_text = sub.description or ''
 
-            # --- line 2: activity-only continuation, no right metrics (D6) ---
-            # The snippet grows with the spare width line 2 has (no right
-            # cluster lives here), but never past 100 cols before truncating.
-            # `target_w2`: line 2 is indented by `prefix_w` spaces below (to
-            # sit under line 1's front field), so its OWN content budget is
-            # `target_w` minus that indent — otherwise the indented row would
-            # run `prefix_w` columns past the box.
-            target_w2    = max(1, target_w - prefix_w)
-            avail2       = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
-            activity     = self._row_activity(sub)
-            act_clr2 = self._activity_clr(activity)
-            activity = fit_activity(activity, sub.log_suffix, avail2)
-            left2_w = 6 + _visible_width(activity)  # measured before the strike
-            if is_done:
+        if stats_col is not None and (stats_w - stats_col) >= floor_w:
+            avail   = stats_w - stats_col  # slack to the right of the anchor
+            cluster = _best_fit_cluster(build_cluster, lambda cand: _visible_width(cand) <= avail)
+            # The description stops before the stats column with a 1-col gap.
+            desc_max = stats_col - front.width - 3 - 1  # ' · ' is 3 cols
+            sep_desc, sep_desc_w = self._subagent_desc_tint(desc_text, desc_max, state.is_done)
+            pad1  = max(1, stats_col - front.width - sep_desc_w)
+            line1 = f'{front.text}{sep_desc}{" " * pad1}{cluster}'
+            return line1 + ' ' * max(0, stats_w - _visible_width(line1))
+
+        cluster = _best_fit_cluster(
+            build_cluster,
+            lambda cand: front.width + 1 + _visible_width(cand) <= stats_w,
+        )
+        cluster_w = _visible_width(cluster)
+        desc_max  = stats_w - front.width - cluster_w - 1 - 3  # 1-col gap + ' · '
+        sep_desc, sep_desc_w = self._subagent_desc_tint(desc_text, desc_max, state.is_done)
+        pad1 = max(1, stats_w - front.width - sep_desc_w - cluster_w)
+        return f'{front.text}{sep_desc}{" " * pad1}{cluster}'
+
+    def _twoline_row(
+        self,
+        state: _RowState,
+        sub: RunningSubagent,
+        tree: _TreeColumns,
+        lines: tuple[int, int] | None,
+        resource: _Cell,
+    ) -> str:
+        'Duration-first line 1, then either the tree-single log column or a second log line.'
+        front = self._twoline_front(state, tree)
+        line1 = self._describe_and_cluster(state, sub, tree, lines, front)
+        if tree.single:
+            return self._append_log_column(state, sub, line1, resource)
+        return f'{line1}\n{self._continuation_line(state, sub)}'
+
+    def _append_log_column(
+        self, state: _RowState, sub: RunningSubagent, line1: str, resource: _Cell,
+    ) -> str:
+        """Tree-single: append the resource cell and the log column after the stats cluster.
+
+        The log is the last elastic field. Its ' · ' separator is drawn even when
+        the log is blank, so the column stays continuous down the cohort, and is
+        omitted when the row has no room for it.
+        """
+        target_w = state.content_width
+        gap      = SUBAGENT_STATS_ACTIVITY_GAP
+        dot_clr  = self.CTX_DIM if state.is_done else self.LABEL
+        if resource.width and target_w - _visible_width(line1) >= resource.width:
+            line1 = f'{line1}{" " * SHELL_COL_GAP}{resource.text}'
+        avail_act = target_w - _visible_width(line1)
+        if avail_act >= gap:
+            activity = self._row_activity(sub)
+            act_clr  = self._activity_clr(activity)
+            activity = fit_activity(activity, sub.log_suffix, avail_act - gap)
+            if state.is_done:
                 activity = _strike_activity(activity)  # after truncation
-            left2   = (
-                f'   {self.CTX_DIM}{GLYPH_CONTINUATION}{self.R}  '
-                f'{act_clr2}{activity}{self.R}'
-            )
-            pad2    = max(0, target_w2 - left2_w)
-            line2   = f'{left2}{" " * pad2}'
+            line1 = f'{line1} {dot_clr}{MIDDLE_DOT}{self.R} {act_clr}{activity}{self.R}'
+        return line1 + ' ' * max(0, target_w - _visible_width(line1))
 
-            if prefix_w:
-                # Line 1 already carries the elbow inline (between duration
-                # and name); line 2 has no elbow of its own, but indents by
-                # the same width so its continuation glyph lines up under
-                # line 1's front field rather than under column 0.
-                return f'{line1}\n{" " * prefix_w}{line2}'
-            return f'{line1}\n{line2}'
+    def _continuation_line(self, state: _RowState, sub: RunningSubagent) -> str:
+        'Line 2: the log only, indented by the tree prefix so it sits under the front field.'
+        target_w2 = max(1, state.content_width - state.prefix_w)
+        avail2    = max(0, target_w2 - 6)  # '   '(3) + └ + '  '(2)
+        activity  = self._row_activity(sub)
+        act_clr2  = self._activity_clr(activity)
+        activity  = fit_activity(activity, sub.log_suffix, avail2)
+        left2_w   = 6 + _visible_width(activity)  # measured before the strike
+        if state.is_done:
+            activity = _strike_activity(activity)  # after truncation
+        left2 = (
+            f'   {self.CTX_DIM}{GLYPH_CONTINUATION}{self.R}  '
+            f'{act_clr2}{activity}{self.R}'
+        )
+        line2 = f'{left2}{" " * max(0, target_w2 - left2_w)}'
+        return f'{" " * state.prefix_w}{line2}' if state.prefix_w else line2
 
-        # --- one-line collapse (narrow/medium widths): mirrors the wide/tree
-        # reading order — `<time> <elbow> <name> <marker> <model> · <tok>
-        # [· <activity>]` — duration on the LEFT like the tree rows, the
-        # token count in a fixed column straight after the model, and the
-        # activity/log as the LAST (elastic) column, filling whatever slack
-        # remains when there is meaningful room (medium) and dropped
-        # entirely when there isn't (narrow). No hourglass glyph ahead of
-        # the token count and no trailing duration column. The run-state
-        # marker rides in the name/model separator, matching the tree
-        # twoline form: '✓'/'✗' when finished, '↺' on a resumed run, a
-        # plain '·' while running.
-        # `tree_prefix` self-colours (see the twoline branch above) — used as-is.
-        elbow_n   = tree_prefix if prefix_w else ''
-        dot_n_clr = self.CTX_DIM if is_done else self.LABEL
-        tok_n_clr = self.CTX_DIM if is_done else ctx_clr
-        tok_n     = fmt_tok_fixed(sub.total_input).rjust(5)
-        tok_n_w   = 3 + 5  # ' · ' + fixed 5-wide tok field
+    def _oneline_front(
+        self, state: _RowState, sub: RunningSubagent, cohort: _OnelineColumns,
+    ) -> _Cell:
+        """`<time> <elbow> <name> <marker> <model> · <tok>`, never wider than the row.
 
-        # Cohort alignment (the one-line counterpart of the twoline form's
-        # tree_desc_col / tree_model_w columns): the name and model render as
-        # fixed-width, left-justified fields sized to the cohort's widest
-        # (`oneline_name_w` / `oneline_model_w`), so the marker/model/tok
-        # separators land in the same column down every row. Under width
-        # pressure the FIELD widths shrink — name first (down to a small
-        # floor), then model — identically for every row in the cohort (the
-        # arithmetic uses only cohort-wide inputs), so rows stay
-        # column-aligned and individual names truncate with an ellipsis
-        # rather than one long row drifting its separators.
-        name_field_w  = oneline_name_w or (prefix_w + _visible_width(type_text))
-        model_field_w = oneline_model_w or _visible_width(short_model)
-        over = (_visible_width(dur_s) + 1 + name_field_w + 3 + model_field_w
-                + tok_n_w - target_w)
+        Name and model are fixed-width fields sized to the cohort's widest. Under
+        width pressure the name field shrinks first (floor 8), then the model
+        field, from cohort-wide inputs only, so rows stay column-aligned.
+        """
+        target_w = state.content_width
+        dot_clr  = self.CTX_DIM if state.is_done else self.LABEL
+        tok_clr  = self.CTX_DIM if state.is_done else state.ctx_clr
+        tok      = fmt_tok_fixed(sub.total_input).rjust(5)
+        tok_w    = 3 + 5  # ' · ' + fixed 5-wide tok field
+
+        type_text     = state.type_text
+        name_field_w  = cohort.name_w or (state.prefix_w + _visible_width(type_text))
+        model_field_w = cohort.model_w or _visible_width(state.short_model)
+        over = (_visible_width(state.dur_s) + 1 + name_field_w + 3 + model_field_w
+                + tok_w - target_w)
         if over > 0:
             shrink        = min(over, max(0, name_field_w - 8))  # 8: name floor
             name_field_w -= shrink
             over         -= shrink
         if over > 0:
             model_field_w = max(1, model_field_w - over)
-        avail_type = max(1, name_field_w - prefix_w)
+        avail_type = max(1, name_field_w - state.prefix_w)
         if _visible_width(type_text) > avail_type:
-            type_text = type_text[:avail_type - 1] + ELLIPSIS
-        type_text = type_text.ljust(avail_type)
-        if _visible_width(short_model) > model_field_w:
-            model_field = short_model[:max(1, model_field_w - 1)] + ELLIPSIS
+            type_text = cut_width(type_text, avail_type - 1) + ELLIPSIS
+        type_text = pad_right(type_text, avail_type)
+        if _visible_width(state.short_model) > model_field_w:
+            model_field = cut_width(state.short_model, max(1, model_field_w - 1)) + ELLIPSIS
         else:
-            model_field = short_model.ljust(model_field_w)
+            model_field = pad_right(state.short_model, model_field_w)
 
-        if is_done:
-            # Frozen timer and name/type both grey, same as the twoline tree
-            # form above; the ✓/✗ marker below is the only field that keeps
-            # done_clr, so pass-vs-fail stays readable.
-            front_n = f'{self.CTX_DIM}{mark(dur_s)}{self.R} {elbow_n}{self.CTX_DIM}{name_style}{mark(type_text)}{self.R}'
-        else:
-            front_n = f'{self.CTX}{dur_s}{self.R} {elbow_n}{self.SKILLS}{name_style}{type_text}{self.R}'
-        model_n_clr = self.CTX_DIM if is_done else model_clr
-        if is_done:
-            mid_n = f'{done_clr}{subagent_marker_glyph(status)}{self.R}'
-        elif is_resumed:
-            mid_n = f'{c_marker}{BOLD}{GLYPH_SUBAGENT_RESUME}{self.R}'
-        else:
-            mid_n = f'{dot_n_clr}{MIDDLE_DOT}{self.R}'
-        front_n += (f' {mid_n} {model_n_clr}{mark(model_field)}{self.R}'
-                    f' {dot_n_clr}{MIDDLE_DOT}{self.R} {tok_n_clr}{mark(tok_n)}{self.R}')
-        front_n_w = _visible_width(front_n)
+        model_clr = self.CTX_DIM if state.is_done else state.model_clr
+        front = self._name_cell(state, type_text)
+        front += (f' {self._mid_marker(state)} {model_clr}{state.mark(model_field)}{self.R}'
+                  f' {dot_clr}{MIDDLE_DOT}{self.R} {tok_clr}{state.mark(tok)}{self.R}')
+        width = _visible_width(front)
+        if width > target_w:
+            front = _middle_ellipsis(front, target_w)
+            width = _visible_width(front)
+        return _Cell(front, width)
 
-        # Never overflow the right border: when even the tok-terminated front
-        # is too wide, it truncates with a middle ellipsis before the
-        # activity is considered.
-        if front_n_w > target_w:
-            front_n   = _middle_ellipsis(front_n, target_w)
-            front_n_w = _visible_width(front_n)
+    def _add_oneline_loc(
+        self,
+        state: _RowState,
+        front: _Cell,
+        lines: tuple[int, int] | None,
+        lines_w: int | None,
+    ) -> _Cell:
+        """Append the lines read/changed pair when it fits past the front.
 
-        # LOC (read/write lines): opportunistic, not forced. The oneline form
-        # has no reserved LOC column — unlike the twoline/tree_single form,
-        # which always reserves it — so it only appears past the front
-        # (already safely fitted above) when there's genuine slack, using the
-        # SAME read/write pair format as the twoline form
-        # (`fmt_lines_pair(..., fixed=True)`) for visual consistency. Once it
-        # DOES fit, it's part of the row's rank-1 protected cluster
-        # (timer + tokens + loc) — it's placed and measured BEFORE the
-        # activity/log segment below, so activity (rank 4, sheds first) is
-        # the one that loses out to LOC for the row's remaining slack, never
-        # the other way around.
-        read_lc_n, changed_lc_n = lines if lines is not None else (0, 0)
-        has_lines_n = lines is not None and bool(read_lc_n or changed_lc_n)
-        if has_lines_n:
-            lines_w_n = oneline_lines_w if oneline_lines_w is not None else 0
-            read_s_n, changed_s_n = fmt_lines_pair(read_lc_n, changed_lc_n, width=lines_w_n, fixed=True)
-            loc_field_n = f'{mark(read_s_n)} / {mark(changed_s_n)}'
-            loc_field_w = _visible_width(loc_field_n)
-            avail_loc   = target_w - front_n_w - 3  # ' · '
-            if avail_loc >= loc_field_w:
-                front_n   += f' {dot_n_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{loc_field_n}{self.R}'
-                front_n_w += 3 + loc_field_w
+        No column is reserved for it, but once it fits it is placed before the
+        log, so the log is the field that loses the slack.
+        """
+        read_lc, changed_lc = lines if lines is not None else (0, 0)
+        if lines is None or not (read_lc or changed_lc):
+            return front
+        width_n = lines_w if lines_w is not None else 0
+        read_s, changed_s = fmt_lines_pair(read_lc, changed_lc, width=width_n, fixed=True)
+        loc_field   = f'{state.mark(read_s)} / {state.mark(changed_s)}'
+        loc_field_w = _visible_width(loc_field)
+        if state.content_width - front.width - 3 < loc_field_w:  # 3: ' · '
+            return front
+        dot_clr = self.CTX_DIM if state.is_done else self.LABEL
+        return _Cell(
+            f'{front.text} {dot_clr}{MIDDLE_DOT}{self.R} {self.CTX_DIM}{loc_field}{self.R}',
+            front.width + 3 + loc_field_w,
+        )
 
-        # Resource columns (cpu/mem/time) precede the activity/log segment, so
-        # log remains the row's last elastic field. `resource_w` includes the
-        # leading gap.
-        if resource_w and target_w - front_n_w >= resource_w:
-            front_n   += f'{" " * SHELL_COL_GAP}{resource}'
-            front_n_w += resource_w
+    def _oneline_log(self, state: _RowState, sub: RunningSubagent, used_w: int) -> _Cell:
+        'The trailing log segment: running agents only, and only with 12 or more columns free.'
+        if state.is_done:
+            return _Cell('', 0)
+        avail = state.content_width - used_w - 3  # ' · '
+        if avail < 12:
+            return _Cell('', 0)
+        activity = self._row_activity(sub)
+        act_clr  = self._activity_clr(activity)
+        activity = fit_activity(activity, sub.log_suffix, avail)
+        if not activity:
+            return _Cell('', 0)
+        return _Cell(
+            f' {self.LABEL}{MIDDLE_DOT}{self.R} {act_clr}{activity}{self.R}',
+            3 + _visible_width(activity),
+        )
 
-        # Activity/log segment: last column, running agents only, and only
-        # when at least 12 columns of slack remain past the token field — so
-        # narrow rows never show it and medium rows get the full leftover.
-        act_seg   = ''
-        act_seg_w = 0
-        if not is_done:
-            avail_n = target_w - front_n_w - 3  # ' · '
-            if avail_n >= 12:
-                activity = self._row_activity(sub)
-                act_clr_n = self._activity_clr(activity)
-                activity = fit_activity(activity, sub.log_suffix, avail_n)
-                if activity:
-                    act_seg   = f' {dot_n_clr}{MIDDLE_DOT}{self.R} {act_clr_n}{activity}{self.R}'
-                    act_seg_w = 3 + _visible_width(activity)
-        pad_n = max(0, target_w - front_n_w - act_seg_w)
-        return f'{front_n}{act_seg}{" " * pad_n}'
+    def _oneline_row(
+        self,
+        state: _RowState,
+        sub: RunningSubagent,
+        cohort: _OnelineColumns,
+        lines: tuple[int, int] | None,
+        resource: _Cell,
+    ) -> str:
+        'The narrow/medium collapse: front, lines pair, resource cell, then the elastic log.'
+        front = self._oneline_front(state, sub, cohort)
+        front = self._add_oneline_loc(state, front, lines, cohort.lines_w)
+        if resource.width and state.content_width - front.width >= resource.width:
+            front = _Cell(f'{front.text}{" " * SHELL_COL_GAP}{resource.text}', front.width + resource.width)
+        log = self._oneline_log(state, sub, front.width)
+        pad = max(0, state.content_width - front.width - log.width)
+        return f'{front.text}{log.text}{" " * pad}'
 
     def workflow_header(self, run: RunningWorkflow, content_width: int) -> str:
         """Group header for a workflow run.
@@ -1942,12 +1837,7 @@ class Renderer:
             sw    = _visible_width(subj)
             if sw > avail:
                 # Single-side ellipsis truncation by visible width.
-                acc = ''
-                for ch in subj:
-                    if _visible_width(acc + ch) > avail - 1:
-                        break
-                    acc += ch
-                subj = acc + ELLIPSIS
+                subj = cut_width(subj, avail - 1) + ELLIPSIS
                 subj_pad = max(0, avail - _visible_width(subj))
             else:
                 subj_pad = avail - sw
@@ -2138,37 +2028,33 @@ class Renderer:
 
         The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
         markers or word). Markers sit at the threshold percentages of
-        `soft_limit`. The amount text is at the `CONTEXT_AMOUNT_SIDE` end. No
+        `soft_limit`. The amount text is at the right end. No
         marker or word is drawn in the amount or in the one blank beside it.
 
         The fill is measured in eighths of a cell and the leading-edge cell is a
         partial block. A cell holding text or a marker cannot be partial: it is
-        filled from half a cell up (the first cell: from any usage).
+        filled from half a cell up (the first cell: from any usage). A marker on
+        an unfilled cell has the theme's `ctx_marker_unfilled` colour.
         """
         if bar_w <= 0:
             return ''
-        right  = CONTEXT_AMOUNT_SIDE == 'right'
         chars  = [' '] * bar_w
-        amount = fmt_tok(used) if right else f' {fmt_tok(used):>6}'
+        amount = fmt_tok(used)
         fill   = 0  # eighths of a cell
         marks: list[int] = []
         if scale > 0:
             pct    = f'({used / scale * 100:.0f}%)'
-            amount = f'{amount} {pct}' if right else f'{amount} {pct:<6}'.rstrip()
+            amount = f'{amount} {pct}'
             if used >= scale:
                 fill = bar_w * 8
             elif used > 0:
                 fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
             if soft_limit > 0:
                 marks = [t * soft_limit * bar_w // (100 * scale) for t in state_thresholds]
-        # [lo, hi) is where markers and the word may go; `start` is the amount's.
-        if right:
-            start = max(0, bar_w - len(amount) - 1)
-            lo, hi = 0, start - 1
-        else:
-            start = 0
-            lo, hi = len(amount) + 1, bar_w
-        marked = {at for at in marks if lo <= at < hi}
+        # Markers and the word go in [0, hi); `start` is the amount's.
+        start  = max(0, bar_w - len(amount) - 1)
+        hi     = start - 1
+        marked = {at for at in marks if 0 <= at < hi}
         for at in marked:
             chars[at] = GLYPH_CTX_MARKER
 
@@ -2177,10 +2063,9 @@ class Renderer:
             idx    = min(context_state_index(pct_soft, state_thresholds), len(state_labels) - 1)
             word   = state_labels[idx]
             word_w = _visible_width(word)
-            first  = max(lo, 1) if right else lo  # one blank before the word
-            at     = max(marks[idx - 1] if idx else 0, first)
+            at     = max(marks[idx - 1] if idx else 0, 1)  # one blank before the word
             at     = min(at, hi - word_w)
-            if at >= first:
+            if at >= 1:
                 text.update(range(at, at + word_w))
                 for ch in word:
                     ch_w = _visible_width(ch)
@@ -2190,7 +2075,7 @@ class Renderer:
                     chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
                     at += ch_w
 
-        span = range(start + len(amount) - len(amount.lstrip()), min(start + len(amount), bar_w))
+        span = range(start, min(start + len(amount), bar_w))
         text.update(span)
         for i in span:
             chars[i] = amount[i - start]
@@ -2208,9 +2093,11 @@ class Renderer:
             bg   = band if eighths == 8 else track
             if 0 < eighths < 8:
                 ch, fg = GLYPH_CTX_EIGHTHS[eighths - 1], band
+            elif i in marked and i not in text and eighths == 0:
+                fg = self.theme.ctx_marker_unfilled
             else:
                 fg = text_rgb_on(bg)
-            style = f'\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m'
+            style = SGR_BG_FG_RGB % (*bg, *fg)
             if style != last:
                 parts.append(style)
                 last = style
@@ -2322,10 +2209,10 @@ class Renderer:
     def openspec_bar(self, name: str, done: int, total: int, box_width: int = 80, title_w: int = 25) -> str:
         idx = zlib.crc32(name.encode()) % len(self.SPEC_GRADIENTS)
         pct = done * 100 // total
-        if len(name) > title_w:
-            title = name[:max(1, title_w - 3)] + '...'
+        if _visible_width(name) > title_w:
+            title = pad_right(cut_width(name, max(1, title_w - 3)) + '...', title_w)
         else:
-            title = name.ljust(title_w)
+            title = pad_right(name, title_w)
         suffix_visible = 7 + len(str(done)) + len(str(total))
         bar_w = max(4, (box_width - 3) - (title_w + 1) - suffix_visible)
         filled = done * bar_w // total

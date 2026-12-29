@@ -20,7 +20,7 @@ from yas.session import SessionInfo
 from yas.info.skills import LoadedSkills
 from yas.info.shell_commands import (
     MAIN_AGENT_ID, AgentUsage, RunningShellCommands, ShellCommand, main_background_texts, main_inflight,
-    mark_background, split_by_owner,
+    mark_background, split_by_owner, CpuSamples,
 )
 from yas.info.main_activity import MainActivity, read_main_activity
 from yas.info.subagents import RunningSubagent, RunningSubagents, _agent_is_live, revive_background_owner
@@ -158,6 +158,12 @@ class SessionView:
             session_inflight=self._subagent_inflight_texts,
         )
 
+    @property
+    def cpu_samples(self) -> CpuSamples | None:
+        'CPU samples of the process gather, if one ran; reading this never starts it.'
+        gathered: RunningShellCommands | None = self.__dict__.get('_shell_all')
+        return None if gathered is None else gathered.cpu_samples
+
     def _subagent_inflight_texts(self) -> set[str]:
         'In-flight Bash command texts of every running subagent (read only when needed).'
         return {text for s in self._raw_subagents.subagents if s.status == 'running'
@@ -221,7 +227,7 @@ class SessionView:
         for sub in self.subagents.subagents:
             if sub.agent_id in usage or sub.status != 'running':
                 continue
-            kind = sub.last_activity[0]
+            kind = sub.last_activity.kind
             if kind == 'waiting':
                 usage[sub.agent_id] = AgentUsage.waiting_for(self.now - sub.last_activity_ts)
                 continue

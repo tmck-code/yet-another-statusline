@@ -46,9 +46,9 @@ class TestIsWide:
     def test_ascii_not_wide(self) -> None:
         assert _is_wide('a') is False
 
-    def test_cjk_not_wide(self) -> None:
-        # CJK ideograph — outside the emoji block this function covers
-        assert _is_wide('中') is False
+    def test_cjk_is_wide(self) -> None:
+        # East Asian Wide, outside the emoji block
+        assert _is_wide('中') is True
 
     def test_emoji_is_wide(self) -> None:
         assert _is_wide('🎨') is True
