@@ -1165,6 +1165,117 @@ migrate_full_width() {
     esac
 }
 
+# migrate_context_thresholds --------------------
+# [context].thresholds is now a list of absolute token counts, and a percent list
+# (all values 99 or less) is ignored. An old percent list is rewritten in place as
+# percentages of the file's global [tokens].soft_limit.
+
+# _context_thresholds_py PYTHON TOML DRY_RUN — print what happened: "converted",
+# "would-convert", "manual" (a percent list that cannot be rewritten safely),
+# "no-tomllib" or nothing.
+_context_thresholds_py() {
+    "$1" - "$2" "$3" <<'PY'
+import copy, os, re, shutil, sys, tempfile
+
+path, dry_run = os.path.realpath(sys.argv[1]), sys.argv[2] == "1"
+with open(path, "rb") as f:
+    raw = f.read()
+
+try:
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+except ImportError:
+    if re.search(rb"(?m)^[^#\r\n]*thresholds[ \t]*=", raw):
+        print("no-tomllib")
+    sys.exit(0)
+
+def parse(data):
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+def ascending(values):
+    return all(a < b for a, b in zip(values, values[1:]))
+
+old = parse(raw)
+context = old.get("context") if old else None
+percents = context.get("thresholds") if isinstance(context, dict) else None
+if not (isinstance(percents, list) and len(percents) == 4
+        and all(type(p) is int and 1 <= p <= 99 for p in percents) and ascending(percents)):
+    sys.exit(0)
+
+tokens = old.get("tokens")
+soft_limit = tokens.get("soft_limit") if isinstance(tokens, dict) else None
+if type(soft_limit) is not int or soft_limit <= 0:
+    soft_limit = 150000
+counts = [p * soft_limit // 100 for p in percents]
+# the result must itself be a valid absolute list
+if not (counts[0] > 0 and counts[-1] > 99 and ascending(counts)):
+    sys.exit(0)
+
+expected = copy.deepcopy(old)
+expected["context"]["thresholds"] = counts
+
+key = re.compile(rb"""^([ \t]*)(?:(?:context|"context"|'context')[ \t]*\.[ \t]*)?(?:thresholds|"thresholds"|'thresholds')[ \t]*=[ \t]*\[""")
+comment_or_int = re.compile(rb"#[^\n]*|\+?[0-9][0-9_]*")
+lines = raw.splitlines(keepends=True)
+newline = b"\r\n" if b"\r\n" in raw else b"\n"
+for i, line in enumerate(lines):
+    match = key.match(line)
+    if not match:
+        continue
+    head, rest = b"".join(lines[:i]), b"".join(lines[i:])
+    # the array ends at the first "]" that is not inside a comment
+    end = next((m for m in re.compile(rb"#[^\n]*|\]").finditer(rest, match.end()) if m.group() == b"]"), None)
+    if end is None:
+        continue
+    # only the numbers change, so line breaks and comments inside the array stay
+    values = iter(counts)
+    array = comment_or_int.sub(
+        lambda m: m.group() if m.group().startswith(b"#") else b"%d" % next(values, 0),
+        rest[match.end():end.start()],
+    )
+    note = match.group(1) + b"# converted by the yas installer: thresholds are now token counts, not percentages of soft_limit" + newline
+    new = head + note + rest[:match.end()] + array + rest[end.start():]
+    # only the intended key may differ, so a match in another table or inside a
+    # multi-line string is rejected here
+    if parse(new) != expected:
+        continue
+    if not dry_run:
+        fd, tmp = tempfile.mkstemp(prefix="yas.toml.", dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    print("would-convert" if dry_run else "converted")
+    sys.exit(0)
+
+print("manual")
+PY
+}
+
+migrate_context_thresholds() {
+    local toml_path="$CLAUDE_CONFIG_DIR/yas.toml"
+    [ -f "$toml_path" ] || return 0
+
+    # In --dry-run PYTHON_BIN is a placeholder path that does not exist.
+    local py="${PYTHON_BIN:-}"
+    [ -x "$py" ] || py=$(find_python) || return 0
+
+    local result
+    result=$(_context_thresholds_py "$py" "$toml_path" "$DRY_RUN") || { fail '! could not migrate [context] thresholds — yas.toml unchanged'; return 0; }
+
+    case "$result" in
+        converted)     printf '%b  Converted [context] thresholds in %s from percentages to token counts%b\n' "$C_GREEN" "$toml_path" "$C_RESET" ;;
+        would-convert) printf '%b  Would convert [context] thresholds in %s from percentages to token counts%b\n' "$C_DIM" "$toml_path" "$C_RESET" ;;
+        manual|no-tomllib)
+            fail "! set [context] thresholds in $toml_path to token counts by hand, or remove it; percentages are ignored" ;;
+    esac
+}
+
 # migrate_layout --------------------------------
 # Move any legacy top-level state files/dirs into the consolidated
 # $CLAUDE_CONFIG_DIR/yas/ layout. Delegates entirely to the packaged migrator so
@@ -1284,6 +1395,7 @@ do_wire() {
     fold_legacy_theme
     migrate_removed_keys
     migrate_full_width
+    migrate_context_thresholds
     migrate_layout
 
     # Interactive config wizard: runs AFTER provisioning (previews need the

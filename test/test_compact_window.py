@@ -20,9 +20,9 @@ def write_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return _write
 
 
-def test_auto_setting_on_1m_model_gives_400k(write_settings) -> None:
+def test_auto_setting_on_1m_model_gives_full_window(write_settings) -> None:
     write_settings({'modelSettings': {MODEL: {'autoCompactWindow': 'auto'}}})
-    assert auto_compact_window(1_000_000, MODEL) == 400_000
+    assert auto_compact_window(1_000_000, MODEL) == 1_000_000
 
 
 def test_auto_setting_on_200k_model_gives_full_window(write_settings) -> None:
@@ -30,8 +30,8 @@ def test_auto_setting_on_200k_model_gives_full_window(write_settings) -> None:
     assert auto_compact_window(200_000, MODEL) == 200_000
 
 
-def test_missing_settings_file_uses_default() -> None:
-    assert auto_compact_window(1_000_000, MODEL) == 400_000
+def test_missing_settings_file_gives_full_window() -> None:
+    assert auto_compact_window(1_000_000, MODEL) == 1_000_000
 
 
 def test_numeric_per_model_setting_is_used(write_settings) -> None:
@@ -52,7 +52,7 @@ def test_env_var_beats_setting(write_settings, monkeypatch: pytest.MonkeyPatch) 
 
 def test_invalid_env_var_falls_through(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(AUTO_COMPACT_WINDOW_ENV, 'nope')
-    assert auto_compact_window(1_000_000, MODEL) == 400_000
+    assert auto_compact_window(1_000_000, MODEL) == 1_000_000
 
 
 def test_window_never_exceeds_model_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -60,6 +60,6 @@ def test_window_never_exceeds_model_window(monkeypatch: pytest.MonkeyPatch) -> N
     assert auto_compact_window(200_000, MODEL) == 200_000
 
 
-def test_malformed_settings_file_uses_default(write_settings, tmp_path: Path) -> None:
+def test_malformed_settings_file_gives_full_window(write_settings, tmp_path: Path) -> None:
     (tmp_path / 'settings.json').write_text('{not json')
-    assert auto_compact_window(1_000_000, MODEL) == 400_000
+    assert auto_compact_window(1_000_000, MODEL) == 1_000_000

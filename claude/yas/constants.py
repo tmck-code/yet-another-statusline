@@ -120,11 +120,6 @@ def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
 
 
-# Default auto-compact window (tokens) per model context-window size. The host
-# payload does not carry it. Sizes absent here default to the full window.
-AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
-    1_000_000: 400_000,
-}
 AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 
@@ -163,7 +158,6 @@ GLYPH_CTX_MARKER = '\u258f'
 # track, a marker in the theme's unfilled-marker colour (on the fill: black or white).
 GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
-DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
 # Schema version of the per-subagent parse fold state; bump on any state shape change.
 PARSE_FOLD_VERSION         = 5

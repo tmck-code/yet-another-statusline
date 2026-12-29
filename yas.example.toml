@@ -45,8 +45,8 @@
 #                                #   row. env: YAS_SHOW_TOKENS_OVER_TIME
 
 # [tokens]
-# soft_limit = 150000   # int > 0; tokens; narrow/medium context bar and %, and the wide bar's
-#                       #   state markers. Raise for 1M-context models.
+# soft_limit = 150000   # int > 0; tokens; narrow/medium context bar and %, and two of the
+#                       #   wide bar's markers. Raise for 1M-context models.
 # token_window = 60     # number > 0; seconds; rolling window for the token throughput (t/m) rate
 # show_day_stats = true # bool; show today's cumulative token/cost totals alongside the
 #                       #   session's, as session/day pairs. NOTE: this display toggle
@@ -102,13 +102,15 @@
 # label drawn inside the context bar (wide layout only), naming how full the
 # window is. Off by default. The threshold markers in the bar are always drawn.
 # Ported from Dumbometer (https://github.com/MaximoCorrea1/dumbometer, MIT); see
-# NOTICE. The word is driven by the soft-limit fill ratio, like the markers.
+# NOTICE. The word changes at the same token counts as the markers.
 # (env: YAS_CONTEXT_STATE / YAS_CONTEXT_LABELS / YAS_CONTEXT_THRESHOLDS)
 # state = false
 # labels = ["Smart", "Coasting", "Foggy", "Cooked", "Dumb"]  # exactly 5 non-empty words
 #                                                            # NOTE: this is [context].labels,
 #                                                            # NOT [layout].labels above.
-# thresholds = [25, 50, 70, 90]                              # exactly 4 ascending ints, 1..99
+# thresholds = [75000, 100000, 150000, 180000]               # optional; exactly 4 ascending
+#                                                            # token counts. Unset: soft_limit/2,
+#                                                            # soft_limit, 50% and 75% of the bar.
 
 # [openspec]
 # scan_depth = 1  # int >= 0; repo-levels below cwd the OpenSpec downward scan

@@ -126,7 +126,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 | `show_icons` | `YAS_SHOW_ICONS` | — | `[appearance.glyphs].show_icons` | `true` |
 | `context_state` | `YAS_CONTEXT_STATE` | — | `[context].state` | `false` |
 | `context_labels` | `YAS_CONTEXT_LABELS` | — | `[context].labels` | `Smart,Coasting,Foggy,Cooked,Dumb` |
-| `context_thresholds` | `YAS_CONTEXT_THRESHOLDS` | — | `[context].thresholds` | `25,50,70,90` |
+| `context_thresholds` | `YAS_CONTEXT_THRESHOLDS` | — | `[context].thresholds` | unset (see [Context markers](#context-state-word)) |
 | `show_render_time` | `YAS_SHOW_RENDER_TIME` | — | `[layout].show_render_time` | `false` |
 | `show_git_status` | `YAS_SHOW_GIT_STATUS` | — | `[layout].show_git_status` | `true` |
 | `show_cost` | `YAS_SHOW_COST` | — | `[layout].show_cost` | `"auto"` |
@@ -181,11 +181,33 @@ the state at a glance instead of doing percentage math. It is **off by default**
 enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
 In the wide layout the context bar holds its own text. The token count and the
-percentage are at its right end. The bar's full length is the auto-compact window
-(or the full context window when there is none), and the percentage uses the
-same value. A thin vertical marker shows where each threshold is, and each
-filled cell takes the colour of its band. The markers are drawn even when
-`context_state` is off; that option controls the word only.
+percentage are at its right end. The bar's full length is the auto-compact
+window, if you set one, and otherwise the full context window. A window larger
+than the context window is reduced to the context window. You set it with
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the `modelSettings.<id>.autoCompactWindow`
+setting or the `autoCompactWindow` setting, checked in that order. The
+percentage uses the same value.
+
+A thin vertical marker is drawn at each of four token counts:
+
+- half of `soft_limit`
+- `soft_limit`
+- 50% of the bar's full length
+- 75% of the bar's full length
+
+The four counts are used in ascending order. The band colours and the state word
+change at the same counts, compared with the used tokens. Two examples with a
+`soft_limit` of 150,000:
+
+| Bar length | Markers |
+|---|---|
+| 200K | 75K, 100K, 150K |
+| 1M | 75K, 150K, 500K, 750K |
+
+When two counts are equal, one marker is drawn and the word between them is
+never shown. In the 200K example, 150K occurs twice and `Cooked` is skipped.
+The markers are drawn even when `context_state` is off; that option controls the
+word only.
 
 The fill advances in eighths of a cell: the cell at the leading edge is drawn as
 a partial block. A cell that holds text cannot be partial, so it is filled once
@@ -198,17 +220,18 @@ drawn under the token count and percentage. The narrow and medium layouts show
 no word and no markers, and their bar fills against the `soft_limit`.
 
 - `context_labels` — exactly 5 comma-separated words (`Smart,Coasting,Foggy,Cooked,Dumb` by default).
-- `context_thresholds` — exactly 4 strictly-ascending integers in `1..99` (`25,50,70,90` by default), the start percentage of bands 2–5.
+- `context_thresholds` — optional. It replaces the four counts above with your own: exactly 4 strictly-ascending positive integers, in tokens, for example `75000,100000,150000,180000`. These are the start of states 2–5.
 
-The percentage driving the word and the markers is YAS's **soft-limit fill
-ratio**: a threshold of `50` is at half of `soft_limit` tokens. The percentage
-printed in the wide bar is a different figure (the share of the auto-compact
-window).
+Older versions read `context_thresholds` as percentages of `soft_limit`. A list
+in which every value is 99 or less is now ignored, and counted in the
+`⚠ yas.toml: N values ignored` row. The installer converts such a list in
+`yas.toml` to token counts, using the global `[tokens].soft_limit` (150,000 if
+unset). It does not convert `YAS_CONTEXT_THRESHOLDS`.
 
 > Credit: the state-word idea and its default labels/thresholds are ported from
 > [**Dumbometer**](https://github.com/MaximoCorrea1/dumbometer) by Maximo Correa
 > Rosas (MIT). See [`NOTICE`](NOTICE). Dumbometer maps the word to the *full
-> context window*; YAS maps it to the soft-limit fill ratio.
+> context window*; YAS changes it at the token counts listed above.
 
 ### `yas.toml`
 
@@ -238,7 +261,7 @@ show_icons = true
 [context]
 state = false
 labels = ["Smart", "Coasting", "Foggy", "Cooked", "Dumb"]
-thresholds = [25, 50, 70, 90]
+# thresholds = [75000, 100000, 150000, 180000]
 
 [openspec]
 scan_depth = 1

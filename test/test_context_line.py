@@ -378,7 +378,7 @@ def test_context_line_show_icons_false_over_soft_limit_drops_hourglass() -> None
 
 
 def test_context_line_window_pct_uses_auto_compact_window() -> None:
-    # 1M model, "auto" window = 400k: 55,120 tokens is 14% (matches /context),
+    # 1M model, explicit 400k auto-compact window: 55,120 tokens is 14% (matches /context),
     # not 6% of the full 1M window.
     ctx = ContextWindow(
         total_input_tokens=55_120,

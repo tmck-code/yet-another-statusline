@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 
-from yas.constants import AUTO_COMPACT_WINDOW_DEFAULTS, AUTO_COMPACT_WINDOW_ENV, settings_path
+from yas.constants import AUTO_COMPACT_WINDOW_ENV, settings_path
 
 SETTING_KEY = 'autoCompactWindow'
 
@@ -42,15 +42,14 @@ def auto_compact_window(context_window_size: int, model_id: str = '') -> int:
 
     Precedence: env `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then numeric
     `autoCompactWindow` in the user settings (`modelSettings.<model id>` first,
-    then top level), then the per-size default (`"auto"` or absent), then the
-    full window. Never exceeds `context_window_size` when that is positive.
+    then top level), then the full window (`"auto"` or absent). Never exceeds `context_window_size` when that is positive.
     Project settings are deliberately not read (untrusted, see
     `Workspace.plugins`).
     """
     window = (
         _positive_int(os.environ.get(AUTO_COMPACT_WINDOW_ENV, ''))
         or _setting_window(model_id)
-        or AUTO_COMPACT_WINDOW_DEFAULTS.get(context_window_size, context_window_size)
+        or context_window_size
     )
     if context_window_size > 0:
         return min(window, context_window_size)

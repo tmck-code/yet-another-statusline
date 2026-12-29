@@ -45,7 +45,6 @@ from yas.constants import (
     CLR_WHITE_BRT,
     CLR_YELLOW,
     CLR_YELLOW_BRT,
-    DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_SOFT_LIMIT,
     GLYPH_CTX_EIGHTHS,
     GLYPH_CTX_MARKER,
@@ -125,7 +124,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
-from yas.context_state import context_state_index
+from yas.context_state import context_state_index, default_context_positions
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
@@ -2017,18 +2016,17 @@ class Renderer:
     def _context_cells(
         self,
         used:             int,
-        pct_soft:         float,
         bar_w:            int,
         scale:            int,
         soft_limit:       int,
         state_labels:     Sequence[str] | None,
-        state_thresholds: Sequence[int],
+        state_thresholds: Sequence[int] | None,
     ) -> str:
         """The wide context bar: exactly `bar_w` cells with the text drawn on them.
 
         The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
-        markers or word). Markers sit at the threshold percentages of
-        `soft_limit`. The amount text is at the right end. No
+        markers or word). Markers, band colours and the word use the same token
+        positions: `state_thresholds`, or `default_context_positions`. The amount text is at the right end. No
         marker or word is drawn in the amount or in the one blank beside it.
 
         The fill is measured in eighths of a cell and the leading-edge cell is a
@@ -2042,6 +2040,7 @@ class Renderer:
         amount = fmt_tok(used)
         fill   = 0  # eighths of a cell
         marks: list[int] = []
+        positions = tuple(state_thresholds or default_context_positions(soft_limit, scale))
         if scale > 0:
             pct    = f'({used / scale * 100:.0f}%)'
             amount = f'{amount} {pct}'
@@ -2050,7 +2049,7 @@ class Renderer:
             elif used > 0:
                 fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
             if soft_limit > 0:
-                marks = [t * soft_limit * bar_w // (100 * scale) for t in state_thresholds]
+                marks = [p * bar_w // scale for p in positions]
         # Markers and the word go in [0, hi); `start` is the amount's.
         start  = max(0, bar_w - len(amount) - 1)
         hi     = start - 1
@@ -2060,7 +2059,7 @@ class Renderer:
 
         text: set[int] = set()  # cells holding the word or the amount
         if state_labels and scale > 0 and soft_limit > 0:
-            idx    = min(context_state_index(pct_soft, state_thresholds), len(state_labels) - 1)
+            idx    = min(context_state_index(used, positions), len(state_labels) - 1)
             word   = state_labels[idx]
             word_w = _visible_width(word)
             at     = max(marks[idx - 1] if idx else 0, 1)  # one blank before the word
@@ -2080,7 +2079,7 @@ class Renderer:
         for i in span:
             chars[i] = amount[i - start]
 
-        bands, track = self.context_bar_colors(len(state_thresholds) + 1)
+        bands, track = self.context_bar_colors(len(positions) + 1)
         parts: list[str] = []
         last = ''
         for i, ch in enumerate(chars):
@@ -2112,24 +2111,25 @@ class Renderer:
         soft_limit:       int = DEFAULT_SOFT_LIMIT,
         exceeds_200k:     bool = False,
         state_labels:     Sequence[str] | None = None,
-        state_thresholds: Sequence[int] = DEFAULT_CONTEXT_THRESHOLDS,
+        state_thresholds: Sequence[int] | None = None,
         show_icons:       bool = True,
     ) -> str:
         """Wide context cell: `!200K` badge and icon, then a `bar_w`-cell bar.
 
         `scale` is the token count at the bar's right end (the auto-compact
         window). `state_labels` adds the current state's word; the threshold
-        markers are drawn either way.
+        markers are drawn either way. `state_thresholds` overrides the default
+        marker positions, in tokens.
         """
-        fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
-        used                 = _ctx_used_tokens(ctx)
+        fill_ratio, _ = _ctx_fill_ratio(ctx, soft_limit)
+        used          = _ctx_used_tokens(ctx)
 
         badge = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
         clr   = self.risk_zone_color(used)
         if fill_ratio >= 1.0:
             clr = BOLD + clr
         icon = f'{clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-        bar  = self._context_cells(used, pct_soft, bar_w, scale, soft_limit, state_labels, state_thresholds)
+        bar  = self._context_cells(used, bar_w, scale, soft_limit, state_labels, state_thresholds)
         return f'{badge}{icon}{bar}'
 
     def context_line_compact(

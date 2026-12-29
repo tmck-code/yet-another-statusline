@@ -28,7 +28,6 @@ from yas.constants import (
     DEFAULT_CONTEXT_BAR_MAX_WIDTH,
     DEFAULT_FULL_WIDTH,
     DEFAULT_CONTEXT_STATE,
-    DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_JUSTIFY,
     DEFAULT_LABELS,
     DEFAULT_MAX_WIDTH,
@@ -474,9 +473,9 @@ def _parse_rate_limit_weights(raw: object, errors: list[str], debug: list[str]) 
 
 
 def _parse_context_thresholds(raw: object, origin: str) -> tuple[int, ...]:
-    """Exactly 4 strictly-ascending ints in 1..99 (band starts for levels 2-5).
+    """Exactly 4 strictly-ascending positive token counts (band starts for levels 2-5).
 
-    Mirrors Dumbometer's DUMBOMETER_THRESHOLDS validation.
+    A list with every value <= 99 is a legacy percentage list and is rejected.
     """
     seq = _as_seq(raw)
     if any(isinstance(x, bool) for x in seq):
@@ -487,10 +486,11 @@ def _parse_context_thresholds(raw: object, origin: str) -> tuple[int, ...]:
         raise ValueError('expected integers')
     if (
         len(nums) != 4
-        or not all(1 <= n <= 99 for n in nums)
-        or not (nums[0] < nums[1] < nums[2] < nums[3])
+        or not (0 < nums[0] < nums[1] < nums[2] < nums[3])
     ):
-        raise ValueError('expected 4 strictly ascending ints in 1..99')
+        raise ValueError('expected 4 strictly ascending positive token counts')
+    if nums[-1] <= 99:  # ascending, so every value is <= 99
+        raise ValueError('percentages are no longer accepted, expected token counts')
     return tuple(nums)
 
 
@@ -611,7 +611,7 @@ class Config:
     context_bar_max_width: int
     context_state:      bool
     context_labels:     tuple[str, ...]
-    context_thresholds: tuple[int, ...]
+    context_thresholds: tuple[int, ...] | None
     show_render_time:   bool
     show_git_status:    bool
     show_tool_uses:     bool
@@ -643,7 +643,7 @@ class Config:
         context_bar_max_width: int = DEFAULT_CONTEXT_BAR_MAX_WIDTH,
         context_state:      bool = DEFAULT_CONTEXT_STATE,
         context_labels:     tuple[str, ...] = DEFAULT_CONTEXT_LABELS,
-        context_thresholds: tuple[int, ...] = DEFAULT_CONTEXT_THRESHOLDS,
+        context_thresholds: tuple[int, ...] | None = None,
         show_render_time:   bool = False,
         show_git_status:    bool = DEFAULT_SHOW_GIT_STATUS,
         show_tool_uses:     bool = DEFAULT_SHOW_TOOL_USES,
@@ -843,7 +843,7 @@ class Config:
         context_thresholds = _resolve(
             'context_thresholds',
             _env_sources(env, 'YAS_CONTEXT_THRESHOLDS') + toml_src(context, 'thresholds'),
-            _parse_context_thresholds, DEFAULT_CONTEXT_THRESHOLDS, errors, debug)
+            _parse_context_thresholds, None, errors, debug)
 
         openspec_scan_depth = _resolve(
             'openspec_scan_depth',
