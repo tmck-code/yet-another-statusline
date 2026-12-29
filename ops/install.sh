@@ -81,13 +81,24 @@ MARKETPLACE_NAME="yet-another-statusline"
 MARKETPLACE_SOURCE="tmck-code/yet-another-statusline#${REF}"
 
 # Interactivity / TTY gating --------------------
-# Interactive is the default. We force non-interactive when YAS_NO_TTY=1 OR no
-# readable /dev/tty exists (CI safety — the installer must never block on input).
+# Interactive is the default. We force non-interactive when YAS_NO_TTY=1 OR
+# /dev/tty cannot be opened (CI safety — the installer must never block on input).
 # --dry-run is a non-mutating preview and likewise issues no prompts, so it never
 # blocks even on a real terminal. is_interactive() is safe under `set -u`: every
 # env read uses the :- default.
+#
+# INTERACTIVE is the single decision: every prompt, menu and wizard is behind it.
+# The probe OPENS /dev/tty because `[ -r /dev/tty ]` only checks permission bits,
+# which pass for a process that has no controlling terminal. The subshell keeps a
+# failed redirection silent and non-fatal.
 is_interactive() {
-    [ "$DRY_RUN" != "1" ] && [ "${YAS_NO_TTY:-}" != "1" ] && [ -r /dev/tty ]
+    [ "${YAS_NO_TTY:-}" != "1" ] || return 1
+    if ! ( exec 3<>/dev/tty ) 2>/dev/null; then
+        # --reconfigure reports its own error instead of using defaults.
+        [ "$MODE" = "reconfigure" ] || printf 'No terminal found — using defaults.\n' >&2
+        return 1
+    fi
+    [ "$DRY_RUN" != "1" ]
 }
 
 if is_interactive; then INTERACTIVE=1; else INTERACTIVE=0; fi
@@ -1059,6 +1070,101 @@ tomllib.load(open(sys.argv[1], "rb"))
     printf '%b  Commented out removed config keys in %s (see yas.example.toml)%b\n' "$C_GREEN" "$toml_path" "$C_RESET"
 }
 
+# migrate_full_width ----------------------------
+# [layout].full_width now defaults to true, and max_width only applies when it is
+# false. A yas.toml that sets max_width but not full_width gets full_width = false
+# added after the max_width line, so it renders as before.
+
+# _full_width_py PYTHON TOML DRY_RUN — print what happened: "added", "would-add",
+# "manual" (needs the key but it cannot be inserted), "no-tomllib" or nothing.
+_full_width_py() {
+    "$1" - "$2" "$3" <<'PY'
+import copy, os, re, shutil, sys, tempfile
+
+path, dry_run = os.path.realpath(sys.argv[1]), sys.argv[2] == "1"
+with open(path, "rb") as f:
+    raw = f.read()
+
+try:
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+except ImportError:
+    if b"max_width" in raw:
+        print("no-tomllib")
+    sys.exit(0)
+
+def parse(data):
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+old = parse(raw)
+layout = old.get("layout") if old else None
+if not isinstance(layout, dict) or "max_width" not in layout or "full_width" in layout:
+    sys.exit(0)
+
+expected = copy.deepcopy(old)
+expected["layout"]["full_width"] = False
+
+key = re.compile(rb"""^([ \t]*)((?:(?:layout|"layout"|'layout')[ \t]*\.[ \t]*)?)(?:max_width|"max_width"|'max_width')[ \t]*=""")
+lines = raw.splitlines(keepends=True)
+for i, line in enumerate(lines):
+    match = key.match(line)
+    if not match:
+        continue
+    indent, prefix = match.groups()
+    added = indent + (b"layout." if prefix else b"") + b"full_width = false  # added by the yas installer: full_width now defaults to true, which ignores max_width"
+    body = line.rstrip(b"\r\n")
+    eol = line[len(body):]
+    newline = eol or (b"\r\n" if b"\r\n" in raw else b"\n")
+    new = b"".join(lines[:i] + [body, newline, added, eol] + lines[i + 1:])
+    # only the intended key may differ, so a match in another table or inside a
+    # multi-line string is rejected here
+    if parse(new) != expected:
+        continue
+    if not dry_run:
+        fd, tmp = tempfile.mkstemp(prefix="yas.toml.", dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    print("would-add" if dry_run else "added")
+    sys.exit(0)
+
+print("manual")
+PY
+}
+
+migrate_full_width() {
+    local toml_path="$CLAUDE_CONFIG_DIR/yas.toml"
+    local settings="$CLAUDE_CONFIG_DIR/settings.json"
+
+    # In --dry-run PYTHON_BIN is a placeholder path that does not exist.
+    local py="${PYTHON_BIN:-}"
+    [ -x "$py" ] || py=$(find_python) || return 0
+
+    # The env block overrides yas.toml and is the user's to edit: warn only.
+    if [ -n "$(PYTHON_BIN="$py" json_py get-key "$settings" env.YAS_MAX_WIDTH 2>/dev/null)" ] \
+        && [ -z "$(PYTHON_BIN="$py" json_py get-key "$settings" env.YAS_FULL_WIDTH 2>/dev/null)" ]; then
+        fail '! YAS_MAX_WIDTH in settings.json env is ignored unless YAS_FULL_WIDTH=0 (or [layout] full_width = false) is set'
+    fi
+
+    [ -f "$toml_path" ] || return 0
+
+    local result
+    result=$(_full_width_py "$py" "$toml_path" "$DRY_RUN") || { fail '! could not migrate max_width — yas.toml unchanged'; return 0; }
+
+    case "$result" in
+        added)     printf '%b  Added full_width = false to %s so max_width still applies%b\n' "$C_GREEN" "$toml_path" "$C_RESET" ;;
+        would-add) printf '%b  Would add full_width = false to %s so max_width still applies%b\n' "$C_DIM" "$toml_path" "$C_RESET" ;;
+        manual|no-tomllib)
+            fail "! add full_width = false under [layout] in $toml_path by hand, or max_width is ignored" ;;
+    esac
+}
+
 # migrate_layout --------------------------------
 # Move any legacy top-level state files/dirs into the consolidated
 # $CLAUDE_CONFIG_DIR/yas/ layout. Delegates entirely to the packaged migrator so
@@ -1177,6 +1283,7 @@ do_wire() {
     # PYTHON_BIN (toml parse check / the migrator itself), so they sit here.
     fold_legacy_theme
     migrate_removed_keys
+    migrate_full_width
     migrate_layout
 
     # Interactive config wizard: runs AFTER provisioning (previews need the
