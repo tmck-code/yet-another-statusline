@@ -48,16 +48,6 @@ def order(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> tu
     return request.param
 
 
-@pytest.fixture
-def left(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'left')
-
-
-@pytest.fixture
-def right(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'right')
-
-
 def _info(context_tokens: int | None = None) -> dict[str, object]:
     info = json.loads(SESSION.read_text())
     # No session id: it is overlaid on the top border and would hide junctions.
@@ -207,32 +197,17 @@ def test_bar_reaches_the_cap_before_skills_gets_more_than_its_minimum(
     _assert_square(spec, width)
 
 
-@pytest.mark.parametrize('used', [0, 5, 900, 20_000])
 @pytest.mark.parametrize('bar_w', [15, 23, 60])
-def test_no_marker_in_the_amount_field(left: None, used: int, bar_w: int) -> None:
-    # Thresholds this low put every marker under the amount text.
-    bar   = R.context_line(_ctx(used), bar_w, 200_000, 150_000, state_thresholds=(1, 2, 3, 4), show_icons=False)
-    plain = strip_ansi(bar)
-    # Cell 0 may hold a one-eighth leading edge, which is the same glyph.
-    assert GLYPH_CTX_MARKER not in plain[1:plain.index(')') + 2]
-
-
-@pytest.mark.parametrize('bar_w', [15, 23, 60])
-def test_no_marker_in_a_right_side_amount_field(right: None, bar_w: int) -> None:
+def test_no_marker_in_a_right_side_amount_field(bar_w: int) -> None:
     # Thresholds this high put every marker under the amount text.
     bar = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96, 97, 98, 99), show_icons=False)
     assert GLYPH_CTX_MARKER not in strip_ansi(bar)
 
 
-def test_right_side_amount_leaves_the_left_markers_visible(right: None) -> None:
+def test_right_side_amount_leaves_the_left_markers_visible() -> None:
     plain = ''.join(ch for ch, _ in _paint(0, 60, 200_000))
     assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [11, 22, 31, 40]
     assert plain.endswith(' 0 (0%) ')
-
-
-def test_markers_past_the_amount_field_are_drawn(left: None) -> None:
-    plain = ''.join(ch for ch, _ in _paint(0, 60, 200_000))
-    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [22, 31, 40]
 
 
 def test_skills_cell_is_clipped_to_its_minimum_before_dropping() -> None:
@@ -313,7 +288,6 @@ def test_fill_is_the_share_of_the_scale(used: int, filled: int) -> None:
     assert _filled(cells) == filled
 
 
-@pytest.mark.parametrize('side', ['left', 'right'])
 @pytest.mark.parametrize('used, expected', [
     (0, [0] * 40),
     (1, [1] + [0] * 39),                  # any usage shows one eighth
@@ -321,15 +295,13 @@ def test_fill_is_the_share_of_the_scale(used: int, filled: int) -> None:
     (101_875, [8] * 20 + [3] + [0] * 19),  # mid-cell edge
     (200_000, [8] * 40),
 ])
-def test_fill_in_eighths(monkeypatch: pytest.MonkeyPatch, side: str, used: int, expected: list[int]) -> None:
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', side)
+def test_fill_in_eighths(used: int, expected: list[int]) -> None:
     # Cell 20 and cell 0 hold neither a marker nor text in a 40-cell bar.
     assert _eighths(used, 40) == expected
 
 
-@pytest.mark.parametrize('side, cell', [('left', 3), ('right', 36)])
-def test_edge_in_a_text_cell_moves_by_whole_cells(monkeypatch: pytest.MonkeyPatch, side: str, cell: int) -> None:
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', side)
+def test_edge_in_a_text_cell_moves_by_whole_cells() -> None:
+    cell = 36
     for eighth in range(8):
         got = _eighths(cell * 5_000 + eighth * 625, 40)
         assert got[cell] == (8 if eighth >= 4 else 0), eighth
@@ -464,3 +436,36 @@ def test_justify_widens_token_gaps_to_the_cap_without_moving_drop_points() -> No
 def test_justify_leaves_session_only_tokens_unpadded() -> None:
     off, on = (_cells(_spec(Config(justify=j, show_day_stats=False), 200)) for j in (False, True))
     assert _named(on)['tokens'] == _named(off)['tokens']
+
+
+# A marker is drawn in the theme's unfilled-marker colour on the track and keeps its contrast colour on the fill.
+
+def _marker_colour(used: int) -> tuple[str, str]:
+    '(foreground, background) of the second marker of a 50-cell bar, 400 tokens per eighth at 160K.'
+    bar  = R.context_line(_ctx(used), 50, 160_000, 150_000, show_icons=False)
+    seen = [
+        (m.group(2), m.group(1))
+        for m in re.finditer(r'\x1b\[48;2;([\d;]+)m\x1b\[38;2;([\d;]+)m([^\x1b]*)', bar)
+        for ch in m.group(3)
+        if ch == GLYPH_CTX_MARKER
+    ]
+    return seen[1]
+
+
+def _marker_cell() -> int:
+    plain = strip_ansi(R.context_line(_ctx(0), 50, 160_000, 150_000, show_icons=False))
+    return [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER][1]
+
+
+@pytest.mark.parametrize('eighths, filled', [
+    pytest.param(-8, False, id='unfilled'),
+    pytest.param(16, True, id='filled'),
+    pytest.param(3, False, id='boundary-under-half'),
+    pytest.param(4, True, id='boundary-half'),
+])
+def test_marker_colour_follows_the_fill(eighths: int, filled: bool) -> None:
+    fg, bg = _marker_colour((_marker_cell() * 8 + eighths) * 400)
+    track  = ';'.join(map(str, R.context_bar_colors(5)[1]))
+    marker = ';'.join(map(str, R.theme.ctx_marker_unfilled))
+    assert (bg != track) is filled
+    assert fg == (';'.join(map(str, text_rgb_on(tuple(map(int, bg.split(';')))))) if filled else marker)

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 RGB = tuple[int, int, int]
 
+BLACK: RGB = (0, 0, 0)
+
 
 def fg(r: int, g: int, b: int) -> str:
     return f'\033[38;2;{r};{g};{b}m'
@@ -60,7 +62,7 @@ class Theme(_Frozen):
         'safe', 'warn', 'alert', 'yellow', 'tok_arrow',
         'models',
         'pill_fg_dark', 'pill_fg_light',
-        'grad_stops', 'grey_rgb', 'spark_stops', 'spec_gradients', 'spec_empty_ansi',
+        'grad_stops', 'grey_rgb', 'ctx_marker_unfilled', 'spark_stops', 'spec_gradients', 'spec_empty_ansi',
     )
 
     name:            str
@@ -99,6 +101,7 @@ class Theme(_Frozen):
     pill_fg_light:   RGB
     grad_stops:      tuple[tuple[float, RGB], ...]
     grey_rgb:        RGB
+    ctx_marker_unfilled: RGB
     spark_stops:     tuple[tuple[float, RGB], ...]
     spec_gradients:  tuple[tuple[RGB, RGB, RGB], ...]
     spec_empty_ansi: str
@@ -146,6 +149,8 @@ class Theme(_Frozen):
         # Gradients
         grad_stops:      tuple[tuple[float, RGB], ...],
         grey_rgb:        RGB,
+        # Threshold marker on the unfilled part of the context bar
+        ctx_marker_unfilled: RGB,
         spark_stops:     tuple[tuple[float, RGB], ...],
         spec_gradients:  tuple[tuple[RGB, RGB, RGB], ...],
         spec_empty_ansi: str,
@@ -187,6 +192,7 @@ class Theme(_Frozen):
         s(self, 'pill_fg_light', pill_fg_light)
         s(self, 'grad_stops', grad_stops)
         s(self, 'grey_rgb', grey_rgb)
+        s(self, 'ctx_marker_unfilled', ctx_marker_unfilled)
         s(self, 'spark_stops', spark_stops)
         s(self, 'spec_gradients', spec_gradients)
         s(self, 'spec_empty_ansi', spec_empty_ansi)
@@ -277,6 +283,7 @@ CLAUDE_DARK = Theme(
         (1.00, (170,  60, 210)),
     ),
     grey_rgb    = (108, 108, 108),
+    ctx_marker_unfilled = (168, 168, 168),  # label
     spark_stops = (
         (0.00, (179,  46,  32)),
         (0.50, (200,  55,  40)),
@@ -385,6 +392,7 @@ CLAUDE_LIGHT = Theme(
         (1.00, (128,  45, 158)),
     ),
     grey_rgb    = (160, 160, 160),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (145,  35,  25)),
         (0.50, (165,  45,  32)),
@@ -493,6 +501,7 @@ DRACULA = Theme(
         (1.00, (255, 121, 198)),
     ),
     grey_rgb    = (144, 145, 148),
+    ctx_marker_unfilled = (155, 156, 162),  # label
     spark_stops = (
         (0.00, (212,  76,  79)),
         (0.50, (234,  81,  82)),
@@ -631,6 +640,7 @@ DRACULA_LIGHT = Theme(
     # The fade target a gradient blends toward past its fill point, so it is the
     # "spent" end of the bar and has to be light here, not dark.
     grey_rgb    = (198, 193, 180),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (150,   0,   0)),
         (0.50, (185,   0,   0)),
@@ -739,6 +749,7 @@ GRUVBOX_DARK = Theme(
         (1.00, (177,  98, 134)),
     ),
     grey_rgb    = (138, 130, 109),
+    ctx_marker_unfilled = (150, 145, 130),  # label
     spark_stops = (
         (0.00, (209,  66,  50)),
         (0.50, (230,  70,  51)),
@@ -846,6 +857,7 @@ GRUVBOX_LIGHT = Theme(
         (1.00, (177,  98, 134)),
     ),
     grey_rgb    = (156, 148, 126),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (176,  48,  45)),
         (0.50, (166,  24,  25)),
@@ -953,6 +965,7 @@ NORD = Theme(
         (1.00, (180, 142, 173)),
     ),
     grey_rgb    = (131, 137, 148),
+    ctx_marker_unfilled = (236, 239, 244),  # white_brt
     spark_stops = (
         (0.00, (162,  88,  98)),
         (0.50, (176,  92, 102)),
@@ -1060,6 +1073,7 @@ ONE_DARK = Theme(
         (1.00, (198, 120, 221)),
     ),
     grey_rgb    = (106, 111, 122),
+    ctx_marker_unfilled = (128, 133, 143),  # label
     spark_stops = (
         (0.00, (187,  95, 104)),
         (0.50, (206, 102, 110)),
@@ -1167,6 +1181,7 @@ ONE_LIGHT = Theme(
         (1.00, (200, 100, 210)),
     ),
     grey_rgb    = (145, 146, 150),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (227,  98,  92)),
         (0.50, (225,  80,  72)),
@@ -1274,6 +1289,7 @@ SOLARIZED_DARK = Theme(
         (1.00, (215,  65, 135)),
     ),
     grey_rgb    = ( 66,  96, 102),
+    ctx_marker_unfilled = (147, 161, 161),  # tok_day
     spark_stops = (
         (0.00, (162,  69,  28)),
         (0.50, (183,  72,  25)),
@@ -1381,6 +1397,7 @@ SOLARIZED_LIGHT = Theme(
         (1.00, (215,  65, 135)),
     ),
     grey_rgb    = (170, 178, 172),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (213, 109,  63)),
         (0.50, (208,  92,  42)),
@@ -1488,6 +1505,7 @@ TOKYO_NIGHT = Theme(
         (1.00, (173, 142, 230)),
     ),
     grey_rgb    = ( 98, 102, 126),
+    ctx_marker_unfilled = (172, 176, 208),  # white_brt
     spark_stops = (
         (0.00, (209, 103, 125)),
         (0.50, (232, 112, 136)),
@@ -1595,6 +1613,7 @@ PALENIGHT = Theme(
         (1.00, (199, 146, 234)),
     ),
     grey_rgb    = (124, 126, 135),
+    ctx_marker_unfilled = (141, 144, 155),  # label
     spark_stops = (
         (0.00, (212, 120, 129)),
         (0.50, (234, 130, 138)),
@@ -1703,6 +1722,7 @@ CATPPUCCIN_LATTE = Theme(
         (1.00, (234, 118, 203)),
     ),
     grey_rgb    = (158, 160, 175),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (216,  60,  95)),
         (0.50, (213,  38,  76)),
@@ -1810,6 +1830,7 @@ CATPPUCCIN_MOCHA = Theme(
         (1.00, (245, 194, 231)),
     ),
     grey_rgb    = (118, 122, 145),
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (200, 117, 144)),
         (0.50, (222, 128, 156)),

@@ -757,14 +757,14 @@ def test_main_inflight_survives_cached_state_without_calls(tmp_path: Path) -> No
     assert [c for c, _ in main_inflight(str(path), cache)] == ['sleep 8']
 
 
-def test_background_commands_survive_cached_state_without_cmds(tmp_path: Path) -> None:
-    from yas.info.shell_commands import background_commands
+def test_background_call_texts_survive_cached_state_without_cmds(tmp_path: Path) -> None:
+    from yas.info.shell_commands import background_call_texts
     path = tmp_path / 't.jsonl'
     path.write_text(_use('t1', 'sleep 1', 5, bg=True) + '\n')
     cache = TranscriptCache('sess')
-    assert background_commands(str(path), cache) == {'sleep 1'}
+    assert set(background_call_texts(str(path), cache)) == {'sleep 1'}
 
     _fold_rec(cache, path, 'shellbg')['state'].clear()
     with path.open('a') as f:
         f.write(_use('t2', 'sleep 2', 6, bg=True) + '\n')
-    assert background_commands(str(path), cache) == {'sleep 2'}
+    assert set(background_call_texts(str(path), cache)) == {'sleep 2'}

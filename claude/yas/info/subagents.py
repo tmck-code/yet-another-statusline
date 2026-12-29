@@ -467,8 +467,27 @@ def _collect_task_notifications(
     return result
 
 
-_ParseTuple = tuple[int, int, int, float, str, tuple[str, str, dict[str, object]], float, float, float]
-_EMPTY_PARSE: _ParseTuple = (0, 0, 0, 0.0, '', ('', '', {}), 0.0, 0.0, 0.0)
+class Activity(NamedTuple):
+    'Last activity of a transcript.'
+    kind: str                  # 'tool_use' | 'text' | 'thinking' | 'waiting' | ''
+    name: str                  # tool name for 'tool_use', first line for 'text'
+    inp:  dict[str, object]    # tool input for 'tool_use'
+
+
+class ParseResult(NamedTuple):
+    'Metrics of one transcript (see parse_transcript).'
+    billed_in:        int
+    cache_read_in:    int
+    output:           int
+    first_ts:         float
+    model:            str
+    last_activity:    Activity
+    end_ts:           float
+    run_start_ts:     float
+    last_activity_ts: float
+
+
+_EMPTY_PARSE = ParseResult(0, 0, 0, 0.0, '', Activity('', '', {}), 0.0, 0.0, 0.0)
 
 
 # Text Claude Code writes, as a `user` record, when a run is stopped (user
@@ -626,8 +645,8 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
     return state
 
 
-def _parse_result(state: dict[str, Any], totals_only: bool) -> _ParseTuple:
-    """Derive the 8-tuple from a walk state."""
+def _parse_result(state: dict[str, Any], totals_only: bool) -> ParseResult:
+    """Derive the ParseResult from a walk state."""
     usage_by_id = state['usage']
     # Each usage block is the CUMULATIVE prompt for that turn, so the
     # last-inserted id already carries the totals; never sum across turns.
@@ -635,7 +654,7 @@ def _parse_result(state: dict[str, Any], totals_only: bool) -> _ParseTuple:
         next(reversed(usage_by_id.values())) if usage_by_id else (0, 0, 0)
     )
     model         = ''
-    last_activity: tuple[str, str, dict[str, object]] = ('', '', {})
+    last_activity = Activity('', '', {})
     last_activity_ts = 0.0
     if not totals_only:
         model = state['model']
@@ -644,12 +663,12 @@ def _parse_result(state: dict[str, Any], totals_only: bool) -> _ParseTuple:
         # Prefer the last tool_use (a trailing narration must not mask it),
         # then the last text block's first non-empty line, then thinking.
         if cur['tool'] is not None:
-            last_activity = ('tool_use', cur['tool'][0], cur['tool'][1])
+            last_activity = Activity('tool_use', cur['tool'][0], cur['tool'][1])
         elif cur['text'] is not None:
-            last_activity = ('text', cur['text'], {})
+            last_activity = Activity('text', cur['text'], {})
         elif cur['has_content']:
-            last_activity = ('thinking', '', {})
-    return (
+            last_activity = Activity('thinking', '', {})
+    return ParseResult(
         billed_in, cache_read_in, output, state['first_ts'], model,
         last_activity, state['end_ts'], state['run_start_ts'], last_activity_ts,
     )
@@ -685,13 +704,11 @@ def parse_transcript(
     cache: TranscriptCache | None = None,
     st: os.stat_result | None = None,
     totals_only: bool = False,
-) -> _ParseTuple:
-    """Parse one agent-*.jsonl transcript into the subagent metric tuple.
+) -> ParseResult:
+    """Parse one agent-*.jsonl transcript into the subagent metrics.
 
     Module-level so the workflow cohort reader (info/workflows.py) can call the
-    identical token/activity/Done logic without duplicating it. Returns
-    ``(billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts,
-    run_start_ts, last_activity_ts)``.
+    identical token/activity/Done logic without duplicating it.
 
     ``resume_after``, when positive, is the caller's resume-boundary timestamp
     (typically the last-seen ``<task-notification>`` before the run being
@@ -703,7 +720,7 @@ def parse_transcript(
     the walk state is stored per (path, resume_after) and only newly appended
     complete lines are folded on the next call. The result always equals a
     full parse of the same file. ``totals_only`` shares the same state and
-    blanks ``model`` and ``last_activity`` in the returned tuple.
+    blanks ``model`` and ``last_activity`` in the result.
     """
     state = parse_transcript_state(jsonl, resume_after, cache=cache, st=st)
     return _EMPTY_PARSE if state is None else _parse_result(state, totals_only)
@@ -991,7 +1008,7 @@ def revive_background_owner(sub: RunningSubagent) -> None:
 class RunningSubagent:
     __slots__ = (
         'agent_type', 'description', 'billed_in', 'output', 'first_timestamp',
-        'model', 'cache_read_in', 'total_input', 'last_activity', 'end_ts',
+        'model', 'cache_read_in', 'total_input', '_last_activity', 'end_ts',
         'mtime', 'agent_id', 'jsonl_path', 'parent_id', 'spawn_depth',
         'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts', 'bash_inflight',
         'last_activity_ts', 'log_text', 'waiting', 'bg_shell', 'log_suffix', 'bg_commands',
@@ -1037,7 +1054,7 @@ class RunningSubagent:
         self.model            = model
         self.cache_read_in    = cache_read_in
         self.total_input      = total_input
-        self.last_activity    = last_activity if last_activity is not None else ('', '', {})
+        self.last_activity    = last_activity if last_activity is not None else Activity('', '', {})
         self.end_ts           = end_ts
         self.mtime            = mtime
         self.agent_id         = agent_id
@@ -1061,6 +1078,15 @@ class RunningSubagent:
         # unset (never-resumed agents, and callers like info/workflows.py
         # that don't track resumption at all) — see subagent_dur_str.
         self.run_start_ts     = run_start_ts if run_start_ts is not None else first_timestamp
+
+    @property
+    def last_activity(self) -> Activity:
+        return self._last_activity
+
+    @last_activity.setter
+    def last_activity(self, value: tuple[str, str, dict[str, object]]) -> None:
+        # Callers may assign a plain tuple.
+        self._last_activity = Activity(*value)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RunningSubagent):
@@ -1129,11 +1155,11 @@ class RunningSubagents:
         return f'RunningSubagents(subagents={self.subagents!r})'
 
     # Cohort grace: seconds after the last end_ts before a fully-Done section
-    # retires. Default only: ``[agents] finished_display_seconds`` overrides it
-    # (and FINISHED_DISPLAY_SECONDS) via visible(linger_seconds=). Matches FINISHED_DISPLAY_SECONDS (and constants.
-    # SUBAGENT_RETENTION_SECONDS at the layout layer) so a fully-done cohort
-    # doesn't retire on a shorter horizon than a lingering member of a still-
-    # dirty cohort would.
+    # retires. Default only: ``[agents] finished_display_seconds``, passed as
+    # visible(linger_seconds=), overrides this and FINISHED_DISPLAY_SECONDS.
+    # Kept equal to FINISHED_DISPLAY_SECONDS (and to the layout layer's
+    # constants.SUBAGENT_RETENTION_SECONDS) so a fully-done cohort doesn't
+    # retire sooner than a finished member of a still-dirty cohort would.
     COHORT_GRACE_SECONDS = 30
     # Janitor horizon: total-silence threshold to sweep a dirty cohort (no end_turn);
     # also the recency-window fallback when no prompt-marker is available
@@ -1259,7 +1285,7 @@ class RunningSubagents:
                 # boundary argument — letting the same streaming pass locate
                 # run_start_ts instead of a second whole-file re-read. Tier 3
                 # (below the parse call) still needs the parse's own
-                # transcript_end_ts and is unaffected by this reordering: it
+                # the parsed end_ts and is unaffected by this reordering: it
                 # only ever fires when tiers 1/2 left status=='running', in
                 # which case boundary_ts is computed from that same 'running'
                 # state either way.
@@ -1352,9 +1378,7 @@ class RunningSubagents:
                         totals_only_ids[jsonl.stem] = boundary_ts
 
                 walk = parse_transcript_state(jsonl, boundary_ts, cache=cache, st=st)
-                billed_in, cache_read_in, output, first_ts, model, last_activity, transcript_end_ts, parsed_run_start, last_activity_ts = (
-                    _EMPTY_PARSE if walk is None else _parse_result(walk, use_totals_only)
-                )
+                parsed = _EMPTY_PARSE if walk is None else _parse_result(walk, use_totals_only)
                 bash_calls = bash_inflight(walk.get('bash', {})) if walk is not None else ()
                 bg_shell = walk is not None and bash_has_background(walk.get('bash', {}))
                 bg_texts = bash_background_texts(walk.get('bash', {})) if walk is not None else ()
@@ -1373,19 +1397,18 @@ class RunningSubagents:
                 if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
                     cache.mark_terminal(str(jsonl))
 
-                if meta_model:
-                    model = meta_model
+                model = meta_model or parsed.model
 
                 run_start_ts = (
-                    (parsed_run_start if parsed_run_start > 0 else boundary_ts)
-                    if boundary_ts > 0 else first_ts
+                    (parsed.run_start_ts if parsed.run_start_ts > 0 else boundary_ts)
+                    if boundary_ts > 0 else parsed.first_ts
                 )
 
                 # Tier 3 (last resort): lost-notification staleness fallback.
                 # Neither tier 1 nor tier 2 ever fired — an upstream
                 # event-emission gap — but the agent's own last assistant line
                 # already carries a terminal stop_reason (end_turn, via
-                # parse_transcript's transcript_end_ts) AND the transcript has
+                # parse_transcript's end_ts) AND the transcript has
                 # gone silent for the full ABANDONED_HORIZON_SECONDS — the same
                 # long horizon visible() already uses to sweep orphaned
                 # end_ts==0 members. Gating on both conditions (not stop_reason
@@ -1393,20 +1416,20 @@ class RunningSubagents:
                 # end_turn-only false positive described in parse_transcript's
                 # NOTE: a normal fast-finishing agent is still well within the
                 # horizon and keeps waiting for a real tier-1/tier-2 signal.
-                if status == 'running' and transcript_end_ts > 0 and now - mtime > cls.ABANDONED_HORIZON_SECONDS:
+                if status == 'running' and parsed.end_ts > 0 and now - mtime > cls.ABANDONED_HORIZON_SECONDS:
                     status = 'completed'
                     end_ts = mtime
 
                 subagents.append(RunningSubagent(
                     agent_type      = agent_type,
                     description     = description,
-                    billed_in       = billed_in,
-                    output          = output,
-                    first_timestamp = first_ts,
+                    billed_in       = parsed.billed_in,
+                    output          = parsed.output,
+                    first_timestamp = parsed.first_ts,
                     model           = model,
-                    cache_read_in   = cache_read_in,
-                    total_input     = billed_in + cache_read_in,
-                    last_activity   = last_activity,
+                    cache_read_in   = parsed.cache_read_in,
+                    total_input     = parsed.billed_in + parsed.cache_read_in,
+                    last_activity   = parsed.last_activity,
                     end_ts          = end_ts,
                     mtime           = mtime,
                     agent_id        = jsonl.stem,
@@ -1419,7 +1442,7 @@ class RunningSubagents:
                     resumed         = resumed,
                     run_start_ts    = run_start_ts,
                     bash_inflight   = bash_calls,
-                    last_activity_ts = last_activity_ts,
+                    last_activity_ts = parsed.last_activity_ts,
                     bg_shell        = bg_shell,
                     bg_commands     = bg_texts,
                     bg_end_ts       = bg_end_ts,
@@ -1503,11 +1526,11 @@ class RunningSubagents:
         for sub in self.subagents:
             u = live.get(sub.agent_id)
             command = getattr(u, 'command', '')
-            last = sub.last_activity[0]
-            name = sub.last_activity[1]
+            last = sub.last_activity.kind
+            name = sub.last_activity.name
             if u is not None and command and last == 'tool_use' and name in BASH_TOOL_NAMES:
                 clone = copy.copy(sub)
-                clone.last_activity = ('tool_use', 'Bash', {'command': command})
+                clone.last_activity = Activity('tool_use', 'Bash', {'command': command})
                 clone.last_activity_ts = sub.mtime
                 out.append(clone)
                 continue
@@ -1516,7 +1539,7 @@ class RunningSubagents:
                 waiting_since = sub.mtime
             if waiting_since is not None and u is None and subagent_status(sub) == 'running':
                 clone = copy.copy(sub)
-                clone.last_activity = ('waiting', '', {})
+                clone.last_activity = Activity('waiting', '', {})
                 clone.last_activity_ts = waiting_since
                 out.append(clone)
                 continue
@@ -1528,7 +1551,7 @@ class RunningSubagents:
                 and name in BASH_TOOL_NAMES
             ):
                 clone = copy.copy(sub)
-                clone.last_activity = ('thinking', '', {})
+                clone.last_activity = Activity('thinking', '', {})
                 clone.last_activity_ts = sub.mtime
                 out.append(clone)
                 continue
@@ -1647,22 +1670,20 @@ class RunningSubagents:
                     boundary_ts = self.totals_only_ids[sub.agent_id]
                     jsonl = Path(sub.jsonl_path)
                     try:
-                        billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, parsed_run_start, last_activity_ts = (
-                            parse_transcript(jsonl, boundary_ts, totals_only=False)
-                        )
+                        parsed = parse_transcript(jsonl, boundary_ts, totals_only=False)
                         # Rebuild the agent with the full-fidelity values.
                         # Every other field (bash_inflight, bg_*, waiting, log_*) carries over.
                         sub_rebuilt = RunningSubagent(**{
-                            **{slot: getattr(sub, slot) for slot in RunningSubagent.__slots__},
-                            'billed_in':        billed_in,
-                            'output':           output,
-                            'first_timestamp':  first_ts,
-                            'model':            model,
-                            'cache_read_in':    cache_read_in,
-                            'total_input':      billed_in + cache_read_in,
-                            'last_activity':    last_activity,
-                            'run_start_ts':     parsed_run_start if parsed_run_start > 0 else boundary_ts if boundary_ts > 0 else first_ts,
-                            'last_activity_ts': last_activity_ts,
+                            **{slot.lstrip('_'): getattr(sub, slot.lstrip('_')) for slot in RunningSubagent.__slots__},
+                            'billed_in':        parsed.billed_in,
+                            'output':           parsed.output,
+                            'first_timestamp':  parsed.first_ts,
+                            'model':            parsed.model,
+                            'cache_read_in':    parsed.cache_read_in,
+                            'total_input':      parsed.billed_in + parsed.cache_read_in,
+                            'last_activity':    parsed.last_activity,
+                            'run_start_ts':     parsed.run_start_ts if parsed.run_start_ts > 0 else boundary_ts if boundary_ts > 0 else parsed.first_ts,
+                            'last_activity_ts': parsed.last_activity_ts,
                         })
                         reparsed_subs[id(sub)] = sub_rebuilt
                     except OSError:
@@ -1680,7 +1701,7 @@ class RunningSubagents:
     @staticmethod
     def _parse_transcript(
         jsonl: Path, resume_after: float = 0.0,
-    ) -> _ParseTuple:
+    ) -> ParseResult:
         # Thin delegator to the module-level parse_transcript, kept so existing
         # callers/tests referencing RunningSubagents._parse_transcript still work.
         return parse_transcript(jsonl, resume_after)

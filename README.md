@@ -152,7 +152,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 #### Behaviour notes
 
-- **`single_width`** — orthogonal boolean that folds double-width dynamic content (wide emoji, CJK in branch names/paths) to width-1; combinable with any `glyph_mode`. The statusline's own glyphs are already width-1, so column geometry is preserved.
+- **`single_width`** — orthogonal boolean that replaces emoji (U+1F300–U+1FAFF) in dynamic content with `·` plus a space, so column geometry is preserved; combinable with any `glyph_mode`. CJK and other wide characters are kept and counted as 2 columns.
 - **`show_icons`** — when `false`, drops essentially every icon/glyph the statusline draws, including the top-left home/folder glyph. The exceptions — glyphs that still render — are the task-plan checkboxes, the subagent status markers, and the box/border and workflow structural glyphs (frame, sparkline blocks, separators, row markers). Text and numbers still render; only the glyph beside each is omitted, and column/border alignment is preserved. `true` by default, preserving current behaviour.
 - **`full_width`** — when `true` (the default), makes the box fill the terminal and ignore `max_width`. Set it to `false` for `max_width` to take effect.
 - **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.

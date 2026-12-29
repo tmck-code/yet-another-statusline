@@ -160,10 +160,8 @@ DEFAULT_CONTEXT_BAR_MAX_WIDTH = 60
 GLYPH_CTX_MARKER = '\u258f'
 # Leading-edge cell of the wide context bar, 1/8 to 7/8 of a cell (U+258F..U+2589).
 # The 1/8 block is the marker's glyph: an edge is drawn in the band colour on the
-# track, a marker in the black or white text colour.
+# track, a marker in the theme's unfilled-marker colour (on the fill: black or white).
 GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
-# End of the wide context bar the amount text is drawn at: 'right' or 'left'.
-CONTEXT_AMOUNT_SIDE = 'right'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
 DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
@@ -321,6 +319,7 @@ RESET   = '\033[0m'
 BOLD    = '\033[1m'
 FAINT   = '\033[2m'
 ITALIC  = '\033[3m'
+SGR_BG_FG_RGB = '\033[48;2;%d;%d;%dm\033[38;2;%d;%d;%dm'  # % (*bg_rgb, *fg_rgb)
 ITALIC_OFF = '\033[23m'
 BOLD_OFF   = '\033[22m'
 STRIKE  = '\033[9m'   # SGR strikethrough on  (finished-subagent task description)
@@ -415,6 +414,13 @@ ARROW_IN_ACTIVE  = '\U0001f847'  # \ud83e\udc47 heavy downwards arrow (billed-in
 ARROW_IN_IDLE    = '\u2193'      # \u2193 U+2193 downwards arrow
 ARROW_OUT_ACTIVE = '\U0001f845'  # \ud83e\udc45 heavy upwards arrow (output recently active)
 ARROW_OUT_IDLE   = '\u2191'      # \u2191 U+2191 upwards arrow
+
+# Codepoint bounds (inclusive). The emoji block is what single-width mode replaces;
+# Supplemental Arrows-C sits inside it but is EAW=N (1 col), so it is excluded.
+EMOJI_FIRST        = 0x1F300
+EMOJI_LAST         = 0x1FAFF
+ARROWS_C_FIRST     = 0x1F800
+ARROWS_C_LAST      = 0x1F8FF
 
 MIDDLE_DOT    = '\u00b7'  # \u00b7 U+00B7 MIDDLE DOT (generic separator)
 WF_PHASE_DOT  = MIDDLE_DOT  # workflow phase-trail separator (alias of MIDDLE_DOT)
@@ -685,14 +691,10 @@ WORKFLOW_RUN_CAP          = 2
 # older overflow. Matches WORKFLOW_AGENT_CAP so both sections cap identically.
 SUBAGENT_DISPLAY_CAP      = 6
 
-# Spaces before the shell commands list content; border_line adds one more,
-# so rows start 2 columns in, like the subagent rows.
 SHELL_CPU_WARN_PERCENT = 80.0    # agent CPU column turns to the warning colour at or above this
 SHELL_MEMORY_WARN_MB   = 1024.0  # agent memory column turns to the warning colour at or above this
-SHELL_LIST_INDENT = 1
 SHELL_COL_GAP     = 2  # spaces between the command column and each number column
 SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
-SHELL_FG_LABEL    = 'fg'  # foreground process marker before a shell command
 UNKNOWN_VALUE     = '?'  # a cpu / mem value that cannot be measured (the work runs elsewhere: container, remote host)
 
 # Safety bound on the visible columns of any variable activity text (tool arg,

@@ -27,6 +27,12 @@ NOW = time.time()
 BG = re.compile(r'[├└]╌ bg\[')
 
 
+@pytest.fixture(autouse=True)
+def pinned_clock(monkeypatch):
+    'The renderer filters finished agents on the real clock, which drifts from NOW.'
+    monkeypatch.setattr(time, 'time', lambda: NOW)
+
+
 @pytest.fixture
 def make_shell_command(make_shell_command):
     'Commands default to background here; the shared fixture defaults to foreground.'

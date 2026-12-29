@@ -1,7 +1,5 @@
 import re
 
-import pytest
-
 import yas.renderer as renderer
 from yas.constants import CLR_ALERT, CLR_WARN, GLYPH_HOURGLASS
 from yas.renderer import _ctx_fill_ratio, _ctx_used_tokens
@@ -43,21 +41,7 @@ def test_context_line_over_soft_limit() -> None:
     assert _visible_width(out) <= available
 
 
-def test_context_line_amount_and_percentage_sit_in_fixed_columns(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Left side: 1 pad + 6 (amount, right-aligned) + 1 space + percentage.
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'left')
-    r = Renderer()
-    small = ContextWindow(total_input_tokens=30_000, context_window_size=1_000_000)
-    large = ContextWindow(total_input_tokens=194_000, context_window_size=200_000)
-
-    for ctx, scale, amount, pct in ((small, 400_000, ' 30.0K', '(8%)'), (large, 200_000, '194.0K', '(97%)')):
-        plain = _strip(r.context_line(ctx, 60, scale, show_icons=False))
-        assert plain[1:7] == amount
-        assert plain[8:8 + len(pct)] == pct
-
-
-def test_context_line_amount_ends_one_blank_before_the_right_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(renderer, 'CONTEXT_AMOUNT_SIDE', 'right')
+def test_context_line_amount_ends_one_blank_before_the_right_end() -> None:
     ctx   = ContextWindow(total_input_tokens=194_000, context_window_size=200_000)
     plain = _strip(Renderer().context_line(ctx, 60, 200_000, show_icons=False))
     assert plain.endswith(' 194.0K (97%) ')

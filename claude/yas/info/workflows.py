@@ -220,12 +220,10 @@ class RunningWorkflows:
                 continue
             agent_id = jsonl.stem[len('agent-'):]  # 'agent-<id>.jsonl' -> '<id>'
             walk = parse_transcript_state(jsonl, cache=cache, st=st)
-            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _, last_activity_ts = (
-                _EMPTY_PARSE if walk is None else _parse_result(walk, False)
-            )
+            parsed = _EMPTY_PARSE if walk is None else _parse_result(walk, False)
             # An interrupted worker never calls StructuredOutput (see from_session).
             interrupted_ts = float(walk.get('interrupted_ts', 0.0)) if walk is not None else 0.0
-            status = 'running'
+            status, end_ts = 'running', parsed.end_ts
             if end_ts == 0.0 and interrupted_ts > 0:
                 status, end_ts = 'stopped', interrupted_ts
             # Fallback identity: the label defaults to the first prompt line and
@@ -235,18 +233,18 @@ class RunningWorkflows:
             agents.append(RunningSubagent(
                 agent_type      = label,
                 description     = '',
-                billed_in       = billed_in,
-                output          = output,
-                first_timestamp = first_ts,
-                model           = model,
-                cache_read_in   = cache_read_in,
-                total_input     = billed_in + cache_read_in,
-                last_activity   = last_activity,
+                billed_in       = parsed.billed_in,
+                output          = parsed.output,
+                first_timestamp = parsed.first_ts,
+                model           = parsed.model,
+                cache_read_in   = parsed.cache_read_in,
+                total_input     = parsed.billed_in + parsed.cache_read_in,
+                last_activity   = parsed.last_activity,
                 end_ts          = end_ts,
                 status          = status,
                 mtime           = mtime,
                 agent_id        = agent_id,
-                last_activity_ts = last_activity_ts,
+                last_activity_ts = parsed.last_activity_ts,
             ))
         agents.sort(key=lambda a: a.first_timestamp)
         return agents

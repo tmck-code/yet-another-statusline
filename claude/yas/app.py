@@ -10,9 +10,11 @@ from datetime import datetime
 from yas.config import Config
 from yas.constants import (
     MIN_WIDTH, NARROW_WIDTH, MEDIUM_WIDTH, VERSION,
-    config_path, session_payload_path, sessions_dir, version_file,
+    config_path, session_payload_path, sessions_dir, shell_cpu_cache_path, version_file,
 )
+from yas.filelock import atomic_write_text
 from yas.info import SessionView
+from yas.info.shell_commands import CpuSamples
 from yas.info.parsecache import TranscriptCache
 from yas.layout import build_narrow, build_medium, build_wide, render_layout
 from yas.renderer import Renderer
@@ -121,7 +123,18 @@ def render(session_info: dict[str, object], width: int, *, bg_shift: str = 'warm
     out = '\n'.join(render_layout(spec, r, timing, f'v{VERSION}'))
     if parse_cache is not None:
         parse_cache.save()
+    save_cpu_samples(session.session_id, view.cpu_samples)
     return apply_glyphs(out, glyph_mode, single_width)
+
+
+def save_cpu_samples(session_id: str, samples: CpuSamples | None) -> None:
+    'Persist this render\'s CPU samples for the next one; best effort.'
+    if samples is None:
+        return
+    try:
+        atomic_write_text(shell_cpu_cache_path(session_id), json.dumps(samples))
+    except OSError:
+        pass
 
 
 def arm_watchdog(seconds: float) -> None:

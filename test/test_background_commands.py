@@ -9,6 +9,7 @@ import pytest
 
 import yas.layout as layout
 import yas.renderer as renderer_mod
+from yas.app import save_cpu_samples
 from yas.constants import ELLIPSIS
 from yas.info import bash_inflight
 from yas.info import shell_commands as sc
@@ -172,6 +173,7 @@ def test_cpu_samples_of_two_claude_processes_do_not_collide(tmp_home, tmp_path):
         got = RunningShellCommands.from_session(
             SESSION_ID, path, cfg, now=now, table=two_claude_table(), self_pid=30,
         )
+        save_cpu_samples(SESSION_ID, got.cpu_samples)
     assert got.count == 2
     sample = json.loads(sc.shell_cpu_cache_path(SESSION_ID).read_text())
     assert set(sample) == {'40', '61'}

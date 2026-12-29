@@ -20,6 +20,9 @@ from yas.constants import _sanitize
 
 MAX_INFLIGHT = 50
 
+# `Any`: each value is a positional, mixed-type JSON row; narrowing every index would only add noise.
+InflightState = dict[str, list[Any]]
+
 _NOTIF_BLOCK_RE = re.compile(r'<task-notification>(.*?)</task-notification>', re.DOTALL)
 _NOTIF_TASK_RE = re.compile(r'<task-id>([^<]+)</task-id>')
 _NOTIF_TOOL_RE = re.compile(r'<tool-use-id>([^<]+)</tool-use-id>')
@@ -40,7 +43,7 @@ def _epoch(ts: object) -> float:
 _STOP_TOOLS = {'TaskStop': 'task_id', 'KillShell': 'shell_id'}
 
 
-def fold_line(state: dict[str, list[Any]], ln: str) -> float:
+def fold_line(state: InflightState, ln: str) -> float:
     '''Advance `state` over one decoded transcript line.
 
     Returns the line's timestamp when it ended a background call (a completion
@@ -73,11 +76,11 @@ def fold_line(state: dict[str, list[Any]], ln: str) -> float:
     return _epoch(d.get('timestamp', '')) if _background_count(state) < before else 0.0
 
 
-def _background_count(state: dict[str, list[Any]]) -> int:
+def _background_count(state: InflightState) -> int:
     return sum(1 for e in state.values() if e[2])
 
 
-def note_results(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]) -> None:
+def note_results(state: InflightState, d: dict[str, object], content: list[object]) -> None:
     '''Apply the `tool_result` blocks of one record.
 
     A result carrying `toolUseResult.backgroundTaskId` means the shell now runs
@@ -101,13 +104,13 @@ def note_results(state: dict[str, list[Any]], d: dict[str, Any], content: list[A
             del state[tid]
 
 
-def stop_background(state: dict[str, list[Any]], target: str) -> None:
+def stop_background(state: InflightState, target: str) -> None:
     'Drop the background entries a TaskStop / KillShell call named by task or tool-use id.'
     for key in [k for k, e in state.items() if e[2] and (k == target or (len(e) > 3 and e[3] == target))]:
         del state[key]
 
 
-def resolve_background(state: dict[str, list[Any]], ln: str) -> None:
+def resolve_background(state: InflightState, ln: str) -> None:
     'Drop the background entries whose shell completion notice is on this line.'
     for block in _NOTIF_BLOCK_RE.findall(ln):
         task_m = _NOTIF_TASK_RE.search(block)
@@ -121,8 +124,9 @@ def resolve_background(state: dict[str, list[Any]], ln: str) -> None:
             del state[key]
 
 
-def note_uses(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]) -> None:
-    msg = d.get('message') or {}
+def note_uses(state: InflightState, d: dict[str, object], content: list[object]) -> None:
+    msg = d.get('message')
+    msg_id = msg.get('id', '') if isinstance(msg, dict) else ''
     ts = _epoch(d.get('timestamp', ''))
     for n, item in enumerate(content):
         if not isinstance(item, dict) or item.get('type') != 'tool_use':
@@ -141,7 +145,7 @@ def note_uses(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]
         cmd = inp.get('command')
         if not isinstance(cmd, str):
             continue
-        key = str(item.get('id') or f'{msg.get("id", "")}:{n}')
+        key = str(item.get('id') or f'{msg_id}:{n}')
         if key in state:
             continue
         state[key] = [normalise(cmd), ts, inp.get('run_in_background') is True, '']
@@ -152,16 +156,16 @@ def note_uses(state: dict[str, list[Any]], d: dict[str, Any], content: list[Any]
         del state[victim if victim is not None else next(iter(state))]
 
 
-def has_background(state: dict[str, list[Any]]) -> bool:
+def has_background(state: InflightState) -> bool:
     'True while a background shell has not been resolved.'
     return any(e[2] for e in state.values())
 
 
-def background_texts(state: dict[str, list[Any]]) -> tuple[str, ...]:
+def background_texts(state: InflightState) -> tuple[str, ...]:
     'Command texts of the background calls that have not been resolved.'
     return tuple(e[0] for e in state.values() if e[2])
 
 
-def inflight(state: dict[str, list[Any]]) -> tuple[tuple[str, float], ...]:
+def inflight(state: InflightState) -> tuple[tuple[str, float], ...]:
     'In-flight `(command, timestamp)` pairs, oldest first.'
     return tuple((e[0], e[1]) for e in state.values())

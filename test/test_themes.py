@@ -21,6 +21,7 @@ import yas.session as session_mod
 from yas.config import Config
 from yas.constants import BG_LUM_THRESHOLD, NARROW_WIDTH, MEDIUM_WIDTH
 from yas.info import SessionView
+from yas.render.gradient import contrast_ratio
 from yas.themes import THEMES, CLAUDE_DARK, Theme
 from yas.tokens import TickRecord, TokenLog
 
@@ -74,6 +75,14 @@ def test_theme_anchor_luminance_triggers_flip(theme_name: str) -> None:
             f'{theme_name}: {model} anchor lum={lum} '
             f'< threshold {BG_LUM_THRESHOLD}'
         )
+
+
+@pytest.mark.parametrize('theme_name', sorted(EXPECTED_THEMES))
+def test_theme_unfilled_marker_contrasts_with_track(theme_name: str) -> None:
+    'WCAG 3:1, the minimum for a graphical object, against the track as drawn.'
+    theme = THEMES[theme_name]
+    track = renderer_mod.Renderer(theme=theme).context_bar_colors(5)[1]
+    assert contrast_ratio(theme.ctx_marker_unfilled, track) >= 3.0
 
 
 # Theme resolution layering
