@@ -28,6 +28,28 @@ def test_pua_and_ambiguous_chars_stay_narrow(ch: str) -> None:
     assert not _is_wide(ch)
 
 
+# Fixed widths that must not depend on the interpreter's Unicode version.
+@pytest.mark.parametrize(('ch', 'width'), [
+    ('a', 1),
+    ('\uefc8', 1),       # Nerd Font PUA
+    ('\U000f08b9', 1),   # Nerd Font PUA, plane 15
+    ('\U0001F300', 2),   # first emoji of the block
+    ('\U0001FAFF', 2),   # last codepoint of the block
+    ('\u4e2d', 2),       # CJK ideograph
+    ('\u3042', 2),       # Hiragana
+    ('\ud55c', 2),       # Hangul
+    ('\uff21', 2),       # fullwidth Latin
+    ('\u2ffc', 2),       # wide, assigned in Unicode 15.1
+    ('\U0001F2FF', 1),   # unassigned: unicodedata says 'F' before Python 3.12
+    ('\U0001F800', 1),   # Supplemental Arrows-C
+    ('\U0001F80C', 1),   # unassigned within Arrows-C
+    ('\u061d', 1),       # assigned in Unicode 14, after Python 3.10's tables
+    ('\u20c0', 1),       # likewise
+])
+def test_width_is_independent_of_unicode_version(ch: str, width: int) -> None:
+    assert _visible_width(ch) == width
+
+
 @pytest.mark.parametrize('ch', WIDE)
 @pytest.mark.parametrize('width', [9, 10])
 def test_fit_activity_never_exceeds_width(ch: str, width: int) -> None:

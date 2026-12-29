@@ -1,9 +1,9 @@
 """Text measurement and formatting helpers."""
 
 from __future__ import annotations
+import bisect
 import functools
 import os
-import unicodedata
 
 from yas.constants import (
     _ANSI_RE,
@@ -20,6 +20,8 @@ from yas.constants import (
     STRIKE,
     UNICODE_TRANSLATE,
     UNSTRIKE,
+    WIDE_FIRSTS,
+    WIDE_RANGES,
     terminal_width_path,
 )
 
@@ -89,9 +91,13 @@ def _replaced_in_single_width(ch: str) -> bool:
 @functools.cache
 def _is_wide(ch: str) -> bool:
     'True when ``ch`` occupies 2 terminal columns.'
-    # The second test covers CJK, fullwidth forms and BMP emoji. Nerd Font PUA
-    # and Supplemental Arrows-C are not 'W'/'F', so they stay narrow.
-    return _replaced_in_single_width(ch) or unicodedata.east_asian_width(ch) in ('W', 'F')
+    # The table covers CJK, fullwidth forms and BMP emoji. Nerd Font PUA and
+    # Supplemental Arrows-C are not in it, so they stay narrow.
+    if _replaced_in_single_width(ch):
+        return True
+    cp = ord(ch)
+    i = bisect.bisect_right(WIDE_FIRSTS, cp) - 1
+    return i >= 0 and cp <= WIDE_RANGES[i][1]
 
 
 def _visible_width(s: str) -> int:
