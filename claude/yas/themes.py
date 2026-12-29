@@ -283,7 +283,7 @@ CLAUDE_DARK = Theme(
         (1.00, (170,  60, 210)),
     ),
     grey_rgb    = (108, 108, 108),
-    ctx_marker_unfilled = (168, 168, 168),  # label
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (179,  46,  32)),
         (0.50, (200,  55,  40)),
@@ -749,7 +749,7 @@ GRUVBOX_DARK = Theme(
         (1.00, (177,  98, 134)),
     ),
     grey_rgb    = (138, 130, 109),
-    ctx_marker_unfilled = (150, 145, 130),  # label
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (209,  66,  50)),
         (0.50, (230,  70,  51)),
@@ -965,7 +965,7 @@ NORD = Theme(
         (1.00, (180, 142, 173)),
     ),
     grey_rgb    = (131, 137, 148),
-    ctx_marker_unfilled = (236, 239, 244),  # white_brt
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (162,  88,  98)),
         (0.50, (176,  92, 102)),
@@ -1073,7 +1073,7 @@ ONE_DARK = Theme(
         (1.00, (198, 120, 221)),
     ),
     grey_rgb    = (106, 111, 122),
-    ctx_marker_unfilled = (128, 133, 143),  # label
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (187,  95, 104)),
         (0.50, (206, 102, 110)),
@@ -1289,7 +1289,7 @@ SOLARIZED_DARK = Theme(
         (1.00, (215,  65, 135)),
     ),
     grey_rgb    = ( 66,  96, 102),
-    ctx_marker_unfilled = (147, 161, 161),  # tok_day
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (162,  69,  28)),
         (0.50, (183,  72,  25)),
@@ -1505,7 +1505,7 @@ TOKYO_NIGHT = Theme(
         (1.00, (173, 142, 230)),
     ),
     grey_rgb    = ( 98, 102, 126),
-    ctx_marker_unfilled = (172, 176, 208),  # white_brt
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (209, 103, 125)),
         (0.50, (232, 112, 136)),
@@ -1613,7 +1613,7 @@ PALENIGHT = Theme(
         (1.00, (199, 146, 234)),
     ),
     grey_rgb    = (124, 126, 135),
-    ctx_marker_unfilled = (141, 144, 155),  # label
+    ctx_marker_unfilled = BLACK,
     spark_stops = (
         (0.00, (212, 120, 129)),
         (0.50, (234, 130, 138)),

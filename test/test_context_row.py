@@ -439,10 +439,13 @@ def test_justify_leaves_session_only_tokens_unpadded() -> None:
 
 
 # A marker is drawn in the theme's unfilled-marker colour on the track and keeps its contrast colour on the fill.
+# Dracula's grey differs from that contrast colour, so the two cases can be told apart.
+
+R_GREY = renderer.Renderer(theme=themes.THEMES['dracula'])
 
 def _marker_colour(used: int) -> tuple[str, str]:
     '(foreground, background) of the second marker of a 50-cell bar, 400 tokens per eighth at 160K.'
-    bar  = R.context_line(_ctx(used), 50, 160_000, 150_000, show_icons=False)
+    bar  = R_GREY.context_line(_ctx(used), 50, 160_000, 150_000, show_icons=False)
     seen = [
         (m.group(2), m.group(1))
         for m in re.finditer(r'\x1b\[48;2;([\d;]+)m\x1b\[38;2;([\d;]+)m([^\x1b]*)', bar)
@@ -465,7 +468,7 @@ def _marker_cell() -> int:
 ])
 def test_marker_colour_follows_the_fill(eighths: int, filled: bool) -> None:
     fg, bg = _marker_colour((_marker_cell() * 8 + eighths) * 400)
-    track  = ';'.join(map(str, R.context_bar_colors(5)[1]))
-    marker = ';'.join(map(str, R.theme.ctx_marker_unfilled))
+    track  = ';'.join(map(str, R_GREY.context_bar_colors(5)[1]))
+    marker = ';'.join(map(str, R_GREY.theme.ctx_marker_unfilled))
     assert (bg != track) is filled
     assert fg == (';'.join(map(str, text_rgb_on(tuple(map(int, bg.split(';')))))) if filled else marker)

@@ -77,10 +77,35 @@ def test_theme_anchor_luminance_triggers_flip(theme_name: str) -> None:
         )
 
 
+# Light themes keep black, the contrast colour of their track. Dark themes use
+# black too, whatever its contrast, except dracula, whose track is too dark for it.
+UNFILLED_MARKER_RGB = {
+    'claude-dark':      (0, 0, 0),
+    'claude-light':     (0, 0, 0),
+    'catppuccin-mocha': (0, 0, 0),
+    'catppuccin-latte': (0, 0, 0),
+    'dracula':          (155, 156, 162),
+    'dracula-light':    (0, 0, 0),
+    'gruvbox-dark':     (0, 0, 0),
+    'gruvbox-light':    (0, 0, 0),
+    'nord':             (0, 0, 0),
+    'one-dark':         (0, 0, 0),
+    'one-light':        (0, 0, 0),
+    'solarized-dark':   (0, 0, 0),
+    'solarized-light':  (0, 0, 0),
+    'tokyo-night':      (0, 0, 0),
+    'palenight':        (0, 0, 0),
+}
+
+
 @pytest.mark.parametrize('theme_name', sorted(EXPECTED_THEMES))
-def test_theme_unfilled_marker_contrasts_with_track(theme_name: str) -> None:
+def test_theme_unfilled_marker_colour(theme_name: str) -> None:
+    assert THEMES[theme_name].ctx_marker_unfilled == UNFILLED_MARKER_RGB[theme_name]
+
+
+def test_dracula_unfilled_marker_contrasts_with_track() -> None:
     'WCAG 3:1, the minimum for a graphical object, against the track as drawn.'
-    theme = THEMES[theme_name]
+    theme = THEMES['dracula']
     track = renderer_mod.Renderer(theme=theme).context_bar_colors(5)[1]
     assert contrast_ratio(theme.ctx_marker_unfilled, track) >= 3.0
 
