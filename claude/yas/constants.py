@@ -212,6 +212,15 @@ SUBAGENT_TREE_PLAN_WIDTH = 68
 # in the tree-mode side-by-side split. `zip_columns` already puts one space on
 # each side of the `│`, so this is the extra breathing room on top of that.
 SUBAGENT_TREE_PLAN_PAD = 1
+# Floors of the wide-layout task list / agent section split (`_add_agent_sections`).
+# The agent column needs TASKS_SIDE_AGENT_MIN_W to draw name, model, tokens, loc,
+# cpu/mem/time and activity with a description of SUBAGENT_DESC_FLOOR columns.
+# The task column needs TASKS_SIDE_PLAN_MIN_W for a legible subject after its
+# timer, glyph and number. Below the sum (+7: borders, pads and divider) the task
+# list is not drawn.
+TASKS_SIDE_PLAN_MIN_W  = 28
+TASKS_SIDE_AGENT_MIN_W = 100
+TASKS_SIDE_MIN_WIDTH   = TASKS_SIDE_PLAN_MIN_W + TASKS_SIDE_AGENT_MIN_W + 7
 # Narrow-tier plan + subagent side-by-side (build_narrow). Unlike the wide
 # tier's tree-mode split, both columns use their *one-line* forms
 # (task_row's non-compact per-item list, subagent_row's oneline collapse) —

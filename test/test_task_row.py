@@ -379,7 +379,7 @@ def test_build_wide_visible_tasks_show_row(monkeypatch: pytest.MonkeyPatch) -> N
         ('A', 'Doing A', 'in_progress'),
         ('B', 'B', 'pending'),
     ])
-    out = _render(monkeypatch, layout.build_wide, tasks, 120)
+    out = _render(monkeypatch, layout.build_wide, tasks, 160)
     stripped = strip_ansi(out)
     assert GLYPH_TASKS in stripped
     assert '0/2' in stripped

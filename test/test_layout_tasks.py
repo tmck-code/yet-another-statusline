@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,9 @@ import yas.session as session_mod
 import yas.info.tasks as tasks_mod
 import yas.info.subagents as subagents_mod
 from yas.config import Config
+from yas.constants import BOX_T_DOWN, BOX_T_UP, BOX_V, TASKS_SIDE_MIN_WIDTH
 from yas.info import SessionView
+from yas.render.text import _visible_width
 from yas.tokens import TickRecord, TokenLog
 from helper import strip_ansi
 
@@ -80,6 +83,70 @@ def test_build_wide_not_visible_emits_no_task_rows(monkeypatch: pytest.MonkeyPat
     _stub_tasks(monkeypatch, visible=False, lines=STUB_LINES)
     spec = _spec(layout.build_wide, 140)
     assert _task_rows(spec) == []
+
+
+# --- side by side / hidden --------------------------------------------------
+
+def _visible_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    'A real checklist, rendered by the real `task_row`.'
+    now   = time.time()
+    items = [
+        tasks_mod.Task(1, 'Write the predicate', '', 'completed', now - 90, now - 30),
+        tasks_mod.Task(2, 'Zip the columns under a subject long enough to truncate ✅', '', 'in_progress', now - 30),
+        tasks_mod.Task(3, 'Test', '', 'pending'),
+    ]
+    monkeypatch.setattr(
+        tasks_mod.TaskList, 'from_session',
+        classmethod(lambda cls, path, **kwargs: tasks_mod.TaskList(tasks=items)),
+    )
+    monkeypatch.setattr(tasks_mod.TaskList, 'is_visible', lambda self, now=None: True)
+
+
+def _render_wide(width: int, *, labels: bool = True) -> list[str]:
+    view = SessionView(_view().session, Config(labels=labels))
+    spec = layout.build_wide(view, TickRecord(token_log=TokenLog(), day_cost=0.0, tok_rate=0), width, _r)
+    return '\n'.join(strip_ansi(line) for line in layout.render_layout(spec, _r)).split('\n')
+
+
+def test_tasks_fit_beside_agents_threshold() -> None:
+    assert [layout.tasks_fit_beside_agents(w) for w in (80, TASKS_SIDE_MIN_WIDTH - 1, TASKS_SIDE_MIN_WIDTH, 220)] == [
+        False, False, True, True,
+    ]
+
+
+@pytest.mark.parametrize('labels', [False, True])
+@pytest.mark.parametrize('width', [TASKS_SIDE_MIN_WIDTH, 160, 220])
+def test_build_wide_draws_tasks_beside_agents(monkeypatch: pytest.MonkeyPatch, width: int, labels: bool) -> None:
+    _no_subagents(monkeypatch)
+    _visible_tasks(monkeypatch)
+    lines = _render_wide(width, labels=labels)
+    assert {_visible_width(line) for line in lines} == {width}
+    # The task header shares its row with the main agent row, after the divider.
+    top = next(i for i, line in enumerate(lines) if '1/3' in line)
+    left, main = lines[top][1:].split(BOX_V, 1)
+    assert 'main' in main
+    divider = len(left) + 1
+    assert {line[divider] for line in lines[top:-1]} == {BOX_V}
+    assert (lines[top - 1][divider], lines[-1][divider]) in [
+        (above, BOX_T_UP) for above in (BOX_T_DOWN, '┼', '┬')
+    ]
+
+
+@pytest.mark.parametrize('width', [80, TASKS_SIDE_MIN_WIDTH - 1])
+def test_build_wide_hides_tasks_when_too_narrow(monkeypatch: pytest.MonkeyPatch, width: int) -> None:
+    _no_subagents(monkeypatch)
+    _visible_tasks(monkeypatch)
+    lines = _render_wide(width)
+    assert not any('1/3' in line or 'Write the' in line for line in lines)
+    assert any('main' in line for line in lines)
+    assert {_visible_width(line) for line in lines} == {width}
+
+
+def test_build_wide_every_width_is_exact_with_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_subagents(monkeypatch)
+    _visible_tasks(monkeypatch)
+    bad = [w for w in range(80, 221) if any(_visible_width(line) != w for line in _render_wide(w))]
+    assert bad == []
 
 
 # --- build_medium -----------------------------------------------------------
