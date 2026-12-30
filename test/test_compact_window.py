@@ -1,4 +1,6 @@
 import json
+import math
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -65,9 +67,24 @@ def test_malformed_settings_file_gives_default_window(write_settings, tmp_path: 
     assert auto_compact_window(1_000_000, MODEL) == 400_000
 
 
-def _pct(tokens: int, window: int, rounding: str) -> int:
-    exact = min(tokens * 100 / window, 100)
-    return int(exact + 0.5) if rounding == 'round' else int(exact)
+ROUNDINGS: dict[str, Callable[[float], int]] = {
+    'round': lambda x: math.floor(x + 0.5),
+    'floor': math.floor,
+    'ceil':  math.ceil,
+}
+
+
+def _changes(window: int, rounding: str) -> tuple[list[tuple[int, int]], int]:
+    'Pick changes as (tokens, new pick) over 0..window on a 1M model, and the last pick.'
+    changes: list[tuple[int, int]] = []
+    last = choose_window(1_000_000, 0, 0, 0)
+    for tokens in range(500, window + 1, 500):
+        pct  = ROUNDINGS[rounding](min(tokens * 100 / window, 100))
+        pick = choose_window(1_000_000, tokens, pct, 0)
+        if pick != last:
+            changes.append((tokens, pick))
+            last = pick
+    return changes, last
 
 
 @pytest.mark.parametrize('size, tokens, pct, explicit, expected', [
@@ -79,29 +96,52 @@ def _pct(tokens: int, window: int, rounding: str) -> int:
     (0, 100_000, None, 0, 0),
     (1_000_000, 100_000, 25, 0, 400_000),
     (1_000_000, 100_000, 10, 0, 1_000_000),
+    (1_000_000, 50_000, 5, 0, 1_000_000),
+    (1_000_000, 40_000, 4, 0, 400_000),                # one percent below the 1M gate
+    (1_000_000, 218_942, 49, 0, 450_000),              # real sample
+    (1_000_000, 54_000, 12, 0, 450_000),
+    (1_000_000, 49_500, 11, 0, 400_000),               # one percent below the 450K gate
     (1_000_000, 100_000, None, 0, 400_000),
-    (1_000_000, 100_000, 60, 0, 400_000),              # neither reproduces it
-    (1_000_000, 0, 0, 0, 400_000),                     # both reproduce it
-    (1_000_000, 5_000, 1, 0, 400_000),                 # both, through rounding
+    (1_000_000, 420_000, None, 0, 400_000),            # not clearly past 400K
+    (1_000_000, 800_000, None, 0, 1_000_000),
+    (1_000_000, 800_000, 0, 0, 400_000),
+    (1_000_000, 0, 50, 0, 400_000),
+    (1_000_000, 100_000, 60, 0, 400_000),              # no step fits
+    (1_000_000, 40_000, 5, 0, 400_000),                # several steps fit
+    (1_000_000, 0, 0, 0, 400_000),
     (1_000_000, 450_000, 45, 0, 1_000_000),            # resumed past 400K
-    (1_000_000, 450_000, 100, 0, 400_000),             # over a 400K window, host clamps
+    (1_000_000, 500_000, 100, 0, 500_000),
+    (425_000, 340_000, 80, 0, 425_000),                # size that is not a multiple of the step
+    (420_000, 189_000, 42, 0, 400_000),                # 450K is larger than the model window
 ])
 def test_choose_window(size: int, tokens: int, pct: float | None, explicit: int, expected: int) -> None:
     assert choose_window(size, tokens, pct, explicit) == expected
 
 
-@pytest.mark.parametrize('rounding', ['round', 'floor'])
-def test_rising_tokens_on_a_400k_window_never_leave_it(rounding: str) -> None:
-    for tokens in range(0, 400_001, 100):
-        assert choose_window(1_000_000, tokens, _pct(tokens, 400_000, rounding), 0) == 400_000, tokens
+@pytest.mark.parametrize('window, changes', [
+    (400_000, []),
+    (450_000, [(52_000, 450_000)]),
+    (500_000, [(62_500, 500_000)]),
+    (700_000, [(115_500, 700_000)]),
+    (1_000_000, [(45_000, 1_000_000)]),
+])
+def test_rising_tokens_change_the_window_at_most_once(window: int, changes: list[tuple[int, int]]) -> None:
+    assert _changes(window, 'round') == (changes, window)
 
 
-@pytest.mark.parametrize('rounding, first_full', [('round', 10_000), ('floor', 6_000)])
-def test_rising_tokens_on_a_1m_window_change_once(rounding: str, first_full: int) -> None:
-    for tokens in range(0, 1_000_001, 100):
-        expected = 1_000_000 if tokens >= first_full else 400_000
-        assert choose_window(1_000_000, tokens, _pct(tokens, 1_000_000, rounding), 0) == expected, tokens
+# 750K and up are left out: they are within the tolerance of 1M at low usage.
+@pytest.mark.parametrize('window', [*range(400_000, 750_000, 50_000), 1_000_000])
+def test_every_other_step_window_is_found_without_going_back(window: int) -> None:
+    changes, last = _changes(window, 'round')
+    assert (len(changes) <= 1, last) == (True, window)
+
+
+@pytest.mark.parametrize('window, count', [(400_000, 0), (1_000_000, 1)])
+@pytest.mark.parametrize('rounding', ['floor', 'ceil'])
+def test_other_roundings_do_not_go_back_and_forth(window: int, count: int, rounding: str) -> None:
+    changes, last = _changes(window, rounding)
+    assert (len(changes), last) == (count, window)
 
 
 def test_auto_window_uses_the_percentage() -> None:
-    assert auto_compact_window(1_000_000, MODEL, 100_000, 10) == 1_000_000
+    assert auto_compact_window(1_000_000, MODEL, 218_942, 49) == 450_000

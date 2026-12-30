@@ -124,11 +124,19 @@ AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 # What Claude Code's `auto` window is on a model whose context window is larger
 # than this (since about v2.1.334).
 AUTO_COMPACT_DEFAULT_WINDOW = 400_000
-# How far, in percentage points, `used_percentage` may be from tokens / window
-# for that window to count as the one Claude Code used: 1 for its integer
-# rounding or truncation, plus 0.5 so the choice on a 1M window changes once
-# (not back and forth) as the token count rises.
-AUTO_COMPACT_PCT_TOLERANCE = 1.5
+# Window sizes `auto` is assumed to come in, when worked out from `used_percentage`.
+AUTO_COMPACT_WINDOW_STEP = 50_000
+# How far, in percentage points, tokens / window may be from `used_percentage`
+# for the default or the whole context window to count as fitting. 1 also covers a
+# host that truncates or rounds up, so the pick does not change back and forth.
+AUTO_COMPACT_PCT_TOLERANCE = 1.0
+# The percentage from which the whole context window can be picked over the
+# default. It is the common `auto` window on older Claude Code, so this is kept
+# low; a true window of 750K-950K can be mistaken for it until about 30%.
+AUTO_COMPACT_FULL_WINDOW_MIN_PCT = 5
+# With no `used_percentage`, how far past the default window the token count must
+# be before the whole context window is used instead.
+AUTO_COMPACT_OVERFLOW_TOKENS = 20_000
 
 
 MIN_WIDTH    = 40

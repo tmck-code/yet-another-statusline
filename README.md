@@ -187,12 +187,14 @@ window. You set it with `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the
 `modelSettings.<id>.autoCompactWindow` setting or the `autoCompactWindow`
 setting, checked in that order. The percentage uses the same value.
 
-If you set none (or `auto`), the length is the context window, up to 400K. A
-model with a larger window gets 400K, which is where current Claude Code
-compacts. It gets the full window when the `used_percentage` that Claude Code
-sends shows that the full window is in use (older Claude Code, or a session
-resumed past 400K). In the first few thousand tokens of a session the two cannot
-be told apart, and 400K is used.
+If you set none (or `auto`), the length is the context window, up to 400K. For a
+model with a larger window, the length is the window that Claude Code reports
+through `used_percentage`, worked out from that percentage and the token count.
+It is 400K until usage is high enough to tell: a window other than 400K is used
+from a minimum percentage: 5% for the full window, and more for a window in between
+(12% for 450K). Without
+`used_percentage` it is 400K, or the full window once the token count is clearly
+past 400K.
 
 A thin vertical marker is drawn at each of four token counts:
 
