@@ -30,9 +30,13 @@ from yas.constants import (
     SUBAGENT_ONELINE_MIN_W,
     SUBAGENT_RETENTION_SECONDS,
     SUBAGENT_STATS_ACTIVITY_GAP,
+    SUBAGENT_TREE_PLAN_PAD,
+    SUBAGENT_TREE_PLAN_WIDTH,
     subagent_is_terminal,
     subagent_status,
     TOPROW_JUSTIFY_OUTER_CAP,
+    TASKS_SIDE_AGENT_MIN_W,
+    TASKS_SIDE_MIN_WIDTH,
     TOOL_COUNTS_LABEL,
     TREE_PREFIX_BASE_W,
     TREE_PREFIX_STEP_W,
@@ -2049,14 +2053,20 @@ def _add_usage_sections(sections: _SectionRows, view: SessionView, tick: TickRec
         sections.pending_ups = ()
 
 
+def tasks_fit_beside_agents(width: int) -> bool:
+    'Whether a wide box of `width` columns has room for the task list next to the agent section.'
+    return width >= TASKS_SIDE_MIN_WIDTH
+
+
 def _add_agent_sections(
     sections: _SectionRows, view: SessionView, subagents: RunningSubagents, tasks: TaskList,
-    width: int, r: Renderer,
+    width: int, r: Renderer, fill: float,
 ) -> None:
-    """Tasks rows, then the agent rows (main first).
+    """Agent rows (main first), with the task list to their left when it fits.
 
     Every row carries its own command/thinking activity plus the shared
-    cpu/mem/time columns; there is no separate shell commands section.
+    cpu/mem/time columns; there is no separate shell commands section. A box too
+    narrow for both columns omits the task list; it is never stacked.
     """
     last_prompt_ts = read_last_prompt_ts(view.session.session_id)
     visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
@@ -2064,19 +2074,56 @@ def _add_agent_sections(
         visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
     )
 
-    if tasks.is_visible():
-        sections.separator(view, 'plan')
-        sections.rows.extend(RowSpec('content', content=line) for line in r.task_row(tasks, width - 4))
-        sections.pending_ups = ()
+    if tasks.is_visible() and tasks_fit_beside_agents(width):
+        _add_split_section(sections, view, visible_subs, tasks, width, r, fill)
+        return
     lines, labels = agents_rows(
         view, r, width, visible_subs, labelled=view.cfg.labels,
         per_agent=view.tool_counts.per_agent, twoline=True, ups=sections.pending_ups,
     )
-    # Consume the seam slot even when the header/tasks separator directly
-    # above already serves as the section rule (no token rows at this width).
+    # Consume the seam slot even when the separator directly above already
+    # serves as the section rule (no token rows at this width).
     attach_labels(sections.rows, labels, kind=sections.sep_kind('separator_dim'), ups=sections.pending_ups)
     sections.rows.extend(RowSpec('content', content=line) for line in lines)
     sections.pending_ups = ()
+
+
+def _add_split_section(
+    sections: _SectionRows, view: SessionView, visible_subs: list[RunningSubagent], tasks: TaskList,
+    width: int, r: Renderer, fill: float,
+) -> None:
+    """Task list (left) and agent rows (right), top-aligned around one divider.
+
+    The task column is as wide as its longest line, up to 45% of the box, and
+    never takes the agent column below `TASKS_SIDE_AGENT_MIN_W`.
+    """
+    inner   = width - 4
+    ceiling = min(SUBAGENT_TREE_PLAN_WIDTH, inner * 45 // 100, inner - 3 - TASKS_SIDE_AGENT_MIN_W)
+    content = plan_content_width(r.task_row(tasks, ceiling))
+    left_w  = min(content + SUBAGENT_TREE_PLAN_PAD, ceiling)
+    right_w = inner - 3 - left_w
+    divider_col = 3 + left_w + 1  # 1-indexed border column of the │
+    shift       = left_w + 3      # the right column starts this far into the content
+
+    # `agents_rows` lays out a box of its own: give it one whose content is
+    # `right_w` wide, then move its label columns (and the elbows it must
+    # avoid) between that box and this one.
+    lines, labels = agents_rows(
+        view, r, right_w + 4, visible_subs, labelled=view.cfg.labels,
+        per_agent=view.tool_counts.per_agent, twoline=True,
+        ups=tuple(col - shift for col in sections.pending_ups),
+    )
+    if view.cfg.labels:
+        labels = [('plan', 3), *((label, col + shift) for label, col in labels)]
+    sections.rows.append(RowSpec(
+        sections.sep_kind('separator_dim'), ups=sections.pending_ups, downs=(divider_col,), labels=labels,
+    ))
+    divider = f'{r.grad_at(divider_col - 1, width, fill=fill)}{BOX_V}{RESET}'
+    sections.rows.extend(
+        RowSpec('content', content=line)
+        for line in zip_columns(r.task_row(tasks, left_w), lines, left_w, right_w, divider)
+    )
+    sections.pending_ups = (divider_col,)
 
 
 def _add_closing_sections(
@@ -2158,7 +2205,7 @@ def build_wide(
 
     sections = _SectionRows(rows, pending_ups=context_row.cols)
     _add_usage_sections(sections, view, tick, width, r, fill)
-    _add_agent_sections(sections, view, subagents, tasks, width, r)
+    _add_agent_sections(sections, view, subagents, tasks, width, r, fill)
     _add_closing_sections(sections, view, openspec_bars, width, r, fill)
 
     append_error_row(rows, view.cfg, width, r)

@@ -837,26 +837,18 @@ def _both_sections_narrow_stress(monkeypatch: pytest.MonkeyPatch) -> None:
                         classmethod(lambda cls, sid, pdir, now=None, **kwargs: subagents_mod.RunningSubagents(subagents=[_make_sub()])))
 
 
-def test_side_by_side_falls_back_to_stacked_when_narrow(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At a width where right_w < 40 the composition is abandoned and the two
-    sections stack full-width (no divider in any content row)."""
+def test_narrow_wide_box_hides_tasks_instead_of_stacking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Below TASKS_SIDE_MIN_WIDTH the task list is omitted: no divider and no
+    task row, while the agent rows keep the full width."""
     from helper import strip_ansi
+    from yas.constants import GLYPH_TASKS, TASKS_SIDE_MIN_WIDTH
     _both_sections(monkeypatch, long_subject=True)
 
-    # width 80: inner=76, left_w=min(longest, 34)=34, right_w=76-3-34=39 (<40).
-    width = 80
-    inner = width - 4
-    left_w = inner * 45 // 100
-    assert inner - 3 - left_w < 40, 'precondition: this width must force the fallback'
-
-    spec  = layout.build_wide(_view(), _tick(), width, _r)
-    assert _divider_content_idx(spec) == [], 'expected stacked fallback (no divider column)'
-    # Both sections still present, stacked: a task header glyph row and a
-    # subagent marker row both appear as full-width content.
-    from yas.constants import GLYPH_TASKS
-    has_task = any(row.kind == 'content' and GLYPH_TASKS in strip_ansi(row.content) for row in spec.rows)
-    has_sub  = any(row.kind == 'content' and 'Explore' in strip_ansi(row.content) for row in spec.rows)
-    assert has_task and has_sub, 'both sections should render in the stacked fallback'
+    spec    = layout.build_wide(_view(), _tick(), TASKS_SIDE_MIN_WIDTH - 1, _r)
+    content = [strip_ansi(row.content) for row in spec.rows if row.kind == 'content']
+    assert _divider_content_idx(spec) == []
+    assert not any(GLYPH_TASKS in line for line in content)
+    assert any('Explore' in line for line in content)
 
 
 def test_subagent_tree_plan_width_cap_value() -> None:
