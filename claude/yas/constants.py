@@ -121,6 +121,14 @@ def settings_path() -> Path:
 
 
 AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+# What Claude Code's `auto` window is on a model whose context window is larger
+# than this (since about v2.1.334).
+AUTO_COMPACT_DEFAULT_WINDOW = 400_000
+# How far, in percentage points, `used_percentage` may be from tokens / window
+# for that window to count as the one Claude Code used: 1 for its integer
+# rounding or truncation, plus 0.5 so the choice on a 1M window changes once
+# (not back and forth) as the token count rises.
+AUTO_COMPACT_PCT_TOLERANCE = 1.5
 
 
 MIN_WIDTH    = 40

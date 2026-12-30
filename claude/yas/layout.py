@@ -64,7 +64,13 @@ from yas.render.metrics import (
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer, UsagePlan, agent_status_parts, clear_label_start
+from yas.renderer import (
+    Renderer,
+    UsagePlan,
+    _ctx_used_tokens,
+    agent_status_parts,
+    clear_label_start,
+)
 from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, cut_width, fmt_tok_fixed
 from yas.tokens import TickRecord
 
@@ -1042,7 +1048,10 @@ def _context_bar_painter(view: SessionView, r: Renderer, soft_limit: int) -> Cal
     cfg = view.cfg
     ctx = view.session.context_window
     # Resolved once: it reads the settings file.
-    scale = auto_compact_window(ctx.context_window_size, view.session.model.id)
+    scale = auto_compact_window(
+        ctx.context_window_size, view.session.model.id,
+        _ctx_used_tokens(ctx), ctx.used_percentage,
+    )
 
     def paint(bar_w: int) -> str:
         return r.context_line(

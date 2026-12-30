@@ -182,11 +182,17 @@ enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
 The context bar holds its own text, and is the same in every layout. The token count and the
 percentage are normally at its right end (see below). The bar's full length is the auto-compact
-window, if you set one, and otherwise the full context window. A window larger
-than the context window is reduced to the context window. You set it with
-`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the `modelSettings.<id>.autoCompactWindow`
-setting or the `autoCompactWindow` setting, checked in that order. The
-percentage uses the same value.
+window. A window larger than the context window is reduced to the context
+window. You set it with `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the
+`modelSettings.<id>.autoCompactWindow` setting or the `autoCompactWindow`
+setting, checked in that order. The percentage uses the same value.
+
+If you set none (or `auto`), the length is the context window, up to 400K. A
+model with a larger window gets 400K, which is where current Claude Code
+compacts. It gets the full window when the `used_percentage` that Claude Code
+sends shows that the full window is in use (older Claude Code, or a session
+resumed past 400K). In the first few thousand tokens of a session the two cannot
+be told apart, and 400K is used.
 
 A thin vertical marker is drawn at each of four token counts:
 
@@ -202,6 +208,7 @@ change at the same counts, compared with the used tokens. Two examples with a
 | Bar length | Markers |
 |---|---|
 | 200K | 75K, 100K, 150K |
+| 400K | 75K, 150K, 200K, 300K |
 | 1M | 75K, 150K, 500K, 750K |
 
 When two counts are equal, one marker is drawn and the word between them is
