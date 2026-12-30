@@ -13,7 +13,56 @@ the word and the bar agree.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from typing import NamedTuple
+
+
+class BarTextPlacement(NamedTuple):
+    'Where the context bar draws its texts, as cell indexes.'
+    amount:    str
+    amount_at: int
+    word_at:   int | None
+
+
+def _free_runs(run_w: int, bar_w: int, blocked: Collection[int]) -> list[int]:
+    'Starts of the unblocked ``run_w``-cell runs that leave one cell at each bar end.'
+    return [s for s in range(1, bar_w - run_w) if not any(s <= b < s + run_w for b in blocked)]
+
+
+def place_bar_text(
+    bar_w:          int,
+    marks:          Collection[int],
+    amounts:        Sequence[str],
+    word_w:         int = 0,
+    word_preferred: int = 1,
+) -> BarTextPlacement:
+    """Place the amount text, then the state word, so that no marker is covered.
+
+    ``amounts`` are the ASCII forms of the amount, longest first; the first one
+    that is clear of ``marks`` when right-aligned is used. Otherwise the last
+    form goes as far right as a gap allows. If no gap fits it, it is
+    right-aligned over the markers: the one case where text covers a marker.
+
+    The word takes the free run nearest ``word_preferred`` (on a tie, the one to
+    the right) that does not touch the amount. ``word_at`` is None when no run
+    fits or ``word_w`` is 0.
+    """
+    for amount in amounts:
+        at = max(0, bar_w - len(amount) - 1)
+        if not any(at <= m < at + len(amount) for m in marks):
+            break
+    else:
+        at = max(_free_runs(len(amount), bar_w, marks), default=at)
+
+    word_at = None
+    if word_w:
+        blocked = {*marks, *range(at - 1, at + len(amount) + 1)}
+        word_at = min(
+            _free_runs(word_w, bar_w, blocked),
+            key=lambda s: (abs(s - word_preferred), s < word_preferred),
+            default=None,
+        )
+    return BarTextPlacement(amount, at, word_at)
 
 
 def default_context_positions(soft_limit: int, scale: int) -> tuple[int, ...]:

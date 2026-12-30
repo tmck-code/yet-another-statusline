@@ -123,7 +123,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
-from yas.context_state import context_state_index, default_context_positions
+from yas.context_state import context_state_index, default_context_positions, place_bar_text
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
@@ -1979,8 +1979,8 @@ class Renderer:
 
         The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
         markers or word). Markers, band colours and the word use the same token
-        positions: `state_thresholds`, or `default_context_positions`. The amount text is at the right end. No
-        marker or word is drawn in the amount or in the one blank beside it.
+        positions: `state_thresholds`, or `default_context_positions`. Markers win over text:
+        `place_bar_text` places the amount and the word clear of them.
 
         The fill is measured in eighths of a cell and the leading-edge cell is a
         partial block. A cell holding text or a marker cannot be partial: it is
@@ -1989,48 +1989,48 @@ class Renderer:
         """
         if bar_w <= 0:
             return ''
-        chars  = [' '] * bar_w
-        amount = fmt_tok(used)
-        fill   = 0  # eighths of a cell
+        chars   = [' '] * bar_w
+        amounts = [fmt_tok(used)]
+        fill    = 0  # eighths of a cell
         marks: list[int] = []
         positions = tuple(state_thresholds or default_context_positions(soft_limit, scale))
         if scale > 0:
-            pct    = f'({used / scale * 100:.0f}%)'
-            amount = f'{amount} {pct}'
+            amounts.insert(0, f'{amounts[0]} ({used / scale * 100:.0f}%)')
             if used >= scale:
                 fill = bar_w * 8
             elif used > 0:
                 fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
             if soft_limit > 0:
                 marks = [p * bar_w // scale for p in positions]
-        # Markers and the word go in [0, hi); `start` is the amount's.
-        start  = max(0, bar_w - len(amount) - 1)
-        hi     = start - 1
-        marked = {at for at in marks if 0 <= at < hi}
+        marked = {at for at in marks if 0 <= at < bar_w}
         for at in marked:
             chars[at] = GLYPH_CTX_MARKER
 
-        text: set[int] = set()  # cells holding the word or the amount
+        word, preferred = '', 1
         if state_labels and scale > 0 and soft_limit > 0:
-            idx    = min(context_state_index(used, positions), len(state_labels) - 1)
-            word   = state_labels[idx]
-            word_w = _visible_width(word)
-            at     = max(marks[idx - 1] if idx else 0, 1)  # one blank before the word
-            at     = min(at, hi - word_w)
-            if at >= 1:
-                text.update(range(at, at + word_w))
-                for ch in word:
-                    ch_w = _visible_width(ch)
-                    if not ch_w:
-                        chars[at - 1] += ch
-                        continue
-                    chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
-                    at += ch_w
+            idx       = min(context_state_index(used, positions), len(state_labels) - 1)
+            word      = state_labels[idx]
+            preferred = max(marks[idx - 1] if idx else 0, 1)
+        word_w = _visible_width(word)
+        placed = place_bar_text(bar_w, marked, amounts, word_w, preferred)
 
-        span = range(start, min(start + len(amount), bar_w))
+        text: set[int] = set()  # cells holding the word or the amount
+        if placed.word_at is not None:
+            at = placed.word_at
+            text.update(range(at, at + word_w))
+            for ch in word:
+                ch_w = _visible_width(ch)
+                if not ch_w:
+                    chars[at - 1] += ch
+                    continue
+                chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
+                at += ch_w
+
+        start = placed.amount_at
+        span  = range(start, min(start + len(placed.amount), bar_w))
         text.update(span)
         for i in span:
-            chars[i] = amount[i - start]
+            chars[i] = placed.amount[i - start]
 
         bands, track = self.context_bar_colors(len(positions) + 1)
         parts: list[str] = []

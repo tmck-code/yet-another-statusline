@@ -58,7 +58,7 @@ def test_row_is_the_wide_bar_at_the_cell_width(build: Callable[..., layout.Layou
     plain = strip_ansi(line)
     assert GLYPH_CTX_MARKER in plain
     assert cfg.context_labels[0] in plain
-    assert '30.0K (15%)' in plain
+    assert '30.0K' in plain
 
 
 @pytest.mark.parametrize('build, width', CASES)
@@ -68,14 +68,14 @@ def test_row_has_colour_bands(build: Callable[..., layout.LayoutSpec], width: in
 
 
 @pytest.mark.parametrize('build, width', CASES)
-def test_word_is_shed_before_the_percent_and_markers_stay(
+def test_word_is_shed_before_the_amount_and_markers_stay(
     build: Callable[..., layout.LayoutSpec], width: int,
 ) -> None:
     labels = tuple(f'{n}' * 80 for n in 'abcde')  # no bar is long enough for these
     _, on  = _row(build, width, Config(context_state=True, context_labels=labels), 30_000)
     _, off = _row(build, width, Config(), 30_000)
     assert on == off
-    assert '30.0K (15%)' in strip_ansi(on)
+    assert '30.0K' in strip_ansi(on)
     assert GLYPH_CTX_MARKER in strip_ansi(on)
 
 

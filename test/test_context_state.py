@@ -195,24 +195,25 @@ def test_word_off_keeps_the_markers() -> None:
     (80_000, 200_000, 'Coasting'), (120_000, 200_000, 'Foggy'),
     (200_000, 1_000_000, 'Foggy'), (600_000, 1_000_000, 'Cooked'),
 ])
-def test_word_starts_at_its_own_marker_and_replaces_it(used: int, scale: int, word: str) -> None:
+def test_word_starts_just_after_its_own_marker(used: int, scale: int, word: str) -> None:
     out = _bar(used, scale=scale)
     at  = _marks(scale=scale)[L.index(word) - 1]
-    assert out.index(word) == at
-    assert _marker_cols(out) == sorted(set(_marks(scale=scale)) - {at})
+    assert out.index(word) == at + 1
+    assert _marker_cols(out) == sorted(set(_marks(scale=scale)))
     assert sum(lbl in out for lbl in L) == 1
 
 
-def test_word_is_dropped_when_it_would_touch_the_amount_text() -> None:
+def test_word_is_dropped_when_no_run_of_cells_fits_it() -> None:
     out = _bar(150_000, bar_w=15, scale=150_000)
-    assert 'Dumb' not in out and '(100%)' in out and len(out) == 15
+    assert 'Dumb' not in out and '150.0K' in out and len(out) == 15
 
 
 @pytest.mark.parametrize('bar_w, scale', [(40, 100_000), (30, 150_000)])
-def test_word_ends_one_blank_before_a_right_side_amount(bar_w: int, scale: int) -> None:
+def test_word_leaves_a_blank_before_a_right_side_amount(bar_w: int, scale: int) -> None:
     out = _bar(150_000, bar_w=bar_w, scale=scale)
-    assert out.index('Dumb') + len('Dumb') + 1 == out.index('150.0K') and len(out) == bar_w
-    assert out[out.index('Dumb') + 4] == ' '
+    end = out.index('Dumb') + len('Dumb')
+    assert end < out.index('150.0K') and len(out) == bar_w
+    assert out[end] in (' ', GLYPH_CTX_MARKER)
 
 
 def test_right_side_word_starts_after_one_pad_cell() -> None:
@@ -288,7 +289,7 @@ def test_marker_cells_and_band_colours(scale: int, marks: list[int], bands: list
 
 def test_two_positions_on_one_cell_draw_one_marker() -> None:
     plain, _ = _paint(0, 200_000, bar_w=40, thresholds=(100_000, 101_000, 150_000, 160_000))
-    assert _marker_cols(plain) == [20, 30]
+    assert _marker_cols(plain) == [20, 30, 32]
 
 
 def test_soft_limit_above_the_scale_drops_its_marker() -> None:
@@ -299,6 +300,6 @@ def test_soft_limit_above_the_scale_drops_its_marker() -> None:
 def test_override_positions_are_absolute_tokens() -> None:
     override = (20_000, 40_000, 60_000, 80_000)
     plain, _ = _paint(60_000, 200_000, thresholds=override)
-    assert 'Cooked' in plain and plain.index('Cooked') == 60
-    assert _marker_cols(plain) == [20, 40, 80]
+    assert 'Cooked' in plain and plain.index('Cooked') == 61
+    assert _marker_cols(plain) == [20, 40, 60, 80]
     assert 'Foggy' in _paint(59_999, 200_000, thresholds=override)[0]

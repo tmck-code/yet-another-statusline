@@ -152,7 +152,7 @@ def test_cells_are_ordered_and_drop_skills_then_loc_then_tokens(show_icons: bool
     assert set(counts) >= {2, 3, 4}
     for width in range(55, 221):
         cells = _named(_cells(_spec(cfg, width)))
-        assert '16.5K (8%)' in cells['context'], width
+        assert '16.5K' in cells['context'], width
         assert 'tokens' not in cells or not show_icons or '↓' in cells['tokens']
         assert 'skills' not in cells or 'python' in cells['skills'] or '…' in cells['skills']
 
@@ -198,10 +198,13 @@ def test_bar_reaches_the_cap_before_skills_gets_more_than_its_minimum(
 
 
 @pytest.mark.parametrize('bar_w', [15, 23, 60])
-def test_no_marker_in_a_right_side_amount_field(bar_w: int) -> None:
-    # Thresholds this high put every marker under the amount text.
-    bar = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96_000, 97_000, 98_000, 99_000), show_icons=False)
-    assert GLYPH_CTX_MARKER not in strip_ansi(bar)
+def test_amount_moves_left_of_markers_near_the_right_end(bar_w: int) -> None:
+    # Thresholds this high put every marker where the amount text would be.
+    bar   = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96_000, 97_000, 98_000, 99_000), show_icons=False)
+    plain = strip_ansi(bar)
+    marks = sorted({p * bar_w // 100_000 for p in (96_000, 97_000, 98_000, 99_000)})
+    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == marks
+    assert plain.index('0') < marks[0]
 
 
 def test_right_side_amount_leaves_the_left_markers_visible() -> None:
@@ -325,7 +328,7 @@ def test_marker_colour_differs_from_every_edge_colour(name: str) -> None:
 
 @pytest.mark.parametrize('used, pct', [(0, '(0%)'), (200_000, '(100%)'), (500_000, '(250%)')])
 def test_percentage_uses_the_scale(used: int, pct: str) -> None:
-    assert pct in ''.join(ch for ch, _ in _paint(used, 40, 200_000))
+    assert pct in ''.join(ch for ch, _ in _paint(used, 80, 200_000))
 
 
 def test_unknown_scale_shows_the_amount_on_an_empty_bar() -> None:
@@ -344,7 +347,7 @@ def test_markers_sit_at_the_default_positions_and_band_the_fill() -> None:
 
 def test_markers_past_the_end_are_omitted() -> None:
     cells = _paint(10_000, 40, 60_000)   # positions 30K, 45K, 75K, 150K
-    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [20]
+    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [20, 30]
 
 
 @pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(10%)'), (0, '')])

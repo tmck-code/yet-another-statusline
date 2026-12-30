@@ -181,7 +181,7 @@ the state at a glance instead of doing percentage math. It is **off by default**
 enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
 The context bar holds its own text, and is the same in every layout. The token count and the
-percentage are at its right end. The bar's full length is the auto-compact
+percentage are normally at its right end (see below). The bar's full length is the auto-compact
 window, if you set one, and otherwise the full context window. A window larger
 than the context window is reduced to the context window. You set it with
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the `modelSettings.<id>.autoCompactWindow`
@@ -213,11 +213,18 @@ The fill advances in eighths of a cell: the cell at the leading edge is drawn as
 a partial block. A cell that holds text cannot be partial, so it is filled once
 the fill reaches half of it.
 
-The word is drawn inside the bar. It starts at the current state's marker (the
-first state starts at the left), and moves left so that it does not cover the token
-count. If it cannot fit, it is not drawn. The token count and percentage are
-always drawn. No marker is drawn under them, so on a short bar (for example in
-the narrow layout) a marker near the right end is not visible.
+Markers win over text: no text is drawn on a marker's cell.
+
+- The token count and percentage are at the right end. If they would cover a
+  marker there, the percentage is dropped.
+- If the token count alone would still cover a marker, it moves left, into the
+  right-most space between markers (or between a marker and a bar end) that fits
+  it, leaving one cell free at the bar's ends.
+- The token count is always drawn. Only when no space fits it, on a very short
+  bar, is it drawn at the right end over a marker, which is then not visible.
+- The state word is drawn inside the bar, as near as possible to the current
+  state's marker (the first state starts at the left): usually just after it. It
+  leaves a blank beside the token count. If no space fits it, it is not drawn.
 
 - `context_labels` — exactly 5 comma-separated words (`Smart,Coasting,Foggy,Cooked,Dumb` by default).
 - `context_thresholds` — optional. It replaces the four counts above with your own: exactly 4 strictly-ascending positive integers, in tokens, for example `75000,100000,150000,180000`. These are the start of states 2–5.
