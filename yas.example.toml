@@ -35,8 +35,8 @@
 #                           #   the first row. "auto" shows it only when Claude Code's input
 #                           #   has no rate_limits ([rate_limits] simulation does not count).
 #                           #   Cost is dropped first when space is short. env: YAS_SHOW_COST
-# context_bar_max_width = 60  # int > 0; wide layout only — the widest the context bar
-#                             #   on row 2 may be, in cells. Values under 15 act as 15.
+# context_bar_max_width = 60  # int > 0; the widest the context bar may be, in cells,
+#                             #   in every layout. Values under 15 act as 15.
 #                             #   env: YAS_CONTEXT_BAR_MAX_WIDTH
 # show_tool_uses = false    # bool; wide layout only — show the per-tool tool_use
 #                           #   counts row below the context row. env: YAS_SHOW_TOOL_USES
@@ -45,8 +45,8 @@
 #                                #   row. env: YAS_SHOW_TOKENS_OVER_TIME
 
 # [tokens]
-# soft_limit = 150000   # int > 0; tokens; narrow/medium context bar and %, and two of the
-#                       #   wide bar's markers. Raise for 1M-context models.
+# soft_limit = 150000   # int > 0; tokens; two of the context bar's markers
+#                       #   (soft_limit/2 and soft_limit). Raise for 1M-context models.
 # token_window = 60     # number > 0; seconds; rolling window for the token throughput (t/m) rate
 # show_day_stats = true # bool; show today's cumulative token/cost totals alongside the
 #                       #   session's, as session/day pairs. NOTE: this display toggle

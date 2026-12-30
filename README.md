@@ -158,7 +158,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 - **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.
 - **`show_git_status`** — when `false`, skips `git status` entirely and shows no modified/untracked/deleted/renamed counts next to the branch (the branch name still shows). On by default. When on, counts are cached for 5 s per repo, shared across sessions, and invalidated early when `.git/index`, `HEAD` or the branch ref changes.
 - **`show_cost`** — `"auto"` (the default), `true` or `false`. Controls the cost cell on the first row (wide layout only). `"auto"` shows cost only when Claude Code's input has no `rate_limits`. Values simulated by the `[rate_limits]` config do not count. Cost is the first cell dropped from the first row when space is short, so `true` does not guarantee that it is visible. There is no CLI flag.
-- **`context_bar_max_width`** — the widest the context bar on the second row may be, in cells (wide layout only). The default is `60`. Values under `15` act as `15`. The bar takes free width up to this value before the skills + plugins cell gets more than its minimum. Width that no cell uses stays blank at the right of the row. There is no CLI flag.
+- **`context_bar_max_width`** — the widest the context bar may be, in cells (every layout). The default is `60`. Values under `15` act as `15`. In the wide layout the bar is on the second row, and takes free width up to this value before the skills + plugins cell gets more than its minimum. Width that no cell uses stays blank at the right of the row. There is no CLI flag.
 - **`show_tool_uses`** — when `true`, adds a row (wide layout only) under the context row, listing per-tool `tool_use` counts.
 - **`show_tokens_over_time`** — when `true`, adds a full-width "tokens over time" row (wide layout only) under the context row, showing the `t/m` rate and live sparkline. This setting alone controls the row.
 - **`labels`** — when `true`, paints small superscript field captions into the border/separator rows (wide layout only). **Note:** this is a different knob from `[context].labels`, which is the five-word state list — see [Context state word](#context-state-word). The two share a key name but live in different sections and take different types.
@@ -180,7 +180,7 @@ context window is — `Smart → Coasting → Foggy → Cooked → Dumb` — so 
 the state at a glance instead of doing percentage math. It is **off by default**;
 enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
-In the wide layout the context bar holds its own text. The token count and the
+The context bar holds its own text, and is the same in every layout. The token count and the
 percentage are at its right end. The bar's full length is the auto-compact
 window, if you set one, and otherwise the full context window. A window larger
 than the context window is reduced to the context window. You set it with
@@ -215,9 +215,9 @@ the fill reaches half of it.
 
 The word is drawn inside the bar. It starts at the current state's marker (the
 first state starts at the left), and moves left so that it does not cover the token
-count. If it cannot fit, it is not drawn. No marker is
-drawn under the token count and percentage. The narrow and medium layouts show
-no word and no markers, and their bar fills against the `soft_limit`.
+count. If it cannot fit, it is not drawn. The token count and percentage are
+always drawn. No marker is drawn under them, so on a short bar (for example in
+the narrow layout) a marker near the right end is not visible.
 
 - `context_labels` — exactly 5 comma-separated words (`Smart,Coasting,Foggy,Cooked,Dumb` by default).
 - `context_thresholds` — optional. It replaces the four counts above with your own: exactly 4 strictly-ascending positive integers, in tokens, for example `75000,100000,150000,180000`. These are the start of states 2–5.

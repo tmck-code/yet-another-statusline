@@ -13,7 +13,6 @@ from yas.constants import (
     BAND_TRACK_CONTRAST,
     RAINBOW_PALETTE,
     BG_LUM_THRESHOLD,
-    BarChars,
     LIVE_DIM,
     RESET,
     SPARK_RAMP,
@@ -351,18 +350,6 @@ class GradientEngine:
         g = int(eg + (gg - eg) * u)
         b = int(eb + (gb - eb) * u)
         return f'\033[38;2;{r};{g};{b}m'
-
-    def gradient_bar(self, filled: int, bar_w: int) -> str:
-        if filled <= 0 or bar_w <= 0:
-            return ''
-        denom = max(1, bar_w - 1)
-        parts = []
-        for i in range(filled):
-            r, g, b = self.gradient_rgb(i / denom)
-            parts.append(f'\033[48;2;{r};{g};{b}m ')
-        if filled <= bar_w:
-            parts.append(f'\033[49m{self.gradient_color(filled / denom)}{BarChars.MID}')
-        return ''.join(parts)
 
     def sparkline_1row(self, history: list[int], live: bool = False) -> str:
         """Single-row block-element sparkline.

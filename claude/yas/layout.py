@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import time
-from typing import Collection, NamedTuple
+from typing import Callable, Collection, NamedTuple
 
 from yas.config import Config
 from yas.compact_window import auto_compact_window
@@ -1030,6 +1030,39 @@ def agents_rows(
     return lines, labels
 
 
+def _context_bar_painter(view: SessionView, r: Renderer, soft_limit: int) -> Callable[[int], str]:
+    """The context cell of every layout, as a function of the bar's cell width.
+
+    A width of 0 gives only what precedes the bar.
+    """
+    cfg = view.cfg
+    ctx = view.session.context_window
+    # Resolved once: it reads the settings file.
+    scale = auto_compact_window(ctx.context_window_size, view.session.model.id)
+
+    def paint(bar_w: int) -> str:
+        return r.context_line(
+            ctx, bar_w, scale, soft_limit,
+            state_labels=cfg.context_labels if cfg.context_state else None,
+            state_thresholds=cfg.context_thresholds, show_icons=cfg.show_icons,
+        )
+
+    return paint
+
+
+def _context_bar_width(cfg: Config, avail: int) -> int:
+    """Cells the context bar takes out of `avail`, capped by
+    ``context_bar_max_width``."""
+    return max(0, min(max(CONTEXT_BAR_MIN_W, cfg.context_bar_max_width), avail))
+
+
+def _compact_context_cell(view: SessionView, width: int, r: Renderer, soft_limit: int) -> str:
+    """The context row of the narrow and medium layouts, with the same
+    1-column right margin as wide row 2."""
+    paint = _context_bar_painter(view, r, soft_limit)
+    return paint(_context_bar_width(view.cfg, width - 4 - _visible_width(paint(0))))
+
+
 def build_narrow(
     view: SessionView,
     width: int,
@@ -1051,7 +1084,7 @@ def build_narrow(
         session.model_name, session.rate_limits, max_right, effort_for_bg,
         show_icons=view.cfg.show_icons,
     )
-    line_context = r.context_line_compact(ctx, width - 3, soft_limit)
+    line_context = _compact_context_cell(view, width, r, soft_limit)
 
     pill: Pill | None = None
     if pill_pct:
@@ -1120,7 +1153,7 @@ def build_medium(
     pill_anchor, pill_shift = r._model_anchor_pair(session.model_name) if pill_pct else ((0,0,0), (0,0,0))
 
     git          = view.git
-    line_context = r.context_line_compact(ctx, width - 3, soft_limit)
+    line_context = _compact_context_cell(view, width, r, soft_limit)
 
     max_right    = max(8, width // 2)
     rate_text, right_text, right_w = r.model_right_section_compact(
@@ -1223,16 +1256,7 @@ def _context_row(
     usage   = view.transcript_usage
     log     = tick.token_log
     cfg     = view.cfg
-    ctx     = session.context_window
-    # Resolved once: it reads the settings file.
-    scale   = auto_compact_window(ctx.context_window_size, session.model.id)
-
-    def context(bar_w: int) -> str:
-        return r.context_line(
-            ctx, bar_w, scale, soft_limit,
-            state_labels=cfg.context_labels if cfg.context_state else None,
-            state_thresholds=cfg.context_thresholds, show_icons=cfg.show_icons,
-        )
+    context = _context_bar_painter(view, r, soft_limit)
 
     skill_display = ','.join(s.split(':', 1)[-1] for s in view.skills.names)
     # lstrip: the no-icons row margin is not needed inside a cell.
@@ -1269,7 +1293,7 @@ def _context_row(
 
     fixed_w = (tok_need if show_tokens else 0) + (loc_need if show_loc else 0)
     avail   = row_w - prefix_w - fixed_w - (skill_min if show_skills else 0)
-    bar_w   = max(0, min(max(CONTEXT_BAR_MIN_W, cfg.context_bar_max_width), avail))
+    bar_w   = _context_bar_width(cfg, avail)
 
     spare = row_w - prefix_w - fixed_w - bar_w
     if show_skills:

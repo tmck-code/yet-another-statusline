@@ -305,7 +305,6 @@ CACHE_TTL_1H_SECONDS = 3600
 class BarChars:
     FILLED = '█'
     HEAVY  = '▆'
-    MID    = ''
     EMPTY  = '░'
 
 
@@ -541,7 +540,6 @@ ASCII_GLYPHS: dict[str, str] = {
     ICON_LIMIT_5H:      'T',
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
-    BarChars.MID:       '>',
     GLYPH_CTX_MARKER:   '|',
     # Context-bar leading edge; 1/8 (the marker) and 4/8 (PILL_RIGHT) map to '|'.
     '\u258e':            ':',
@@ -630,8 +628,7 @@ ASCII_TRANSLATE = {ord(g): a for g, a in ASCII_GLYPHS.items()} | _RAMP_FALLBACK
 # Unicode (no-Nerd-Font) fallbacks. `unicode` glyph_mode replaces ONLY the Nerd
 # Font Private Use Area icon glyphs with non-PUA, width-1 BMP equivalents, while
 # leaving box-drawing, block/sparkline, arrow, and punctuation glyphs (which are
-# standard Unicode) intact. Keys are the 21 PUA ICON_*/GLYPH_* constants plus
-# BarChars.MID; every value is a single non-PUA char (escaped so the bytes
+# standard Unicode) intact. Keys are the PUA ICON_*/GLYPH_* constants; every value is a single non-PUA char (escaped so the bytes
 # survive diff/chat round-trips). Geometric-Shapes/Arrows are preferred over
 # emoji-presentation symbols, which many terminals render double-width.
 UNICODE_PUA: dict[str, str] = {
@@ -666,7 +663,6 @@ UNICODE_PUA: dict[str, str] = {
     ICON_LIMIT_5H:      '◴',  # 5h rate-limit timer
     ICON_LIMIT_7D:      '◵',  # 7d rate-limit window
     GLYPH_MODEL_LIGHT:  '⊡',  # single model-pill
-    BarChars.MID:       '▪',  # progress sep
 }
 
 # Pre-built {codepoint: char} map for str.translate (used by `unicode` glyph_mode).

@@ -130,12 +130,12 @@ def test_to_ascii_is_noop_on_plain_text() -> None:
 
 
 def test_apply_glyph_mode_nerdfont_is_identity() -> None:
-    s = f'\033[31m{GLYPH_MODEL} {c.BarChars.MID} text {GLYPH_THINKING}\033[0m'
+    s = f'\033[31m{GLYPH_MODEL} {c.GLYPH_PIE} text {GLYPH_THINKING}\033[0m'
     assert apply_glyph_mode(s, 'nerdfont') == s
 
 
 def test_apply_glyph_mode_unicode_removes_pua() -> None:
-    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.BarChars.MID}'
+    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.GLYPH_PIE}'
     out = apply_glyph_mode(s, 'unicode')
     assert not _pua(out)
     assert c.UNICODE_PUA[GLYPH_MODEL] in out
@@ -169,7 +169,7 @@ def test_apply_glyph_mode_no_longer_folds_singlewidth() -> None:
 # --- 2b. apply_glyphs combinations (mode + orthogonal single_width fold) -------
 
 def test_apply_glyphs_mode_only_matches_apply_glyph_mode() -> None:
-    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.BarChars.MID}'
+    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.GLYPH_PIE}'
     for mode in MODES:
         assert apply_glyphs(s, mode, False) == apply_glyph_mode(s, mode)
 
