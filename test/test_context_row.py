@@ -350,7 +350,7 @@ def test_markers_past_the_end_are_omitted() -> None:
     assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [20, 30]
 
 
-@pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(10%)'), (0, '')])
+@pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(25%)'), (0, '')])
 def test_row_scale_follows_the_auto_compact_window(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch, window: int, pct: str,
 ) -> None:
@@ -362,11 +362,21 @@ def test_row_scale_follows_the_auto_compact_window(
     assert (pct in cell) if pct else '%' not in cell
 
 
-def test_row_scale_uses_an_explicit_window_on_a_1m_model(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', '400000')
+def test_row_scale_is_the_full_window_when_used_percentage_says_so(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', raising=False)
     info = _info(context_tokens=100_000)
     info['context_window']['context_window_size'] = 1_000_000
-    assert '(25%)' in _named(_cells(_spec(Config(), 200, info)))['context']
+    info['context_window']['used_percentage']     = 10
+    assert '(10%)' in _named(_cells(_spec(Config(), 200, info)))['context']
+
+
+def test_row_scale_uses_an_explicit_window_on_a_1m_model(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', '500000')
+    info = _info(context_tokens=100_000)
+    info['context_window']['context_window_size'] = 1_000_000
+    assert '(20%)' in _named(_cells(_spec(Config(), 200, info)))['context']
 
 
 @pytest.mark.parametrize('name', sorted(themes.THEMES))
