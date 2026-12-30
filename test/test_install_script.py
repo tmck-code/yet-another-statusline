@@ -1226,3 +1226,118 @@ def test_no_terminal_reconfigure_errors_without_notice(wire_env):
     assert 'requires an interactive terminal' in result.stdout
     assert _NO_TERMINAL_NOTICE not in result.stderr
     assert '/dev/tty' not in result.stdout + result.stderr
+
+
+_THRESHOLDS_LINE = '# converted by the yas installer: thresholds are now token counts, not percentages of soft_limit\n'
+
+
+def _run_migrate_thresholds(tmp_path: Path, toml: str | None, runs: int = 1, dry_run: bool = False) -> tuple[Path, str]:
+    config_dir = tmp_path / 'claude_config'
+    config_dir.mkdir()
+    toml_path = config_dir / 'yas.toml'
+    if toml is not None:
+        toml_path.write_bytes(toml.encode())
+    funcs = '\n'.join(
+        _source_bash_func(name)
+        for name in ('find_python', '_context_thresholds_py', 'migrate_context_thresholds')
+    )
+    script = f'''
+set -euo pipefail
+fail() {{ printf '%s\\n' "$*"; }}
+C_DIM=''; C_GREEN=''; C_RESET=''; DRY_RUN={int(dry_run)}
+CLAUDE_CONFIG_DIR="{config_dir}"
+PYTHON_BIN="{sys.executable}"
+{funcs}
+migrate_context_thresholds
+'''
+    output = ''
+    for _ in range(runs):
+        result = subprocess.run(
+            ['bash', '-c', script], capture_output=True, text=True, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        assert result.returncode == 0, result.stderr
+        output += result.stdout
+    return toml_path, output
+
+
+@pytest.mark.parametrize(('src', 'expected'), [
+    pytest.param(
+        '# mine\n[context]\nstate = true\nthresholds = [25, 50, 70, 90]   # pct\n\n[tokens]\n',
+        '# mine\n[context]\nstate = true\n' + _THRESHOLDS_LINE
+        + 'thresholds = [37500, 75000, 105000, 135000]   # pct\n\n[tokens]\n',
+        id = 'default-soft-limit',
+    ),
+    pytest.param(
+        '[tokens]\nsoft_limit = 200_000\n[context]\nthresholds=[10,20,30,99]\n',
+        '[tokens]\nsoft_limit = 200_000\n[context]\n' + _THRESHOLDS_LINE + 'thresholds=[20000,40000,60000,198000]\n',
+        id = 'custom-soft-limit',
+    ),
+    pytest.param(
+        'context.thresholds = [25, 50, 70, 90]',
+        _THRESHOLDS_LINE + 'context.thresholds = [37500, 75000, 105000, 135000]',
+        id = 'dotted-no-trailing-newline',
+    ),
+    pytest.param(
+        '[context]\r\n  thresholds = [ # low ]\r\n    25, # a 1\r\n    50,\r\n    70,\r\n    90,\r\n  ]\r\n',
+        '[context]\r\n  ' + _THRESHOLDS_LINE[:-1] + '\r\n  thresholds = [ # low ]\r\n    37500, # a 1\r\n'
+        '    75000,\r\n    105000,\r\n    135000,\r\n  ]\r\n',
+        id = 'multiline-crlf-comments',
+    ),
+    pytest.param(
+        '[other]\nthresholds = [1, 2, 3, 4]\n[context]\nthresholds = [25, 50, 70, 90]\n',
+        '[other]\nthresholds = [1, 2, 3, 4]\n[context]\n' + _THRESHOLDS_LINE
+        + 'thresholds = [37500, 75000, 105000, 135000]\n',
+        id = 'same-key-in-earlier-table',
+    ),
+])
+def test_migrate_thresholds_converts_once_and_preserves_other_bytes(tmp_path: Path, src: str, expected: str):
+    toml_path, output = _run_migrate_thresholds(tmp_path, src, runs=2)
+
+    assert toml_path.read_bytes() == expected.encode()
+    assert output.count('Converted') == 1
+
+
+@pytest.mark.parametrize('src', [
+    '[context]\n# thresholds = [25, 50, 70, 90]\n',
+    '[context]\nthresholds = [25, 50, 70]\n',
+    '[context]\nthresholds = [25, 70, 50, 90]\n',
+    '[context]\nthresholds = [0, 50, 70, 90]\n',
+    '[context]\nthresholds = [25.0, 50, 70, 90]\n',
+    '[context]\nthresholds = "25,50,70,90"\n',
+    '[context]\nthresholds = [25, 50, 70, 100]\n',
+    '[context]\nthresholds = [75000, 100000, 150000, 180000]\n',
+    '[tokens]\nsoft_limit = 100\n[context]\nthresholds = [25, 50, 70, 90]\n',
+    '[tokens]\nsoft_limit = 3\n[context]\nthresholds = [25, 50, 70, 90]\n',
+    '[other]\nthresholds = [25, 50, 70, 90]\n',
+    '[context]\nthresholds = \n',
+])
+def test_migrate_thresholds_leaves_config_untouched(tmp_path: Path, src: str):
+    toml_path, output = _run_migrate_thresholds(tmp_path, src)
+
+    assert toml_path.read_text() == src
+    assert output == ''
+
+
+def test_migrate_thresholds_inline_table_asks_for_manual_edit(tmp_path: Path):
+    src = 'context = { thresholds = [25, 50, 70, 90] }\n'
+
+    toml_path, output = _run_migrate_thresholds(tmp_path, src)
+
+    assert toml_path.read_text() == src
+    assert 'by hand' in output
+
+
+def test_migrate_thresholds_dry_run_writes_nothing(tmp_path: Path):
+    src = '[context]\nthresholds = [25, 50, 70, 90]\n'
+
+    toml_path, output = _run_migrate_thresholds(tmp_path, src, dry_run=True)
+
+    assert toml_path.read_text() == src
+    assert 'Would convert' in output
+
+
+def test_migrate_thresholds_without_config_file_does_nothing(tmp_path: Path):
+    toml_path, output = _run_migrate_thresholds(tmp_path, None)
+
+    assert not toml_path.exists()
+    assert output == ''

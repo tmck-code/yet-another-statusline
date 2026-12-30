@@ -12,6 +12,7 @@ import yas.info.tasks as tasks_mod
 import yas.info.skills as skills_mod
 import yas.info.openspec as openspec_mod
 from yas.config import Config
+from yas.constants import GLYPH_CTX_MARKER
 from yas.info import SessionView
 from yas.tokens import TickRecord, TokenLog
 
@@ -1284,23 +1285,22 @@ def test_tokens_cell_present_at_wide_widths(
 
 
 def test_context_row_is_rich_at_wide_layout_floor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The full context line (token total + fraction, e.g. '150.0K (75%) 100%')
-    and the cell dividers both appear from box 80."""
+    """The context line (bar with its token total) and the cell dividers both
+    appear from box 80. The percentage is dropped there to keep a marker visible."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
 
     spec = layout.build_wide(_view(), _tick(), 80, _r)
     lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
     assert _tokens_row_indices(spec), 'row 2 has no cells at the wide-layout floor (box 80)'
-    assert any('%' in ln and '(' in ln for ln in lines), \
-        'expected the rich context line (fraction form) at box 80'
+    context = lines[_tokens_row_indices(spec)[0]]
+    assert GLYPH_CTX_MARKER in context and 'K' in context
 
 
 def test_plugin_cell_never_shows_beside_a_degraded_context_row(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """The context row keeps its rich form (token total + fraction, e.g.
-    '16.0K (8%) 11%') at every wide width, whether or not the skills+plugins
-    cell has room beside it."""
+    """The context row keeps its bar and token total at every wide width,
+    whether or not the skills+plugins cell has room beside it."""
     from helper import strip_ansi
     _silence_dynamic(monkeypatch)
     monkeypatch.setattr(session_mod.Workspace, 'plugins', property(lambda self: 'foo,bar'))
@@ -1310,7 +1310,7 @@ def test_plugin_cell_never_shows_beside_a_degraded_context_row(
         spec  = layout.build_wide(_view(), _tick(), width, _r)
         lines = [strip_ansi(ln) for ln in layout.render_layout(spec, _r)]
         context = lines[_tokens_row_indices(spec)[0]]
-        assert '%' in context and '(' in context, width
+        assert GLYPH_CTX_MARKER in context and '16.5K' in context, width
         shown.append('foo,bar' in context)
     assert shown[-1]
     assert shown == sorted(shown), 'once it fits, the plugins cell stays at wider boxes'

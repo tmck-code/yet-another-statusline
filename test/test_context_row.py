@@ -152,7 +152,7 @@ def test_cells_are_ordered_and_drop_skills_then_loc_then_tokens(show_icons: bool
     assert set(counts) >= {2, 3, 4}
     for width in range(55, 221):
         cells = _named(_cells(_spec(cfg, width)))
-        assert '16.5K (8%)' in cells['context'], width
+        assert '16.5K' in cells['context'], width
         assert 'tokens' not in cells or not show_icons or '↓' in cells['tokens']
         assert 'skills' not in cells or 'python' in cells['skills'] or '…' in cells['skills']
 
@@ -198,15 +198,18 @@ def test_bar_reaches_the_cap_before_skills_gets_more_than_its_minimum(
 
 
 @pytest.mark.parametrize('bar_w', [15, 23, 60])
-def test_no_marker_in_a_right_side_amount_field(bar_w: int) -> None:
-    # Thresholds this high put every marker under the amount text.
-    bar = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96, 97, 98, 99), show_icons=False)
-    assert GLYPH_CTX_MARKER not in strip_ansi(bar)
+def test_amount_moves_left_of_markers_near_the_right_end(bar_w: int) -> None:
+    # Thresholds this high put every marker where the amount text would be.
+    bar   = R.context_line(_ctx(0), bar_w, 100_000, 100_000, state_thresholds=(96_000, 97_000, 98_000, 99_000), show_icons=False)
+    plain = strip_ansi(bar)
+    marks = sorted({p * bar_w // 100_000 for p in (96_000, 97_000, 98_000, 99_000)})
+    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == marks
+    assert plain.index('0') < marks[0]
 
 
 def test_right_side_amount_leaves_the_left_markers_visible() -> None:
     plain = ''.join(ch for ch, _ in _paint(0, 60, 200_000))
-    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [11, 22, 31, 40]
+    assert [i for i, ch in enumerate(plain) if ch == GLYPH_CTX_MARKER] == [22, 30, 45]
     assert plain.endswith(' 0 (0%) ')
 
 
@@ -292,11 +295,11 @@ def test_fill_is_the_share_of_the_scale(used: int, filled: int) -> None:
     (0, [0] * 40),
     (1, [1] + [0] * 39),                  # any usage shows one eighth
     (625, [1] + [0] * 39),
-    (101_875, [8] * 20 + [3] + [0] * 19),  # mid-cell edge
+    (106_875, [8] * 21 + [3] + [0] * 18),  # mid-cell edge
     (200_000, [8] * 40),
 ])
 def test_fill_in_eighths(used: int, expected: list[int]) -> None:
-    # Cell 20 and cell 0 hold neither a marker nor text in a 40-cell bar.
+    # Cell 21 and cell 0 hold neither a marker nor text in a 40-cell bar.
     assert _eighths(used, 40) == expected
 
 
@@ -310,7 +313,7 @@ def test_edge_in_a_text_cell_moves_by_whole_cells() -> None:
 
 @pytest.mark.parametrize('eighth', range(8))
 def test_edge_in_a_marker_cell_keeps_the_marker(eighth: int) -> None:
-    mark = 25 * 150_000 * 40 // (100 * 200_000)
+    mark = 75_000 * 40 // 200_000
     used = mark * 5_000 + eighth * 625
     assert _paint(used, 40, 200_000)[mark][0] == GLYPH_CTX_MARKER
     assert _eighths(used, 40)[mark] == (8 if eighth >= 4 else 0)
@@ -325,7 +328,7 @@ def test_marker_colour_differs_from_every_edge_colour(name: str) -> None:
 
 @pytest.mark.parametrize('used, pct', [(0, '(0%)'), (200_000, '(100%)'), (500_000, '(250%)')])
 def test_percentage_uses_the_scale(used: int, pct: str) -> None:
-    assert pct in ''.join(ch for ch, _ in _paint(used, 40, 200_000))
+    assert pct in ''.join(ch for ch, _ in _paint(used, 80, 200_000))
 
 
 def test_unknown_scale_shows_the_amount_on_an_empty_bar() -> None:
@@ -334,20 +337,20 @@ def test_unknown_scale_shows_the_amount_on_an_empty_bar() -> None:
     assert _filled(cells) == 0
 
 
-def test_markers_sit_at_soft_limit_percentages_and_band_the_fill() -> None:
+def test_markers_sit_at_the_default_positions_and_band_the_fill() -> None:
     cells = _paint(200_000, 80, 200_000)
-    marks = [t * 150_000 * 80 // (100 * 200_000) for t in (25, 50, 70, 90)]
+    marks = [30, 40, 60]  # 75K, 100K and the coincident pair at 150K
     assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == marks
     assert [i for i in range(1, 80) if cells[i][1] != cells[i - 1][1]] == marks
-    assert len({bg for _, bg in cells}) == 5
+    assert len({bg for _, bg in cells}) == 4  # the zero-width band is skipped
 
 
 def test_markers_past_the_end_are_omitted() -> None:
-    cells = _paint(10_000, 40, 60_000)   # markers at 37.5K, 75K, 105K, 135K
-    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [25]
+    cells = _paint(10_000, 40, 60_000)   # positions 30K, 45K, 75K, 150K
+    assert [i for i, (ch, _) in enumerate(cells) if ch == GLYPH_CTX_MARKER] == [20, 30]
 
 
-@pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(25%)'), (0, '')])
+@pytest.mark.parametrize('window, pct', [(200_000, '(50%)'), (1_000_000, '(10%)'), (0, '')])
 def test_row_scale_follows_the_auto_compact_window(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch, window: int, pct: str,
 ) -> None:
@@ -357,6 +360,13 @@ def test_row_scale_follows_the_auto_compact_window(
     cell = _named(_cells(_spec(Config(), 200, info)))['context']
     assert '100.0K' in cell
     assert (pct in cell) if pct else '%' not in cell
+
+
+def test_row_scale_uses_an_explicit_window_on_a_1m_model(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', '400000')
+    info = _info(context_tokens=100_000)
+    info['context_window']['context_window_size'] = 1_000_000
+    assert '(25%)' in _named(_cells(_spec(Config(), 200, info)))['context']
 
 
 @pytest.mark.parametrize('name', sorted(themes.THEMES))

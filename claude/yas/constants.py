@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.14.0'
+VERSION    = '0.15.0'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -120,11 +120,6 @@ def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
 
 
-# Default auto-compact window (tokens) per model context-window size. The host
-# payload does not carry it. Sizes absent here default to the full window.
-AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
-    1_000_000: 400_000,
-}
 AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 
 
@@ -163,7 +158,6 @@ GLYPH_CTX_MARKER = '\u258f'
 # track, a marker in the theme's unfilled-marker colour (on the fill: black or white).
 GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
-DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
 TRANSCRIPT_CACHE_VERSION   = 4
 # Schema version of the per-subagent parse fold state; bump on any state shape change.
 PARSE_FOLD_VERSION         = 5
@@ -311,7 +305,6 @@ CACHE_TTL_1H_SECONDS = 3600
 class BarChars:
     FILLED = '█'
     HEAVY  = '▆'
-    MID    = ''
     EMPTY  = '░'
 
 
@@ -547,7 +540,6 @@ ASCII_GLYPHS: dict[str, str] = {
     ICON_LIMIT_5H:      'T',
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
-    BarChars.MID:       '>',
     GLYPH_CTX_MARKER:   '|',
     # Context-bar leading edge; 1/8 (the marker) and 4/8 (PILL_RIGHT) map to '|'.
     '\u258e':            ':',
@@ -636,8 +628,7 @@ ASCII_TRANSLATE = {ord(g): a for g, a in ASCII_GLYPHS.items()} | _RAMP_FALLBACK
 # Unicode (no-Nerd-Font) fallbacks. `unicode` glyph_mode replaces ONLY the Nerd
 # Font Private Use Area icon glyphs with non-PUA, width-1 BMP equivalents, while
 # leaving box-drawing, block/sparkline, arrow, and punctuation glyphs (which are
-# standard Unicode) intact. Keys are the 21 PUA ICON_*/GLYPH_* constants plus
-# BarChars.MID; every value is a single non-PUA char (escaped so the bytes
+# standard Unicode) intact. Keys are the PUA ICON_*/GLYPH_* constants; every value is a single non-PUA char (escaped so the bytes
 # survive diff/chat round-trips). Geometric-Shapes/Arrows are preferred over
 # emoji-presentation symbols, which many terminals render double-width.
 UNICODE_PUA: dict[str, str] = {
@@ -672,7 +663,6 @@ UNICODE_PUA: dict[str, str] = {
     ICON_LIMIT_5H:      '◴',  # 5h rate-limit timer
     ICON_LIMIT_7D:      '◵',  # 7d rate-limit window
     GLYPH_MODEL_LIGHT:  '⊡',  # single model-pill
-    BarChars.MID:       '▪',  # progress sep
 }
 
 # Pre-built {codepoint: char} map for str.translate (used by `unicode` glyph_mode).

@@ -47,17 +47,6 @@ def test_context_line_amount_ends_one_blank_before_the_right_end() -> None:
     assert plain.endswith(' 194.0K (97%) ')
 
 
-def test_context_line_compact_respects_available() -> None:
-    r = Renderer()
-    ctx = ContextWindow(
-        total_input_tokens=10_000,
-        total_output_tokens=5_000,
-    )
-    available = 30
-    out = r.context_line_compact(ctx, available)
-    assert _visible_width(out) <= available
-
-
 # ---------------------------------------------------------------------------
 # _ctx_fill_ratio unit tests (tasks 4.1–4.5)
 # ---------------------------------------------------------------------------
@@ -327,30 +316,6 @@ def test_context_line_badge_colour_is_clr_warn() -> None:
     assert idx_warn < idx_badge, 'CLR_WARN must appear before !200K'
 
 
-def test_context_line_compact_badge_present_when_exceeds_200k() -> None:
-    # Compact variant: exceeds_200k=True → '!200K' appears
-    r = Renderer()
-    ctx = ContextWindow(
-        total_input_tokens=250_000,
-        total_output_tokens=0,
-        context_window_size=1_000_000,
-    )
-    out = r.context_line_compact(ctx, available=40, exceeds_200k=True)
-    assert '!200K' in _strip(out)
-
-
-def test_context_line_compact_badge_absent_by_default() -> None:
-    # Compact variant: default (no badge) → no '!200K'
-    r = Renderer()
-    ctx = ContextWindow(
-        total_input_tokens=250_000,
-        total_output_tokens=0,
-        context_window_size=1_000_000,
-    )
-    out = r.context_line_compact(ctx, available=40)
-    assert '!200K' not in _strip(out)
-
-
 # show_icons: default on preserves the hourglass glyph beside the token/pct
 # figures; off drops it while keeping every number and the bar unchanged.
 def test_context_line_show_icons_true_keeps_hourglass() -> None:
@@ -378,7 +343,7 @@ def test_context_line_show_icons_false_over_soft_limit_drops_hourglass() -> None
 
 
 def test_context_line_window_pct_uses_auto_compact_window() -> None:
-    # 1M model, "auto" window = 400k: 55,120 tokens is 14% (matches /context),
+    # 1M model, explicit 400k auto-compact window: 55,120 tokens is 14% (matches /context),
     # not 6% of the full 1M window.
     ctx = ContextWindow(
         total_input_tokens=55_120,

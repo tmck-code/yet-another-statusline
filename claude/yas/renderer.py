@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import time
 import zlib
 from collections.abc import Collection, Sequence
@@ -45,7 +44,6 @@ from yas.constants import (
     CLR_WHITE_BRT,
     CLR_YELLOW,
     CLR_YELLOW_BRT,
-    DEFAULT_CONTEXT_THRESHOLDS,
     DEFAULT_SOFT_LIMIT,
     GLYPH_CTX_EIGHTHS,
     GLYPH_CTX_MARKER,
@@ -125,7 +123,7 @@ from yas.render.gradient import (
     thinking_form_short,
     _scale,
 )
-from yas.context_state import context_state_index
+from yas.context_state import context_state_index, default_context_positions, place_bar_text
 from yas.info.git import GitInfo
 from yas.render.metrics import burndown_delta, fmt_lines_pair, subagent_dur_str, subagent_type_label
 from yas.render.pill import Pill
@@ -591,9 +589,6 @@ class Renderer:
 
     def grad_at(self, col: int, width: int, dim: float = 1.0, fill: float = 1.0) -> str:
         return self.gradient.grad_at(col, width, dim, fill)
-
-    def gradient_bar(self, filled: int, bar_w: int) -> str:
-        return self.gradient.gradient_bar(filled, bar_w)
 
     def vsep_block(self, col: int, width: int, fill: float = 1.0, *, leader: bool = False, lead: int = 2) -> str:
         color    = self.gradient.grad_at(col - 1, width, fill=fill)
@@ -1957,51 +1952,8 @@ class Renderer:
         else:
             return self.safe
 
-    _EMPTY_FADE_256 = re.compile(r'\x1b\[38;5;(\d+)m')
-    _EMPTY_FADE_RGB = re.compile(r'\x1b\[38;2;(\d+);(\d+);(\d+)m')
-
-    def _empty_fade_colors(self) -> list[str]:
-        # 3-step ramp going from a dim shade up to BAR_EMPTY, so the fill→empty
-        # seam blends instead of butting a coloured glyph against flat grey.
-        # "Dim" is nearer the terminal background, which is darker only on a dark
-        # theme: darkening a pale track walks away from the background instead
-        # and lands as a dark smudge against the fill. Which side the track is on
-        # is BG_LUM_THRESHOLD's question, the same one the pill foreground flip in
-        # render/gradient.py asks.
-        m = self._EMPTY_FADE_256.search(self.BAR_EMPTY)
-        if m:
-            n = int(m.group(1))
-            # A grey's level *is* its luma, so converting the xterm greyscale
-            # index (232..255 → level 8..238) puts this branch on that same scale.
-            if 8 + (n - 232) * 10 >= BG_LUM_THRESHOLD:
-                return [f'\033[38;5;{min(255, n + k)}m' for k in (6, 4, 2)]
-            return [f'\033[38;5;{max(232, n - k)}m' for k in (6, 4, 2)]
-        m = self._EMPTY_FADE_RGB.search(self.BAR_EMPTY)
-        if m:
-            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            lum = (r * 299 + g * 587 + b * 114) // 1000
-            a = 255 if lum >= BG_LUM_THRESHOLD else 0
-            return [
-                f'\033[38;2;{int(a + (r - a) * k)};{int(a + (g - a) * k)};'
-                f'{int(a + (b - a) * k)}m'
-                for k in (0.3, 0.5, 0.7)
-            ]
-        return [self.BAR_EMPTY] * 3
-
-    def _empty_section(self, empty: int, blend: bool = True) -> str:
-        if empty <= 0:
-            return ''
-        if not blend:
-            return f'{self.BAR_EMPTY}{BarChars.EMPTY * empty}'
-        fade  = self._empty_fade_colors()
-        n     = min(len(fade), empty)
-        parts = [f'{fade[i]}{BarChars.EMPTY}' for i in range(n)]
-        if empty > n:
-            parts.append(f'{self.BAR_EMPTY}{BarChars.EMPTY * (empty - n)}')
-        return ''.join(parts)
-
     def context_bar_colors(self, n: int) -> tuple[list[tuple[int, int, int]], tuple[int, int, int]]:
-        """Cell backgrounds of the wide context bar: `n` band colours and the track.
+        """Cell backgrounds of the context bar: `n` band colours and the track.
 
         Bands run along the theme's safe -> warn -> alert colours, adjusted in
         lightness by `band_rgbs`. The track is `BAR_EMPTY`, lifted a little on
@@ -2017,19 +1969,18 @@ class Renderer:
     def _context_cells(
         self,
         used:             int,
-        pct_soft:         float,
         bar_w:            int,
         scale:            int,
         soft_limit:       int,
         state_labels:     Sequence[str] | None,
-        state_thresholds: Sequence[int],
+        state_thresholds: Sequence[int] | None,
     ) -> str:
-        """The wide context bar: exactly `bar_w` cells with the text drawn on them.
+        """The context bar: exactly `bar_w` cells with the text drawn on them.
 
         The bar's length is `scale` tokens (0: unknown, so no fill, percentage,
-        markers or word). Markers sit at the threshold percentages of
-        `soft_limit`. The amount text is at the right end. No
-        marker or word is drawn in the amount or in the one blank beside it.
+        markers or word). Markers, band colours and the word use the same token
+        positions: `state_thresholds`, or `default_context_positions`. Markers win over text:
+        `place_bar_text` places the amount and the word clear of them.
 
         The fill is measured in eighths of a cell and the leading-edge cell is a
         partial block. A cell holding text or a marker cannot be partial: it is
@@ -2038,49 +1989,50 @@ class Renderer:
         """
         if bar_w <= 0:
             return ''
-        chars  = [' '] * bar_w
-        amount = fmt_tok(used)
-        fill   = 0  # eighths of a cell
+        chars   = [' '] * bar_w
+        amounts = [fmt_tok(used)]
+        fill    = 0  # eighths of a cell
         marks: list[int] = []
+        positions = tuple(state_thresholds or default_context_positions(soft_limit, scale))
         if scale > 0:
-            pct    = f'({used / scale * 100:.0f}%)'
-            amount = f'{amount} {pct}'
+            amounts.insert(0, f'{amounts[0]} ({used / scale * 100:.0f}%)')
             if used >= scale:
                 fill = bar_w * 8
             elif used > 0:
                 fill = max(1, min(used * bar_w * 8 // scale, bar_w * 8 - 1))
             if soft_limit > 0:
-                marks = [t * soft_limit * bar_w // (100 * scale) for t in state_thresholds]
-        # Markers and the word go in [0, hi); `start` is the amount's.
-        start  = max(0, bar_w - len(amount) - 1)
-        hi     = start - 1
-        marked = {at for at in marks if 0 <= at < hi}
+                marks = [p * bar_w // scale for p in positions]
+        marked = {at for at in marks if 0 <= at < bar_w}
         for at in marked:
             chars[at] = GLYPH_CTX_MARKER
 
-        text: set[int] = set()  # cells holding the word or the amount
+        word, preferred = '', 1
         if state_labels and scale > 0 and soft_limit > 0:
-            idx    = min(context_state_index(pct_soft, state_thresholds), len(state_labels) - 1)
-            word   = state_labels[idx]
-            word_w = _visible_width(word)
-            at     = max(marks[idx - 1] if idx else 0, 1)  # one blank before the word
-            at     = min(at, hi - word_w)
-            if at >= 1:
-                text.update(range(at, at + word_w))
-                for ch in word:
-                    ch_w = _visible_width(ch)
-                    if not ch_w:
-                        chars[at - 1] += ch
-                        continue
-                    chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
-                    at += ch_w
+            idx       = min(context_state_index(used, positions), len(state_labels) - 1)
+            word      = state_labels[idx]
+            preferred = max(marks[idx - 1] if idx else 0, 1)
+        word_w = _visible_width(word)
+        placed = place_bar_text(bar_w, marked, amounts, word_w, preferred)
 
-        span = range(start, min(start + len(amount), bar_w))
+        text: set[int] = set()  # cells holding the word or the amount
+        if placed.word_at is not None:
+            at = placed.word_at
+            text.update(range(at, at + word_w))
+            for ch in word:
+                ch_w = _visible_width(ch)
+                if not ch_w:
+                    chars[at - 1] += ch
+                    continue
+                chars[at:at + ch_w] = [ch, *[''] * (ch_w - 1)]
+                at += ch_w
+
+        start = placed.amount_at
+        span  = range(start, min(start + len(placed.amount), bar_w))
         text.update(span)
         for i in span:
-            chars[i] = amount[i - start]
+            chars[i] = placed.amount[i - start]
 
-        bands, track = self.context_bar_colors(len(state_thresholds) + 1)
+        bands, track = self.context_bar_colors(len(positions) + 1)
         parts: list[str] = []
         last = ''
         for i, ch in enumerate(chars):
@@ -2112,55 +2064,26 @@ class Renderer:
         soft_limit:       int = DEFAULT_SOFT_LIMIT,
         exceeds_200k:     bool = False,
         state_labels:     Sequence[str] | None = None,
-        state_thresholds: Sequence[int] = DEFAULT_CONTEXT_THRESHOLDS,
+        state_thresholds: Sequence[int] | None = None,
         show_icons:       bool = True,
     ) -> str:
-        """Wide context cell: `!200K` badge and icon, then a `bar_w`-cell bar.
+        """Context cell of every layout: `!200K` badge and icon, then a `bar_w`-cell bar.
 
         `scale` is the token count at the bar's right end (the auto-compact
         window). `state_labels` adds the current state's word; the threshold
-        markers are drawn either way.
+        markers are drawn either way. `state_thresholds` overrides the default
+        marker positions, in tokens.
         """
-        fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
-        used                 = _ctx_used_tokens(ctx)
+        fill_ratio, _ = _ctx_fill_ratio(ctx, soft_limit)
+        used          = _ctx_used_tokens(ctx)
 
         badge = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
         clr   = self.risk_zone_color(used)
         if fill_ratio >= 1.0:
             clr = BOLD + clr
         icon = f'{clr}{GLYPH_HOURGLASS}{self.R} ' if show_icons else ''
-        bar  = self._context_cells(used, pct_soft, bar_w, scale, soft_limit, state_labels, state_thresholds)
+        bar  = self._context_cells(used, bar_w, scale, soft_limit, state_labels, state_thresholds)
         return f'{badge}{icon}{bar}'
-
-    def context_line_compact(
-        self,
-        ctx: ContextWindow,
-        available: int,
-        soft_limit: int = DEFAULT_SOFT_LIMIT,
-        exceeds_200k: bool = False,
-    ) -> str:
-        fill_ratio, pct_soft = _ctx_fill_ratio(ctx, soft_limit)
-        total_tokens         = _ctx_used_tokens(ctx)
-
-        badge   = f'{CLR_WARN}!200K{self.R} ' if exceeds_200k else ''
-        badge_w = 6 if exceeds_200k else 0
-
-        if fill_ratio >= 1.0:
-            a      = BOLD + self.risk_zone_color(total_tokens)
-            prefix = f'{a}{pct_soft:.0f}%{self.R} '
-            bar_w  = max(0, max(4, available - _visible_width(prefix) - 3) - badge_w)
-            filled = int(min(fill_ratio, 1.0) * bar_w)
-            empty  = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-            bar    = f'{self.gradient_bar(filled, bar_w)}{self.R}{a}{BarChars.EMPTY * empty}{self.R}'
-            return f' {badge}{prefix}{bar}'
-
-        bar_clr = self.risk_zone_color(total_tokens)
-        prefix  = f'{bar_clr}{BOLD}{pct_soft:.0f}%{self.R} '
-        bar_w   = max(0, max(4, available - _visible_width(prefix) - 3) - badge_w)
-        filled  = int(fill_ratio * bar_w)
-        empty   = max(0, bar_w - filled - (1 if filled < bar_w else 0))
-        bar     = f'{self.gradient_bar(filled, bar_w)}{self.R}{self._empty_section(empty, blend=filled > 0)}{self.R}'
-        return f' {badge}{prefix}{bar}'
 
     SPEC_GRADIENTS: Sequence[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = [
         ((20, 60, 200),  (30, 200, 180),  (220, 255, 120)),     # Ocean    blue → teal → pale green
