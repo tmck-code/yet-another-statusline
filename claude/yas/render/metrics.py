@@ -167,6 +167,8 @@ def subagent_cluster_width(lines_w: int, *, tok_w: int = 5) -> int:
     """
     dot          = 2  # '· '
     sep          = 3  # ' · '
+    if not lines_w:  # no lines field: '· tok'
+        return dot + tok_w
     # <read> + ' / ' + <changed>, each side `lines_w` wide.
     lines_full_w = lines_w + 3 + lines_w
     return dot + tok_w + sep + lines_full_w

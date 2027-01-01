@@ -213,7 +213,10 @@ def fit_activity(activity: str, suffix: str, width: int) -> str:
     A non-empty `suffix` (the ` +N` count, already the tail of `activity`) is
     always kept: the command inside `Bash[...]` is cut, giving
     `Bash[cmd…] +N`. A width too small for that falls back to the plain cut.
+    No columns gives no text, not a one-column ellipsis.
     """
+    if width <= 0:
+        return ''
     if _visible_width(activity) <= width:
         return activity
     if suffix and activity.endswith(f']{suffix}'):
@@ -1386,6 +1389,8 @@ class Renderer:
         """
         read_lc, changed_lc = lines if lines is not None else (0, 0)
         if tree.single:
+            if tree.lines_w == 0:  # the layout has no room for the field
+                return ''
             # `lines_w` is the cohort's measured max (`layout.tree_lines_width`);
             # 5 is fmt_tok_fixed's guaranteed ceiling.
             lines_w = tree.lines_w if tree.lines_w is not None else 5

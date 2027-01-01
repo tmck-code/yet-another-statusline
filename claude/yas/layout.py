@@ -971,6 +971,18 @@ def agents_rows(
         desc_col, stats_col, activity_col = tree_columns(
             cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w, dur_w=dur_w,
         )
+        if desc_col + cluster_w > inner:
+            # The lines field does not fit after the front field: drop it (and
+            # its label) for the whole cohort, keeping the token count.
+            lines_w = 0
+            cluster_w = subagent_cluster_width(lines_w)
+            desc_col, stats_col, activity_col = tree_columns(
+                cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w, dur_w=dur_w,
+            )
+        # The cluster must end inside the row. A cohort with no room for the
+        # description gives up its ' · ' columns, down to one space after the
+        # front field.
+        stats_col = min(stats_col, max(desc_col, inner - cluster_w))
         # Where `subagent_row` ends the stats cluster, and so where the
         # resource block and the command column of a command line start.
         cmd_stats_w = min(inner, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
@@ -1022,10 +1034,11 @@ def agents_rows(
         lo, hi = tok_start - 1, tok_start
         tok_at = clear_label_start(tok_start - 1, len('tokens'), lo, hi, ups)
         labels.append(('tokens', tok_start - 1 if tok_at is None else tok_at))
-        loc_at = clear_label_start(
-            lines_start, len('loc'), lines_start, lines_start + 2 * lines_w, ups,
-        )
-        labels.append(('loc', lines_start if loc_at is None else loc_at))
+        if lines_w:
+            loc_at = clear_label_start(
+                lines_start, len('loc'), lines_start, lines_start + 2 * lines_w, ups,
+            )
+            labels.append(('loc', lines_start if loc_at is None else loc_at))
     if plan is not None and labelled:
         if twoline:
             stats_w = max(0, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
