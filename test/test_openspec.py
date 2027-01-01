@@ -178,3 +178,19 @@ def test_from_cwd_max_depth_0_disables_downward_scan(tmp_path: Path) -> None:
 
     result = openspec_mod.OpenSpec.from_cwd(str(tmp_path), max_depth=0)
     assert result.changes == []
+
+
+def test_scan_downward_skips_entry_whose_stat_fails(tmp_path: Path) -> None:
+    """An entry that cannot be stat'ed is skipped instead of crashing the scan."""
+    changes_dir = tmp_path / 'repo-a' / 'openspec' / 'changes' / 'add-x'
+    changes_dir.mkdir(parents=True)
+    (changes_dir / 'tasks.md').write_text('- [ ] one\n')
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    (locked / 'child').mkdir()
+    locked.chmod(0o400)
+    try:
+        result = openspec_mod.OpenSpec.from_cwd(str(tmp_path))
+    finally:
+        locked.chmod(0o700)
+    assert [name for name, _, _ in result.changes] == ['add-x']
