@@ -17,6 +17,7 @@ from yas.info.main_activity import MainActivity
 from yas.constants import GLYPH_THINKING, GLYPH_TOOL, GLYPH_WAITING, GLYPH_REPLYING
 from yas.info.shell_commands import MAIN_AGENT_ID, AgentUsage
 from yas.info.toolcounts import ToolCounts
+from yas.render.text import _visible_width
 from yas.tokens import TickRecord, TokenLog
 
 _r = renderer_mod.Renderer()
@@ -424,3 +425,24 @@ def test_tree_max_height_counts_the_main_row(
     lines = render(subs, height)
     assert sum('Explore' in line for line in lines) == shown
     assert len(lines) == len(render([], height)) + shown
+
+
+@pytest.mark.parametrize('labels', [False, True])
+@pytest.mark.parametrize('main_lines', [(0, 0), (123_456, 98_765)])
+@pytest.mark.parametrize('width', range(40, 48))
+def test_narrow_main_row_fits_the_box(
+    monkeypatch: pytest.MonkeyPatch, width: int, main_lines: tuple[int, int], labels: bool,
+) -> None:
+    now = time.time()
+    _inject(monkeypatch, [])
+    view = SessionView(_session(), Config(labels=labels))
+    view.__dict__['main_activity'] = MainActivity(
+        first_ts=now - 3000, kind='thinking', since=now - 30, activity=('thinking', '', {}),
+    )
+    view.__dict__['agent_usage'] = {}
+    view.__dict__['tool_counts'] = ToolCounts(main_lines=main_lines)
+    spec = layout.build_narrow(view, width, _r)
+    rendered = layout.render_layout(spec, _r, '', 'v0.0.0')
+    assert {_visible_width(line) for line in rendered} == {width}
+    main = next(row.content for row in spec.rows if row.kind == 'content' and 'main' in row.content)
+    assert _visible_width(main) <= width - 4
