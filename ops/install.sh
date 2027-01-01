@@ -18,7 +18,13 @@
 # Override with --wire-only / --full / --uninstall.
 #
 # Usage:
-#   bash ops/install.sh [--wire-only|--full|--uninstall] [--dry-run] [--main]
+#   bash ops/install.sh [--wire-only|--full|--uninstall] [--dry-run] [--main|--dev]
+#
+# Release ref:
+#   Installs the marketplace pinned to `main` by default. Pass `--dev` (or set
+#   YAS_REF=dev) to install the integration branch instead:
+#     curl -fsSL .../dev/ops/install.sh | bash -s -- --dev
+#   YAS_REF accepts any branch or tag name.
 
 # NOTE: -e is intentionally omitted. Several probe commands below are expected
 # to return non-zero (e.g. `command -v`, json_py key-presence checks); using -e
@@ -32,6 +38,8 @@ UNINSTALL_FLAG=0
 RECONFIGURE_FLAG=0
 DRY_RUN=0
 
+REF="${YAS_REF:-main}"
+
 for arg in "$@"; do
     case "$arg" in
         --wire-only)   WIRE_ONLY_FLAG=1   ;;
@@ -39,13 +47,22 @@ for arg in "$@"; do
         --uninstall)   UNINSTALL_FLAG=1   ;;
         --reconfigure) RECONFIGURE_FLAG=1 ;;
         --dry-run)     DRY_RUN=1          ;;
-        --main)        ;;  # reserved — accept silently, no behaviour change
+        --main)        REF="main"         ;;
+        --dev)         REF="dev"          ;;
         *)
             printf "! unknown argument: %s\n" "$arg"
             exit 1
             ;;
     esac
 done
+
+# Keep the ref usable as a single marketplace argument (no whitespace/# tricks).
+case "$REF" in
+    ''|*[!A-Za-z0-9._/-]*)
+        printf "! invalid release ref: %s\n" "$REF"
+        exit 1
+        ;;
+esac
 
 # Determine mode
 if   [ "$UNINSTALL_FLAG"   = "1" ]; then MODE="uninstall"
@@ -58,19 +75,30 @@ fi
 
 CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
-# Marketplace identity. The source pins `#main`: without a ref, `marketplace add`
-# clones the GitHub default branch, which may be a docs branch.
+# Marketplace identity. The source always pins an explicit ref: without one,
+# `marketplace add` clones the GitHub default branch, which may be a docs branch.
 MARKETPLACE_NAME="yet-another-statusline"
-MARKETPLACE_SOURCE="tmck-code/yet-another-statusline#main"
+MARKETPLACE_SOURCE="tmck-code/yet-another-statusline#${REF}"
 
 # Interactivity / TTY gating --------------------
-# Interactive is the default. We force non-interactive when YAS_NO_TTY=1 OR no
-# readable /dev/tty exists (CI safety — the installer must never block on input).
+# Interactive is the default. We force non-interactive when YAS_NO_TTY=1 OR
+# /dev/tty cannot be opened (CI safety — the installer must never block on input).
 # --dry-run is a non-mutating preview and likewise issues no prompts, so it never
 # blocks even on a real terminal. is_interactive() is safe under `set -u`: every
 # env read uses the :- default.
+#
+# INTERACTIVE is the single decision: every prompt, menu and wizard is behind it.
+# The probe OPENS /dev/tty because `[ -r /dev/tty ]` only checks permission bits,
+# which pass for a process that has no controlling terminal. The subshell keeps a
+# failed redirection silent and non-fatal.
 is_interactive() {
-    [ "$DRY_RUN" != "1" ] && [ "${YAS_NO_TTY:-}" != "1" ] && [ -r /dev/tty ]
+    [ "${YAS_NO_TTY:-}" != "1" ] || return 1
+    if ! ( exec 3<>/dev/tty ) 2>/dev/null; then
+        # --reconfigure reports its own error instead of using defaults.
+        [ "$MODE" = "reconfigure" ] || printf 'No terminal found — using defaults.\n' >&2
+        return 1
+    fi
+    [ "$DRY_RUN" != "1" ]
 }
 
 if is_interactive; then INTERACTIVE=1; else INTERACTIVE=0; fi
@@ -812,11 +840,12 @@ ensure_marketplace() {
     present=$(json_py has-key "$CLAUDE_CONFIG_DIR/plugins/known_marketplaces.json" "$MARKETPLACE_NAME" 2>/dev/null) || present="false"
 
     # `marketplace add` without a ref clones the GitHub default branch, and
-    # `marketplace update` refreshes whatever ref is recorded. Pin main so an
-    # entry recorded on another ref (or none) is replaced, not updated in place.
+    # `marketplace update` refreshes whatever ref is recorded. Pin the requested
+    # ref so an entry recorded on another ref (or none) is replaced, not updated
+    # in place — switching main <-> dev must actually move the clone.
     if [ "$present" = "true" ]; then
         ref=$(json_py get-key "$CLAUDE_CONFIG_DIR/plugins/known_marketplaces.json" "$MARKETPLACE_NAME.source.ref" 2>/dev/null) || ref=""
-        if [ "$ref" = "main" ]; then
+        if [ "$ref" = "$REF" ]; then
             if [ "$DRY_RUN" = "1" ]; then
                 step "  Would update marketplace: $MARKETPLACE_NAME"
             else
@@ -826,9 +855,9 @@ ensure_marketplace() {
             return 0
         fi
         if [ "$DRY_RUN" = "1" ]; then
-            step "  Would replace marketplace on ref '${ref:-none}' with main"
+            step "  Would replace marketplace on ref '${ref:-none}' with $REF"
         else
-            step "  Replacing marketplace on ref '${ref:-none}' with main…"
+            step "  Replacing marketplace on ref '${ref:-none}' with $REF…"
             if ! run_claude_green claude plugin marketplace remove "$MARKETPLACE_NAME"; then
                 fail "! marketplace remove failed — marketplace left unchanged"
                 return 1
@@ -940,6 +969,311 @@ tomllib.load(open(sys.argv[1], "rb"))
 
     mv "$tmp" "$toml_path"
     printf '%b  Folded legacy theme "%s" into %s%b\n' "$C_GREEN" "$theme" "$toml_path" "$C_RESET"
+}
+
+# migrate_removed_keys --------------------------
+# Comment out config keys removed or reshaped in this release so an existing
+# yas.toml keeps parsing and the user sees why. Idempotent: commented lines no
+# longer match, so a second run rewrites nothing. Never deletes text.
+#   - [shell_commands] and [shell_commands.*] tables, plus dotted shell_commands.x keys
+#   - [agents] finished_linger_seconds (renamed finished_display_seconds)
+#   - old-format [agents] resource_usage (bool, or table/inline with enabled / bool values)
+migrate_removed_keys() {
+    local toml_path="$CLAUDE_CONFIG_DIR/yas.toml"
+    [ -f "$toml_path" ] || return 0
+
+    local tmp
+    tmp=$(mktemp "${toml_path}.XXXXXXXXXX") || { fail '! could not create temp file — yas.toml unchanged'; return 0; }
+
+    awk '
+        function note(why) { print "# yas: " why " — see yas.example.toml" }
+        function cmt(l) { return "# " l }
+        function is_old_ru(v) {
+            return v ~ /^[ \t]*(true|false)[ \t]*(#.*)?$/ || (v ~ /^[ \t]*\{/ && (v ~ /(^|[{,[:space:]])enabled[ \t]*=/ || v ~ /=[ \t]*(true|false)/))
+        }
+        function flush(   i, old) {
+            if (nbuf == 0) return
+            old = 0
+            for (i = 2; i <= nbuf; i++)
+                if (buf[i] ~ /^[ \t]*(enabled|cpu|memory|elapsed)[ \t]*=[ \t]*(true|false)[ \t]*(#.*)?$/) old = 1
+            if (old) {
+                note("resource_usage now takes cpu/memory/elapsed strings")
+                for (i = 1; i <= nbuf; i++) print (buf[i] ~ /^[ \t]*$/ ? buf[i] : cmt(buf[i]))
+            } else for (i = 1; i <= nbuf; i++) print buf[i]
+            nbuf = 0
+        }
+        {
+            line = $0
+            if (line ~ /^[ \t]*\[\[?[A-Za-z0-9_. "\x27-]+\]\]?[ \t]*(#.*)?$/) {
+                flush()
+                h = line
+                sub(/^[ \t]*\[+[ \t]*/, "", h); sub(/[ \t]*\]+[ \t]*(#.*)?$/, "", h)
+                gsub(/[ \t]/, "", h)
+                section = h
+                inshell = (h == "shell_commands" || h ~ /^shell_commands\./)
+                if (inshell) { note("[shell_commands] was removed"); print cmt(line); prevc = 1; prevwhy = "shell"; next }
+                if (h == "agents.resource_usage") { nbuf = 1; buf[1] = line; prevc = 0; prevwhy = ""; next }
+                print line; prevc = 0; prevwhy = ""; next
+            }
+            if (nbuf > 0) { buf[++nbuf] = line; next }
+            if (inshell) {
+                if (line ~ /^[ \t]*(#.*)?$/) print line; else print cmt(line)
+                next
+            }
+            if (section == "" && line ~ /^[ \t]*shell_commands[ \t]*(\.|=)/) {
+                if (prevwhy != "shell") note("[shell_commands] was removed")
+                print cmt(line); prevc = 1; prevwhy = "shell"; next
+            }
+            if (section == "agents" && line ~ /^[ \t]*finished_linger_seconds[ \t]*=/) {
+                if (prevwhy != "linger") note("finished_linger_seconds renamed to finished_display_seconds")
+                print cmt(line); prevc = 1; prevwhy = "linger"; next
+            }
+            if (section == "agents" && line ~ /^[ \t]*resource_usage[ \t]*=/) {
+                v = line; sub(/^[ \t]*resource_usage[ \t]*=/, "", v)
+                if (is_old_ru(v)) {
+                    if (prevwhy != "ru") note("resource_usage now takes cpu/memory/elapsed strings")
+                    print cmt(line); prevc = 1; prevwhy = "ru"; next
+                }
+            }
+            print line; prevc = 0; prevwhy = ""
+        }
+        END { flush() }
+    ' "$toml_path" > "$tmp" || { rm -f "$tmp"; fail '! could not migrate removed keys — yas.toml unchanged'; return 0; }
+
+    if cmp -s "$tmp" "$toml_path"; then
+        rm -f "$tmp"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        rm -f "$tmp"
+        printf '%b  Would comment out removed config keys in %s%b\n' "$C_DIM" "$toml_path" "$C_RESET"
+        return 0
+    fi
+
+    if [ -n "${PYTHON_BIN:-}" ]; then
+        if ! "$PYTHON_BIN" -c '
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+import sys
+tomllib.load(open(sys.argv[1], "rb"))
+' "$tmp" 2>/dev/null; then
+            rm -f "$tmp"
+            fail '! migrating removed keys produced invalid yas.toml — leaving existing file untouched'
+            return 0
+        fi
+    fi
+
+    mv "$tmp" "$toml_path"
+    printf '%b  Commented out removed config keys in %s (see yas.example.toml)%b\n' "$C_GREEN" "$toml_path" "$C_RESET"
+}
+
+# migrate_full_width ----------------------------
+# [layout].full_width now defaults to true, and max_width only applies when it is
+# false. A yas.toml that sets max_width but not full_width gets full_width = false
+# added after the max_width line, so it renders as before.
+
+# _full_width_py PYTHON TOML DRY_RUN — print what happened: "added", "would-add",
+# "manual" (needs the key but it cannot be inserted), "no-tomllib" or nothing.
+_full_width_py() {
+    "$1" - "$2" "$3" <<'PY'
+import copy, os, re, shutil, sys, tempfile
+
+path, dry_run = os.path.realpath(sys.argv[1]), sys.argv[2] == "1"
+with open(path, "rb") as f:
+    raw = f.read()
+
+try:
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+except ImportError:
+    if b"max_width" in raw:
+        print("no-tomllib")
+    sys.exit(0)
+
+def parse(data):
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+old = parse(raw)
+layout = old.get("layout") if old else None
+if not isinstance(layout, dict) or "max_width" not in layout or "full_width" in layout:
+    sys.exit(0)
+
+expected = copy.deepcopy(old)
+expected["layout"]["full_width"] = False
+
+key = re.compile(rb"""^([ \t]*)((?:(?:layout|"layout"|'layout')[ \t]*\.[ \t]*)?)(?:max_width|"max_width"|'max_width')[ \t]*=""")
+lines = raw.splitlines(keepends=True)
+for i, line in enumerate(lines):
+    match = key.match(line)
+    if not match:
+        continue
+    indent, prefix = match.groups()
+    added = indent + (b"layout." if prefix else b"") + b"full_width = false  # added by the yas installer: full_width now defaults to true, which ignores max_width"
+    body = line.rstrip(b"\r\n")
+    eol = line[len(body):]
+    newline = eol or (b"\r\n" if b"\r\n" in raw else b"\n")
+    new = b"".join(lines[:i] + [body, newline, added, eol] + lines[i + 1:])
+    # only the intended key may differ, so a match in another table or inside a
+    # multi-line string is rejected here
+    if parse(new) != expected:
+        continue
+    if not dry_run:
+        fd, tmp = tempfile.mkstemp(prefix="yas.toml.", dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    print("would-add" if dry_run else "added")
+    sys.exit(0)
+
+print("manual")
+PY
+}
+
+migrate_full_width() {
+    local toml_path="$CLAUDE_CONFIG_DIR/yas.toml"
+    local settings="$CLAUDE_CONFIG_DIR/settings.json"
+
+    # In --dry-run PYTHON_BIN is a placeholder path that does not exist.
+    local py="${PYTHON_BIN:-}"
+    [ -x "$py" ] || py=$(find_python) || return 0
+
+    # The env block overrides yas.toml and is the user's to edit: warn only.
+    if [ -n "$(PYTHON_BIN="$py" json_py get-key "$settings" env.YAS_MAX_WIDTH 2>/dev/null)" ] \
+        && [ -z "$(PYTHON_BIN="$py" json_py get-key "$settings" env.YAS_FULL_WIDTH 2>/dev/null)" ]; then
+        fail '! YAS_MAX_WIDTH in settings.json env is ignored unless YAS_FULL_WIDTH=0 (or [layout] full_width = false) is set'
+    fi
+
+    [ -f "$toml_path" ] || return 0
+
+    local result
+    result=$(_full_width_py "$py" "$toml_path" "$DRY_RUN") || { fail '! could not migrate max_width — yas.toml unchanged'; return 0; }
+
+    case "$result" in
+        added)     printf '%b  Added full_width = false to %s so max_width still applies%b\n' "$C_GREEN" "$toml_path" "$C_RESET" ;;
+        would-add) printf '%b  Would add full_width = false to %s so max_width still applies%b\n' "$C_DIM" "$toml_path" "$C_RESET" ;;
+        manual|no-tomllib)
+            fail "! add full_width = false under [layout] in $toml_path by hand, or max_width is ignored" ;;
+    esac
+}
+
+# migrate_context_thresholds --------------------
+# [context].thresholds is now a list of absolute token counts, and a percent list
+# (all values 99 or less) is ignored. An old percent list is rewritten in place as
+# percentages of the file's global [tokens].soft_limit.
+
+# _context_thresholds_py PYTHON TOML DRY_RUN — print what happened: "converted",
+# "would-convert", "manual" (a percent list that cannot be rewritten safely),
+# "no-tomllib" or nothing.
+_context_thresholds_py() {
+    "$1" - "$2" "$3" <<'PY'
+import copy, os, re, shutil, sys, tempfile
+
+path, dry_run = os.path.realpath(sys.argv[1]), sys.argv[2] == "1"
+with open(path, "rb") as f:
+    raw = f.read()
+
+try:
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+except ImportError:
+    if re.search(rb"(?m)^[^#\r\n]*thresholds[ \t]*=", raw):
+        print("no-tomllib")
+    sys.exit(0)
+
+def parse(data):
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+def ascending(values):
+    return all(a < b for a, b in zip(values, values[1:]))
+
+old = parse(raw)
+context = old.get("context") if old else None
+percents = context.get("thresholds") if isinstance(context, dict) else None
+if not (isinstance(percents, list) and len(percents) == 4
+        and all(type(p) is int and 1 <= p <= 99 for p in percents) and ascending(percents)):
+    sys.exit(0)
+
+tokens = old.get("tokens")
+soft_limit = tokens.get("soft_limit") if isinstance(tokens, dict) else None
+if type(soft_limit) is not int or soft_limit <= 0:
+    soft_limit = 150000
+counts = [p * soft_limit // 100 for p in percents]
+# the result must itself be a valid absolute list
+if not (counts[0] > 0 and counts[-1] > 99 and ascending(counts)):
+    sys.exit(0)
+
+expected = copy.deepcopy(old)
+expected["context"]["thresholds"] = counts
+
+key = re.compile(rb"""^([ \t]*)(?:(?:context|"context"|'context')[ \t]*\.[ \t]*)?(?:thresholds|"thresholds"|'thresholds')[ \t]*=[ \t]*\[""")
+comment_or_int = re.compile(rb"#[^\n]*|\+?[0-9][0-9_]*")
+lines = raw.splitlines(keepends=True)
+newline = b"\r\n" if b"\r\n" in raw else b"\n"
+for i, line in enumerate(lines):
+    match = key.match(line)
+    if not match:
+        continue
+    head, rest = b"".join(lines[:i]), b"".join(lines[i:])
+    # the array ends at the first "]" that is not inside a comment
+    end = next((m for m in re.compile(rb"#[^\n]*|\]").finditer(rest, match.end()) if m.group() == b"]"), None)
+    if end is None:
+        continue
+    # only the numbers change, so line breaks and comments inside the array stay
+    values = iter(counts)
+    array = comment_or_int.sub(
+        lambda m: m.group() if m.group().startswith(b"#") else b"%d" % next(values, 0),
+        rest[match.end():end.start()],
+    )
+    note = match.group(1) + b"# converted by the yas installer: thresholds are now token counts, not percentages of soft_limit" + newline
+    new = head + note + rest[:match.end()] + array + rest[end.start():]
+    # only the intended key may differ, so a match in another table or inside a
+    # multi-line string is rejected here
+    if parse(new) != expected:
+        continue
+    if not dry_run:
+        fd, tmp = tempfile.mkstemp(prefix="yas.toml.", dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    print("would-convert" if dry_run else "converted")
+    sys.exit(0)
+
+print("manual")
+PY
+}
+
+migrate_context_thresholds() {
+    local toml_path="$CLAUDE_CONFIG_DIR/yas.toml"
+    [ -f "$toml_path" ] || return 0
+
+    # In --dry-run PYTHON_BIN is a placeholder path that does not exist.
+    local py="${PYTHON_BIN:-}"
+    [ -x "$py" ] || py=$(find_python) || return 0
+
+    local result
+    result=$(_context_thresholds_py "$py" "$toml_path" "$DRY_RUN") || { fail '! could not migrate [context] thresholds — yas.toml unchanged'; return 0; }
+
+    case "$result" in
+        converted)     printf '%b  Converted [context] thresholds in %s from percentages to token counts%b\n' "$C_GREEN" "$toml_path" "$C_RESET" ;;
+        would-convert) printf '%b  Would convert [context] thresholds in %s from percentages to token counts%b\n' "$C_DIM" "$toml_path" "$C_RESET" ;;
+        manual|no-tomllib)
+            fail "! set [context] thresholds in $toml_path to token counts by hand, or remove it; percentages are ignored" ;;
+    esac
 }
 
 # migrate_layout --------------------------------
@@ -1059,6 +1393,9 @@ do_wire() {
     # the legacy statusline-theme file that migrate() then retires. Both need
     # PYTHON_BIN (toml parse check / the migrator itself), so they sit here.
     fold_legacy_theme
+    migrate_removed_keys
+    migrate_full_width
+    migrate_context_thresholds
     migrate_layout
 
     # Interactive config wizard: runs AFTER provisioning (previews need the

@@ -95,8 +95,8 @@ def test_justify_slack_zero_matches_unjustified(
     """When fit_path fills the entire target width (slack=0), justify=True output
     is byte-for-byte identical to justify=False for the path/model row.
 
-    The tokens │ cost │ rate row carries its *own* justify slack pool (the row's
-    internal breathing room — see test_tokens_cost), independent of the path
+    Row 2 carries its *own* justify slack pool (the tokens cell's
+    internal breathing room — see test_context_row), independent of the path
     row's slack, so it is excluded from this path-row equivalence check."""
     _silence_dynamic(monkeypatch)
     # The top-row shed loop (build_wide) now tries the dir-full path forms
@@ -116,14 +116,12 @@ def test_justify_slack_zero_matches_unjustified(
     view_on  = SessionView(session, Config(justify=True))
     view_off = SessionView(session, Config(justify=False))
 
-    # The tokens │ cost │ rate row is the final block (its content row plus the
-    # separator above and bottom border below). Its dividers — and therefore the
-    # ┬/┴ elbows on those two border rows — shift with its own justify slack, so
-    # exclude the trailing block and compare the path/model and context rows,
-    # which is where the path-row slack=0 equivalence actually holds.
-    lines_on  = _rendered_lines(view_on,  160)[:-3]
-    lines_off = _rendered_lines(view_off, 160)[:-3]
-    assert lines_on == lines_off
+    # Row 2 and below carry their own justify slack pools, so compare only the
+    # top border, path/model row and the separator under it (whose ┬ positions
+    # follow row 2's justified tokens cell, so they are masked).
+    lines_on  = _rendered_lines(view_on,  160)[:3]
+    lines_off = _rendered_lines(view_off, 160)[:3]
+    assert [ln.replace('┬', '┄') for ln in lines_on] == [ln.replace('┬', '┄') for ln in lines_off]
 
 
 # 4.4 – N=3 distribution (no elapsed, no cache)

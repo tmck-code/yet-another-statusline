@@ -14,7 +14,7 @@ combined with the single-width fold:
     codepoints >= 128; unicode has zero PUA but keeps box/block/arrow glyphs;
     nerdfont is identity,
   * apply_glyphs combinations: any mode optionally paired with single_width,
-    which folds injected wide dynamic content while leaving the mode's own
+    which replaces injected emoji while leaving the mode's own
     width-1 output untouched.
 """
 
@@ -130,12 +130,12 @@ def test_to_ascii_is_noop_on_plain_text() -> None:
 
 
 def test_apply_glyph_mode_nerdfont_is_identity() -> None:
-    s = f'\033[31m{GLYPH_MODEL} {c.BarChars.MID} text {GLYPH_THINKING}\033[0m'
+    s = f'\033[31m{GLYPH_MODEL} {c.GLYPH_PIE} text {GLYPH_THINKING}\033[0m'
     assert apply_glyph_mode(s, 'nerdfont') == s
 
 
 def test_apply_glyph_mode_unicode_removes_pua() -> None:
-    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.BarChars.MID}'
+    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.GLYPH_PIE}'
     out = apply_glyph_mode(s, 'unicode')
     assert not _pua(out)
     assert c.UNICODE_PUA[GLYPH_MODEL] in out
@@ -155,7 +155,7 @@ def test_to_singlewidth_folds_wide_keeps_narrow() -> None:
     s = 'x\U0001F525yz'  # narrow + fire emoji (wide) + narrow + a PUA icon (width-1)
     out = to_singlewidth(s)
     assert not any(_is_wide(ch) for ch in out)
-    assert _visible_width(out) == _visible_width(s) - 1  # the one wide char folds 2 -> 1
+    assert _visible_width(out) == _visible_width(s)  # emoji -> 2-column placeholder
     assert '' in out  # width-1 PUA glyph left untouched
 
 
@@ -169,7 +169,7 @@ def test_apply_glyph_mode_no_longer_folds_singlewidth() -> None:
 # --- 2b. apply_glyphs combinations (mode + orthogonal single_width fold) -------
 
 def test_apply_glyphs_mode_only_matches_apply_glyph_mode() -> None:
-    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.BarChars.MID}'
+    s = f'{GLYPH_MODEL} {GLYPH_THINKING} {c.GLYPH_PIE}'
     for mode in MODES:
         assert apply_glyphs(s, mode, False) == apply_glyph_mode(s, mode)
 
@@ -180,7 +180,7 @@ def test_apply_glyphs_nerdfont_single_width_folds_wide_only() -> None:
     out = apply_glyphs(s, 'nerdfont', True)
     assert not any(_is_wide(ch) for ch in out)
     assert GLYPH_MODEL in out                         # width-1 PUA glyph untouched
-    assert _visible_width(out) == _visible_width(s) - 1
+    assert _visible_width(out) == _visible_width(s)
 
 
 def test_apply_glyphs_unicode_single_width_converts_pua_and_folds() -> None:
@@ -189,16 +189,16 @@ def test_apply_glyphs_unicode_single_width_converts_pua_and_folds() -> None:
     assert not _pua(out)                              # PUA -> unicode
     assert c.UNICODE_PUA[GLYPH_MODEL] in out
     assert not any(_is_wide(ch) for ch in out)        # wide char folded
-    assert _visible_width(out) == _visible_width(s) - 1
+    assert _visible_width(out) == _visible_width(s)
 
 
 def test_apply_glyphs_ascii_single_width_folds_and_drops_pua() -> None:
     s = f'{GLYPH_MODEL} a\U0001F525b'
     out = apply_glyphs(s, 'ascii', True)
     assert not _pua(out)                              # PUA icon -> ascii fallback
-    assert not any(_is_wide(ch) for ch in out)        # wide emoji folded to width-1
+    assert not any(_is_wide(ch) for ch in out)        # wide emoji replaced
     # The wide emoji has no ascii equivalent and no NFKC narrow form, so the
-    # single_width fold emits the width-1 MIDDLE_DOT placeholder (non-ascii).
+    # single_width fold emits the MIDDLE_DOT placeholder (non-ascii).
     assert c.MIDDLE_DOT in out
 
 
@@ -280,15 +280,13 @@ def test_single_width_folds_injected_wide_dynamic_content() -> None:
     nerd = app.render(info, 160, glyph_mode='nerdfont', single_width=False)
     assert any(_is_wide(ch) for ch in nerd), 'fixture should render a wide char without folding'
     sw = app.render(info, 160, glyph_mode='nerdfont', single_width=True)
-    assert not any(_is_wide(ch) for ch in sw), 'single_width must fold every wide char'
+    assert not any(_is_wide(ch) for ch in sw), 'single_width must replace every emoji'
     # Only the time-invariant property is asserted on the live render: the injected
     # wide char survives without the fold and is gone with it. The exact byte
     # contract (fold == to_singlewidth of the mode pass) is proved deterministically
     # on apply_glyphs below -- a wide (>=140) render calls record_tick, whose
     # burndown clock / token-rate cell vary between two renders, so byte-equality
-    # across two separate renders is inherently flaky. Note the fold deliberately
-    # shrinks _visible_width by 1 per wide char (see the to_singlewidth unit tests),
-    # so width-equality is NOT expected here.
+    # across two separate renders is inherently flaky.
 
 
 @pytest.mark.parametrize('mode', MODES)
@@ -298,7 +296,7 @@ def test_single_width_combines_with_every_mode(mode: str) -> None:
     base = app.render(info, 160, glyph_mode=mode, single_width=False)
     folded = app.render(info, 160, glyph_mode=mode, single_width=True)
     assert any(_is_wide(ch) for ch in base), f'mode={mode} should keep the wide char unfolded'
-    assert not any(_is_wide(ch) for ch in folded), f'mode={mode}+single_width must fold wide chars'
+    assert not any(_is_wide(ch) for ch in folded), f'mode={mode}+single_width must replace emoji'
 
 
 @pytest.mark.parametrize('mode', MODES)

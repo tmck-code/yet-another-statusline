@@ -10,6 +10,7 @@ the previous render without rescanning the whole transcript."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -18,7 +19,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from yas.constants import _sanitize, last_prompt_path, projects_dir, subagent_is_terminal, subagent_status
+from yas.constants import PARSE_FOLD_VERSION, _sanitize, last_prompt_path, projects_dir, subagent_is_terminal, subagent_status
+from yas.info.bash_inflight import (
+    background_texts as bash_background_texts, fold_line as bash_fold_line, has_background as bash_has_background,
+    inflight as bash_inflight,
+)
 from yas.info.parsecache import fold_file
 
 if TYPE_CHECKING:
@@ -47,6 +52,15 @@ def read_last_prompt_ts(session_id: str) -> float | None:
         return None
 
 
+def _calls_structured_output(msg: dict[str, Any]) -> bool:
+    """True when an assistant message calls the terminal StructuredOutput tool."""
+    content = msg.get('content')
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') == 'StructuredOutput'
+        for b in content
+    )
+
+
 def _parse_iso_to_epoch(ts: str) -> float:
     try:
         if ts.endswith('Z'):
@@ -61,6 +75,12 @@ def _parse_iso_to_epoch(ts: str) -> float:
 # treated as still-running — never as done — per the bias rule: prose/absence
 # is never a completion signal, only this structured tag is.
 _TERMINAL_STATUSES = frozenset(('completed', 'killed', 'failed', 'stopped'))
+
+# Bash-family tool calls whose in-flight process can be shown as a live
+# command preview. Only a CURRENT call from this family may be replaced by an
+# owned live process; other tools (Read/Write/Edit/…) stay visible even while
+# the agent still owns a background Bash process.
+BASH_TOOL_NAMES = frozenset(('Bash', 'BashOutput', 'KillBash'))
 
 _TASK_NOTIF_RE      = re.compile(r'<task-notification>(.*?)</task-notification>', re.DOTALL)
 _TASK_ID_TAG_RE      = re.compile(r'<task-id>(.*?)</task-id>', re.DOTALL)
@@ -432,6 +452,12 @@ def _collect_task_notifications(
 
     result: dict[str, _NotifLookup] = {}
     for task_id, notes in by_task.items():
+        # A notification with no usable timestamp (e.g. a copy embedded in an
+        # api-request-blob record) is not a run boundary: it would count as an
+        # extra run and anchor prev_ts at 0.
+        notes = [n for n in notes if n.ts > 0]
+        if not notes:
+            continue
         by_ts   = _dedupe_notifications(notes)
         latest  = by_ts[-1]
         prev_ts = by_ts[-2].ts if len(by_ts) >= 2 else 0.0
@@ -441,8 +467,64 @@ def _collect_task_notifications(
     return result
 
 
-_ParseTuple = tuple[int, int, int, float, str, tuple[str, str, dict[str, object]], float, float]
-_EMPTY_PARSE: _ParseTuple = (0, 0, 0, 0.0, '', ('', '', {}), 0.0, 0.0)
+class Activity(NamedTuple):
+    'Last activity of a transcript.'
+    kind: str                  # 'tool_use' | 'text' | 'thinking' | 'waiting' | ''
+    name: str                  # tool name for 'tool_use', first line for 'text'
+    inp:  dict[str, object]    # tool input for 'tool_use'
+
+
+class ParseResult(NamedTuple):
+    'Metrics of one transcript (see parse_transcript).'
+    billed_in:        int
+    cache_read_in:    int
+    output:           int
+    first_ts:         float
+    model:            str
+    last_activity:    Activity
+    end_ts:           float
+    run_start_ts:     float
+    last_activity_ts: float
+
+
+_EMPTY_PARSE = ParseResult(0, 0, 0, 0.0, '', Activity('', '', {}), 0.0, 0.0, 0.0)
+
+
+# Text Claude Code writes, as a `user` record, when a run is stopped (user
+# interrupt, or `TaskStop` on a parent). No notification follows for a child.
+_INTERRUPT_MARKER = '[Request interrupted by user'
+
+
+def _is_interrupt_record(d: dict[str, Any]) -> bool:
+    """True when a parsed `user` record's own text block starts with the marker.
+
+    Tool results (and assistant text) can quote the marker, so only a
+    top-level text block of a user record counts.
+    """
+    msg     = d.get('message')
+    content = msg.get('content') if isinstance(msg, dict) else None
+    return d.get('type') == 'user' and isinstance(content, list) and any(
+        isinstance(item, dict) and item.get('type') == 'text'
+        and str(item.get('text', '')).startswith(_INTERRUPT_MARKER)
+        for item in content
+    )
+
+
+def _fold_interrupt(interrupted_ts: float, ln: str) -> float:
+    """The interrupt timestamp after one transcript line (0.0 = not interrupted).
+
+    Any later `user` or `assistant` record means the agent was resumed. Lines
+    are only JSON-parsed when they could set or clear the value.
+    """
+    if not interrupted_ts and _INTERRUPT_MARKER not in ln:
+        return interrupted_ts
+    try:
+        d = json.loads(ln)
+        if not isinstance(d, dict) or d.get('type') not in ('user', 'assistant'):
+            return interrupted_ts
+        return _parse_iso_to_epoch(d.get('timestamp', '')) if _is_interrupt_record(d) else 0.0
+    except (ValueError, TypeError, AttributeError):
+        return interrupted_ts
 
 
 def _parse_init(resume_after: float) -> dict[str, Any]:
@@ -452,7 +534,9 @@ def _parse_init(resume_after: float) -> dict[str, Any]:
     first-seen order (JSON objects keep it); a repeat write replaces the value
     in place, so the LAST-inserted id holds the run totals. ``cur`` is the
     message-scoped activity accumulator: ``tool`` is ``[name, input]`` or None,
-    ``text`` the first-line snippet of the last text block or None.
+    ``text`` the first-line snippet of the last text block or None, and ``ts``
+    the timestamp of the first line of the current message (the moment a
+    thinking block began).
     """
     return {
         'resume_after': resume_after,
@@ -461,7 +545,10 @@ def _parse_init(resume_after: float) -> dict[str, Any]:
         'run_start_ts': 0.0,
         'end_ts':       0.0,
         'model':        '',
-        'cur': {'mid': '', 'tool': None, 'text': None, 'has_content': False},
+        'bash':         {},
+        'bg_done_ts':   0.0,
+        'interrupted_ts': 0.0,
+        'cur': {'mid': '', 'tool': None, 'text': None, 'has_content': False, 'ts': 0.0},
     }
 
 
@@ -472,6 +559,8 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
     cur          = state['cur']
     for raw in lines:
         ln = raw.decode('utf-8', errors='ignore')
+        state['bg_done_ts'] = max(state.get('bg_done_ts', 0.0), bash_fold_line(state['bash'], ln))
+        state['interrupted_ts'] = _fold_interrupt(state['interrupted_ts'], ln)
         # Keep reading timestamped lines past the first one only while a
         # resume boundary was supplied and its run_start_ts is not yet found.
         need_run_start = resume_after > 0.0 and state['run_start_ts'] == 0.0
@@ -505,12 +594,14 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
             stop    = msg.get('stop_reason')
             ts_raw  = d.get('timestamp', '')
             line_ts = _parse_iso_to_epoch(ts_raw) if ts_raw else 0.0
-            if stop == 'end_turn' and line_ts:
+            # Workflow workers never emit end_turn: they finish by calling the
+            # StructuredOutput tool (stop_reason tool_use), which is terminal.
+            if (stop == 'end_turn' or _calls_structured_output(msg)) and line_ts:
                 state['end_ts'] = line_ts
-            elif stop != 'end_turn':
+            elif stop != 'end_turn' and not _calls_structured_output(msg):
                 state['end_ts'] = 0.0
         except (ValueError, TypeError, AttributeError):
-            pass
+            line_ts = 0.0
         if not mid:
             continue
         first_sight = mid not in usage_by_id
@@ -524,7 +615,11 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
         # Activity is message-scoped: accumulate across streamed writes of the
         # same id (tool_use > text > thinking), reset when the id changes.
         if mid != cur['mid']:
-            cur.update(mid=mid, tool=None, text=None, has_content=False)
+            cur.update(mid=mid, tool=None, text=None, has_content=False, ts=0.0)
+        if not cur.get('ts') and line_ts:
+            # First line of this message: for a thinking block this is when
+            # the model started thinking.
+            cur['ts'] = line_ts
         for item in (msg.get('content') or []):
             if not isinstance(item, dict):
                 continue
@@ -550,8 +645,8 @@ def _parse_fold(state: dict[str, Any], lines: list[bytes]) -> dict[str, Any]:
     return state
 
 
-def _parse_result(state: dict[str, Any], totals_only: bool) -> _ParseTuple:
-    """Derive the 8-tuple from a walk state."""
+def _parse_result(state: dict[str, Any], totals_only: bool) -> ParseResult:
+    """Derive the ParseResult from a walk state."""
     usage_by_id = state['usage']
     # Each usage block is the CUMULATIVE prompt for that turn, so the
     # last-inserted id already carries the totals; never sum across turns.
@@ -559,21 +654,46 @@ def _parse_result(state: dict[str, Any], totals_only: bool) -> _ParseTuple:
         next(reversed(usage_by_id.values())) if usage_by_id else (0, 0, 0)
     )
     model         = ''
-    last_activity: tuple[str, str, dict[str, object]] = ('', '', {})
+    last_activity = Activity('', '', {})
+    last_activity_ts = 0.0
     if not totals_only:
         model = state['model']
         cur   = state['cur']
+        last_activity_ts = float(cur.get('ts', 0.0) or 0.0)
         # Prefer the last tool_use (a trailing narration must not mask it),
         # then the last text block's first non-empty line, then thinking.
         if cur['tool'] is not None:
-            last_activity = ('tool_use', cur['tool'][0], cur['tool'][1])
+            last_activity = Activity('tool_use', cur['tool'][0], cur['tool'][1])
         elif cur['text'] is not None:
-            last_activity = ('text', cur['text'], {})
+            last_activity = Activity('text', cur['text'], {})
         elif cur['has_content']:
-            last_activity = ('thinking', '', {})
-    return (
+            last_activity = Activity('thinking', '', {})
+    return ParseResult(
         billed_in, cache_read_in, output, state['first_ts'], model,
-        last_activity, state['end_ts'], state['run_start_ts'],
+        last_activity, state['end_ts'], state['run_start_ts'], last_activity_ts,
+    )
+
+
+def parse_transcript_state(
+    jsonl: Path,
+    resume_after: float = 0.0,
+    *,
+    cache: TranscriptCache | None = None,
+    st: os.stat_result | None = None,
+) -> dict[str, Any] | None:
+    """The fold state behind parse_transcript, or None when the file cannot be stat'd.
+
+    Besides the metric walk it carries the in-flight Bash calls (`bash`), so one
+    read of the transcript serves both the metrics and the process attribution.
+    """
+    if cache is not None and st is None:
+        try:
+            st = jsonl.stat()
+        except OSError:
+            return None
+    return fold_file(
+        cache, str(jsonl), st, 'parse', repr(float(resume_after)),
+        lambda: _parse_init(resume_after), _parse_fold, PARSE_FOLD_VERSION,
     )
 
 
@@ -584,13 +704,11 @@ def parse_transcript(
     cache: TranscriptCache | None = None,
     st: os.stat_result | None = None,
     totals_only: bool = False,
-) -> _ParseTuple:
-    """Parse one agent-*.jsonl transcript into the subagent metric tuple.
+) -> ParseResult:
+    """Parse one agent-*.jsonl transcript into the subagent metrics.
 
     Module-level so the workflow cohort reader (info/workflows.py) can call the
-    identical token/activity/Done logic without duplicating it. Returns
-    ``(billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts,
-    run_start_ts)``.
+    identical token/activity/Done logic without duplicating it.
 
     ``resume_after``, when positive, is the caller's resume-boundary timestamp
     (typically the last-seen ``<task-notification>`` before the run being
@@ -602,18 +720,10 @@ def parse_transcript(
     the walk state is stored per (path, resume_after) and only newly appended
     complete lines are folded on the next call. The result always equals a
     full parse of the same file. ``totals_only`` shares the same state and
-    blanks ``model`` and ``last_activity`` in the returned tuple.
+    blanks ``model`` and ``last_activity`` in the result.
     """
-    if cache is not None and st is None:
-        try:
-            st = jsonl.stat()
-        except OSError:
-            return _EMPTY_PARSE
-    state = fold_file(
-        cache, str(jsonl), st, 'parse', repr(float(resume_after)),
-        lambda: _parse_init(resume_after), _parse_fold,
-    )
-    return _parse_result(state, totals_only)
+    state = parse_transcript_state(jsonl, resume_after, cache=cache, st=st)
+    return _EMPTY_PARSE if state is None else _parse_result(state, totals_only)
 
 
 def _build_tree_index(
@@ -642,6 +752,36 @@ def _build_tree_index(
         else:
             roots.append(sub)
     return children, roots
+
+
+def _agent_has_live_signal(sub: RunningSubagent) -> bool:
+    'True when the subagent has no terminal signal or still has an in-flight Bash call.'
+    return sub.end_ts == 0 or bool(sub.bash_inflight)
+
+
+def _agent_is_live(sub: RunningSubagent) -> bool:
+    'True while a subagent is still running, has no terminal signal, or has an in-flight Bash call.'
+    return subagent_status(sub) == 'running' or _agent_has_live_signal(sub)
+
+
+def _waiting_starts(subs: list[RunningSubagent]) -> dict[int, float]:
+    '''Latest start time of a live child, keyed by ``id(parent)``.
+
+    A parent whose transcript is silent because it is blocked on a child uses
+    this as the start of its waiting timer, so the timer tracks the age of the
+    worker it is waiting for rather than the parent's own last write.
+    '''
+    children, _roots = _build_tree_index(subs)
+    starts: dict[int, float] = {}
+    for parent_id, kids in children.items():
+        live_starts = [
+            kid.run_start_ts or kid.first_timestamp
+            for kid in kids
+            if _agent_is_live(kid)
+        ]
+        if live_starts:
+            starts[parent_id] = max(live_starts)
+    return starts
 
 
 def tree_order(subs: list[RunningSubagent]) -> list[tuple[RunningSubagent, int, bool]]:
@@ -852,12 +992,27 @@ def cap_tree_groups(subs: list[RunningSubagent], cap: int) -> list[RunningSubage
     return [sub for g in ordered for sub in g]
 
 
+def revive_background_owner(sub: RunningSubagent) -> None:
+    """Keep a finished agent that owns a live background process running.
+
+    `RunningSubagents._revive_waiting` does this from the transcript alone and
+    only within `ABANDONED_HORIZON_SECONDS`; a live process proves the shell
+    still runs, so the agent stays (as waiting) for as long as it does.
+    """
+    if sub.status == 'completed' and sub.bg_shell:
+        sub.status = 'running'
+        sub.end_ts = 0.0
+        sub.waiting = True
+
+
 class RunningSubagent:
     __slots__ = (
         'agent_type', 'description', 'billed_in', 'output', 'first_timestamp',
-        'model', 'cache_read_in', 'total_input', 'last_activity', 'end_ts',
+        'model', 'cache_read_in', 'total_input', '_last_activity', 'end_ts',
         'mtime', 'agent_id', 'jsonl_path', 'parent_id', 'spawn_depth',
-        'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts',
+        'status', 'run_count', 'is_fork', 'resumed', 'run_start_ts', 'bash_inflight',
+        'last_activity_ts', 'log_text', 'waiting', 'bg_shell', 'log_suffix', 'bg_commands',
+        'bg_end_ts',
     )
 
     def __init__(
@@ -882,6 +1037,14 @@ class RunningSubagent:
         is_fork:         bool = False,  # meta.json "isFork" (equivalently agentType == "fork")
         resumed:         bool = False,  # a later notification/activity postdates the last-seen notification
         run_start_ts:    float | None = None,  # start of the CURRENT run; see subagent_dur_str
+        bash_inflight:   tuple[tuple[str, float], ...] = (),  # (normalised command, tool_use ts) of Bash calls still running
+        last_activity_ts: float = 0.0,  # ts of the first line of the current activity (thinking start)
+        log_text:        str = '',     # pre-formatted log-column text, overriding last_activity
+        waiting:         bool = False,  # turn ended reported `completed`, but a background shell is still live
+        bg_shell:        bool = False,  # an unresolved background shell is in `bash_inflight`
+        log_suffix:      str = '',     # trailing part of `log_text` (e.g. ' +2') that truncation must keep
+        bg_commands:     tuple[str, ...] = (),  # normalised texts of the unresolved background Bash calls
+        bg_end_ts:       float = 0.0,  # when the last background call of this agent was resolved; 0 if never
     ) -> None:
         self.agent_type      = agent_type
         self.description      = description
@@ -891,7 +1054,7 @@ class RunningSubagent:
         self.model            = model
         self.cache_read_in    = cache_read_in
         self.total_input      = total_input
-        self.last_activity    = last_activity if last_activity is not None else ('', '', {})
+        self.last_activity    = last_activity if last_activity is not None else Activity('', '', {})
         self.end_ts           = end_ts
         self.mtime            = mtime
         self.agent_id         = agent_id
@@ -902,11 +1065,28 @@ class RunningSubagent:
         self.run_count        = run_count
         self.is_fork          = is_fork
         self.resumed          = resumed
+        self.bash_inflight    = bash_inflight
+        self.last_activity_ts = last_activity_ts
+        self.log_text         = log_text
+        self.waiting          = waiting
+        self.bg_shell         = bg_shell
+        self.log_suffix       = log_suffix
+        self.bg_commands      = bg_commands
+        self.bg_end_ts        = bg_end_ts
         # Per-run start anchor for duration display: the start of the CURRENT
         # run, not the agent's original spawn. Equals first_timestamp when
         # unset (never-resumed agents, and callers like info/workflows.py
         # that don't track resumption at all) — see subagent_dur_str.
         self.run_start_ts     = run_start_ts if run_start_ts is not None else first_timestamp
+
+    @property
+    def last_activity(self) -> Activity:
+        return self._last_activity
+
+    @last_activity.setter
+    def last_activity(self, value: tuple[str, str, dict[str, object]]) -> None:
+        # Callers may assign a plain tuple.
+        self._last_activity = Activity(*value)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RunningSubagent):
@@ -920,10 +1100,21 @@ class RunningSubagent:
             self.last_activity, self.end_ts, self.mtime, self.agent_id,
             self.jsonl_path, self.parent_id, self.spawn_depth,
             self.status, self.run_count, self.is_fork, self.resumed,
-            self.run_start_ts,
+            self.run_start_ts, self.bash_inflight, self.last_activity_ts,
+            self.log_text, self.waiting, self.bg_shell, self.log_suffix, self.bg_commands,
+            self.bg_end_ts,
         )
 
     __hash__ = None  # type: ignore[assignment]
+
+    @property
+    def finished_ts(self) -> float:
+        '''When the row's expiry clock starts: the agent's end, or later when its last
+        background command ended. An unresolved background call whose process is gone
+        has no end record, so the transcript's last write stands in for it.'''
+        if self.end_ts <= 0:
+            return 0.0
+        return max(self.end_ts, self.bg_end_ts, self.mtime if self.bg_shell else 0.0)
 
     @property
     def is_done(self) -> bool:
@@ -938,7 +1129,8 @@ class RunningSubagent:
                 f'agent_id={self.agent_id!r}, jsonl_path={self.jsonl_path!r}, '
                 f'parent_id={self.parent_id!r}, spawn_depth={self.spawn_depth}, '
                 f'status={self.status!r}, run_count={self.run_count}, is_fork={self.is_fork}, '
-                f'resumed={self.resumed}, run_start_ts={self.run_start_ts})')
+                f'resumed={self.resumed}, run_start_ts={self.run_start_ts}, '
+                f'last_activity_ts={self.last_activity_ts}, log_text={self.log_text!r})')
 
 
 class RunningSubagents:
@@ -963,11 +1155,12 @@ class RunningSubagents:
         return f'RunningSubagents(subagents={self.subagents!r})'
 
     # Cohort grace: seconds after the last end_ts before a fully-Done section
-    # retires. Matches FINISHED_LINGER_SECONDS (and constants.
-    # SUBAGENT_RETENTION_SECONDS at the layout layer) so a fully-done cohort
-    # doesn't retire on a shorter horizon than a lingering member of a still-
-    # dirty cohort would.
-    COHORT_GRACE_SECONDS = 120
+    # retires. Default only: ``[agents] finished_display_seconds``, passed as
+    # visible(linger_seconds=), overrides this and FINISHED_DISPLAY_SECONDS.
+    # Kept equal to FINISHED_DISPLAY_SECONDS (and to the layout layer's
+    # constants.SUBAGENT_RETENTION_SECONDS) so a fully-done cohort doesn't
+    # retire sooner than a finished member of a still-dirty cohort would.
+    COHORT_GRACE_SECONDS = 30
     # Janitor horizon: total-silence threshold to sweep a dirty cohort (no end_turn);
     # also the recency-window fallback when no prompt-marker is available
     JANITOR_HORIZON_SECONDS = 60
@@ -985,7 +1178,7 @@ class RunningSubagents:
     # the layout's own retention horizon would. It is a MAXIMUM, not a
     # guarantee — cap_tree_groups still evicts finished rows early (oldest
     # end_ts first) whenever live members need the room.
-    FINISHED_LINGER_SECONDS = 120
+    FINISHED_DISPLAY_SECONDS = 30
     # Terminal-signal skew: how far a transcript write may postdate a terminal
     # status/end_ts and still be attributed to clock skew between the writer of
     # the signal and the writer of the transcript. Beyond it, the write is
@@ -1002,6 +1195,7 @@ class RunningSubagents:
         now: float | None = None,
         *,
         cache: TranscriptCache | None = None,
+        linger_seconds: float | None = None,
     ) -> RunningSubagents:
         if not session_id or not project_dir:
             return cls()
@@ -1091,7 +1285,7 @@ class RunningSubagents:
                 # boundary argument — letting the same streaming pass locate
                 # run_start_ts instead of a second whole-file re-read. Tier 3
                 # (below the parse call) still needs the parse's own
-                # transcript_end_ts and is unaffected by this reordering: it
+                # the parsed end_ts and is unaffected by this reordering: it
                 # only ever fires when tiers 1/2 left status=='running', in
                 # which case boundary_ts is computed from that same 'running'
                 # state either way.
@@ -1178,32 +1372,43 @@ class RunningSubagents:
                 # Decide whether to use totals_only mode: when cache is available,
                 # the agent is conclusively retired, and not yet cached as terminal.
                 use_totals_only = False
-                if cache is not None and _conclusively_retired(now, status, end_ts, mtime):
+                if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
                     if not cache.is_terminal(str(jsonl), st):
                         use_totals_only = True
                         totals_only_ids[jsonl.stem] = boundary_ts
 
-                billed_in, cache_read_in, output, first_ts, model, last_activity, transcript_end_ts, parsed_run_start = (
-                    parse_transcript(jsonl, boundary_ts, cache=cache, st=st, totals_only=use_totals_only)
-                )
+                walk = parse_transcript_state(jsonl, boundary_ts, cache=cache, st=st)
+                parsed = _EMPTY_PARSE if walk is None else _parse_result(walk, use_totals_only)
+                bash_calls = bash_inflight(walk.get('bash', {})) if walk is not None else ()
+                bg_shell = walk is not None and bash_has_background(walk.get('bash', {}))
+                bg_texts = bash_background_texts(walk.get('bash', {})) if walk is not None else ()
+                bg_end_ts = float(walk.get('bg_done_ts', 0.0)) if walk is not None else 0.0
+
+                # An interrupted or TaskStop-cascaded child gets no
+                # notification; its own transcript is the only terminal signal.
+                # `stopped` is not `completed`, so _revive_waiting and
+                # revive_background_owner leave it finished.
+                interrupted_ts = float(walk.get('interrupted_ts', 0.0)) if walk is not None else 0.0
+                if status == 'running' and interrupted_ts > 0:
+                    status = 'stopped'
+                    end_ts = interrupted_ts
 
                 # Mark as terminal in cache if conclusively retired.
-                if cache is not None and _conclusively_retired(now, status, end_ts, mtime):
+                if cache is not None and _conclusively_retired(now, status, end_ts, mtime, linger_seconds):
                     cache.mark_terminal(str(jsonl))
 
-                if meta_model:
-                    model = meta_model
+                model = meta_model or parsed.model
 
                 run_start_ts = (
-                    (parsed_run_start if parsed_run_start > 0 else boundary_ts)
-                    if boundary_ts > 0 else first_ts
+                    (parsed.run_start_ts if parsed.run_start_ts > 0 else boundary_ts)
+                    if boundary_ts > 0 else parsed.first_ts
                 )
 
                 # Tier 3 (last resort): lost-notification staleness fallback.
                 # Neither tier 1 nor tier 2 ever fired — an upstream
                 # event-emission gap — but the agent's own last assistant line
                 # already carries a terminal stop_reason (end_turn, via
-                # parse_transcript's transcript_end_ts) AND the transcript has
+                # parse_transcript's end_ts) AND the transcript has
                 # gone silent for the full ABANDONED_HORIZON_SECONDS — the same
                 # long horizon visible() already uses to sweep orphaned
                 # end_ts==0 members. Gating on both conditions (not stop_reason
@@ -1211,20 +1416,20 @@ class RunningSubagents:
                 # end_turn-only false positive described in parse_transcript's
                 # NOTE: a normal fast-finishing agent is still well within the
                 # horizon and keeps waiting for a real tier-1/tier-2 signal.
-                if status == 'running' and transcript_end_ts > 0 and now - mtime > cls.ABANDONED_HORIZON_SECONDS:
+                if status == 'running' and parsed.end_ts > 0 and now - mtime > cls.ABANDONED_HORIZON_SECONDS:
                     status = 'completed'
                     end_ts = mtime
 
                 subagents.append(RunningSubagent(
                     agent_type      = agent_type,
                     description     = description,
-                    billed_in       = billed_in,
-                    output          = output,
-                    first_timestamp = first_ts,
+                    billed_in       = parsed.billed_in,
+                    output          = parsed.output,
+                    first_timestamp = parsed.first_ts,
                     model           = model,
-                    cache_read_in   = cache_read_in,
-                    total_input     = billed_in + cache_read_in,
-                    last_activity   = last_activity,
+                    cache_read_in   = parsed.cache_read_in,
+                    total_input     = parsed.billed_in + parsed.cache_read_in,
+                    last_activity   = parsed.last_activity,
                     end_ts          = end_ts,
                     mtime           = mtime,
                     agent_id        = jsonl.stem,
@@ -1236,11 +1441,38 @@ class RunningSubagents:
                     is_fork         = is_fork,
                     resumed         = resumed,
                     run_start_ts    = run_start_ts,
+                    bash_inflight   = bash_calls,
+                    last_activity_ts = parsed.last_activity_ts,
+                    bg_shell        = bg_shell,
+                    bg_commands     = bg_texts,
+                    bg_end_ts       = bg_end_ts,
                 ))
         except OSError:
             pass
+        cls._revive_waiting(subagents, now)
         subagents.sort(key=lambda s: s.first_timestamp)
         return cls(subagents=subagents, totals_only_ids=totals_only_ids)
+
+    @classmethod
+    def _revive_waiting(cls, subs: list[RunningSubagent], now: float) -> None:
+        '''Turn a `completed` agent that holds a background shell back into a running one.
+
+        Claude Code reports `completed` when an agent's turn ends, even while
+        it waits on a background shell. Only the agent that holds the shell is
+        revived (`bg_shell`: an unresolved background entry, dropped once the
+        shell's own completion notice or a TaskStop is seen). Its parents are
+        not marked waiting; `_live_ancestors` keeps them visible, shown as
+        finished. Only `completed` is revived (never killed/failed/stopped), and
+        only while its transcript is within ABANDONED_HORIZON_SECONDS.
+        '''
+        for sub in subs:
+            if (
+                sub.status == 'completed' and sub.end_ts > 0 and sub.bg_shell
+                and now - sub.mtime <= cls.ABANDONED_HORIZON_SECONDS
+            ):
+                sub.status = 'running'
+                sub.end_ts = 0.0
+                sub.waiting = True
 
     @classmethod
     def _live_ancestors(cls, subs: list[RunningSubagent], now: float) -> set[int]:
@@ -1258,7 +1490,12 @@ class RunningSubagents:
                 by_id[sub.agent_id.removeprefix('agent-')] = sub
         ancestors: set[int] = set()
         for sub in subs:
-            if sub.end_ts > 0 or now - sub.mtime > cls.LIVENESS_WINDOW_SECONDS:
+            if sub.end_ts > 0:
+                continue
+            # A waiting shell holder is silent by design, so it stays live for
+            # the whole revival horizon rather than the short writing window.
+            window = cls.ABANDONED_HORIZON_SECONDS if sub.waiting else cls.LIVENESS_WINDOW_SECONDS
+            if now - sub.mtime > window:
                 continue
             parent = by_id.get(sub.parent_id) if sub.parent_id else None
             # The membership guard also terminates on a parent_id cycle.
@@ -1267,7 +1504,63 @@ class RunningSubagents:
                 parent = by_id.get(parent.parent_id) if parent.parent_id else None
         return ancestors
 
-    def visible(self, now: float, last_prompt_ts: float | None) -> list[RunningSubagent]:
+    def with_activity(
+        self,
+        now: float,
+        usage: dict[str, Any] | None = None,
+        *,
+        usage_attribution: bool = True,
+    ) -> RunningSubagents:
+        """Rewrite each agent's activity to describe what it is doing now.
+
+        A live Bash command replaces its tool call; a running parent with no
+        command but a live child becomes ``waiting``; a Bash call with no live
+        process becomes ``thinking`` only when ``usage_attribution`` is on (no
+        process data was gathered otherwise). Other tool calls and text keep
+        the transcript activity, even while the agent owns a background Bash
+        process.
+        """
+        live = usage or {}
+        waiting_starts = _waiting_starts(self.subagents)
+        out: list[RunningSubagent] = []
+        for sub in self.subagents:
+            u = live.get(sub.agent_id)
+            command = getattr(u, 'command', '')
+            last = sub.last_activity.kind
+            name = sub.last_activity.name
+            if u is not None and command and last == 'tool_use' and name in BASH_TOOL_NAMES:
+                clone = copy.copy(sub)
+                clone.last_activity = Activity('tool_use', 'Bash', {'command': command})
+                clone.last_activity_ts = sub.mtime
+                out.append(clone)
+                continue
+            waiting_since = waiting_starts.get(id(sub))
+            if waiting_since is None and sub.waiting:
+                waiting_since = sub.mtime
+            if waiting_since is not None and u is None and subagent_status(sub) == 'running':
+                clone = copy.copy(sub)
+                clone.last_activity = Activity('waiting', '', {})
+                clone.last_activity_ts = waiting_since
+                out.append(clone)
+                continue
+            if (
+                usage_attribution
+                and subagent_status(sub) == 'running'
+                and u is None
+                and last == 'tool_use'
+                and name in BASH_TOOL_NAMES
+            ):
+                clone = copy.copy(sub)
+                clone.last_activity = Activity('thinking', '', {})
+                clone.last_activity_ts = sub.mtime
+                out.append(clone)
+                continue
+            out.append(sub)
+        return RunningSubagents(out, self.totals_only_ids)
+
+    def visible(
+        self, now: float, last_prompt_ts: float | None, linger_seconds: float | None = None,
+    ) -> list[RunningSubagent]:
         '''Compute the turn-scoped cohort visible in the statusline.
 
         When last_prompt_ts is provided (from the prompt-boundary hook), an
@@ -1275,9 +1568,10 @@ class RunningSubagents:
         last_prompt_ts) OR it is still being written (transcript written within
         LIVENESS_WINDOW_SECONDS), which keeps stragglers from the previous turn
         that haven't finished yet, OR it has a live descendant (a supervising
-        parent is transcript-silent while it waits on its children).  A
-        still-running agent (end_ts == 0) that is actively writing is always
-        included regardless.
+        parent is transcript-silent while it waits on its children). A
+        still-running agent (end_ts == 0) or one with an in-flight Bash call is
+        always included regardless of transcript silence: a long tool call or
+        thinking block writes nothing, so mtime alone cannot prove it stopped.
 
         When last_prompt_ts is None (hook unavailable), fall back to the
         JANITOR_HORIZON_SECONDS recency window: include any agent written within
@@ -1285,28 +1579,33 @@ class RunningSubagents:
 
         After computing candidates, retirement rules apply:
         - If all candidates are Done (end_ts > 0): hide once
-          now - max(end_ts) > COHORT_GRACE_SECONDS (120 s clean-retire).
+          now - max(end_ts) > COHORT_GRACE_SECONDS (30 s clean-retire by default).
         - Otherwise (dirty cohort): hide once every member's transcript has
           been silent for JANITOR_HORIZON_SECONDS (60 s janitor sweep).
         '''
+        live_parents = self._live_ancestors(self.subagents, now)
         if last_prompt_ts is not None:
             # Turn-scoped membership (Tasks 3.2 + 3.3), plus the supervising-
             # parent keep: a parent blocked in a long wait loop writes nothing
             # while its children work, so mtime alone would evict it and
-            # re-root its live children at the top level.
-            live_parents = self._live_ancestors(self.subagents, now)
+            # re-root its live children at the top level. A running agent (or
+            # one with an in-flight Bash call) is also kept regardless of mtime:
+            # a long tool call / thinking block can be transcript-silent for
+            # far longer than the liveness window.
             candidates = [
                 sub for sub in self.subagents
                 if sub.first_timestamp >= last_prompt_ts
                 or now - sub.mtime <= self.LIVENESS_WINDOW_SECONDS
                 or id(sub) in live_parents
+                or _agent_has_live_signal(sub)
             ]
         else:
             # No-marker fallback (Task 3.4): recency window
             candidates = [
                 sub for sub in self.subagents
                 if now - sub.mtime <= self.JANITOR_HORIZON_SECONDS
-                or sub.end_ts == 0
+                or id(sub) in live_parents
+                or _agent_has_live_signal(sub)
             ]
 
         if not candidates:
@@ -1321,17 +1620,31 @@ class RunningSubagents:
         all_done = all(sub.end_ts > 0 for sub in candidates)
 
         def _retired(sub: RunningSubagent) -> bool:
+            # A live Bash call is hard evidence a *still-running* agent is
+            # working, even when a stale end_ts or a silent transcript says
+            # otherwise. A Done agent still retires on its own horizon: a
+            # background call stays in `bash_inflight` forever, so treating it
+            # as live would pin the row forever.
+            if sub.bash_inflight and sub.end_ts == 0:
+                return False
+            # A finished ancestor stays (shown finished) while a descendant
+            # is live, so the tree stays connected.
+            if sub.end_ts > 0 and id(sub) in live_parents:
+                return False
             if sub.end_ts > 0:
                 # Done member: a fully-clean cohort retires on
                 # COHORT_GRACE_SECONDS; a done member sitting inside a
-                # still-dirty cohort lingers for FINISHED_LINGER_SECONDS so it
+                # still-dirty cohort lingers for FINISHED_DISPLAY_SECONDS so it
                 # doesn't vanish mid-turn while a sibling is still working.
-                # The two constants are equal by design (both 120s, matching
+                # The two constants are equal by design (both 30s by default, matching
                 # the layout layer's SUBAGENT_RETENTION_SECONDS) but this is
                 # a select, not a sum: a candidate never accumulates both
                 # horizons, so raising one doesn't compound with the other.
-                horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_LINGER_SECONDS
-                return now - sub.end_ts > horizon
+                if linger_seconds is not None:
+                    horizon = linger_seconds
+                else:
+                    horizon = self.COHORT_GRACE_SECONDS if all_done else self.FINISHED_DISPLAY_SECONDS
+                return now - sub.finished_ts > horizon
             # Still-running (end_ts == 0): no terminal signal at all, so
             # silence alone under an hour is not evidence it is dead -- it
             # may just be mid long-tool-call or extended thinking. Require
@@ -1357,32 +1670,21 @@ class RunningSubagents:
                     boundary_ts = self.totals_only_ids[sub.agent_id]
                     jsonl = Path(sub.jsonl_path)
                     try:
-                        billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, parsed_run_start = (
-                            parse_transcript(jsonl, boundary_ts, totals_only=False)
-                        )
+                        parsed = parse_transcript(jsonl, boundary_ts, totals_only=False)
                         # Rebuild the agent with the full-fidelity values.
-                        sub_rebuilt = RunningSubagent(
-                            agent_type      = sub.agent_type,
-                            description     = sub.description,
-                            billed_in       = billed_in,
-                            output          = output,
-                            first_timestamp = first_ts,
-                            model           = model,
-                            cache_read_in   = cache_read_in,
-                            total_input     = billed_in + cache_read_in,
-                            last_activity   = last_activity,
-                            end_ts          = sub.end_ts,
-                            mtime           = sub.mtime,
-                            agent_id        = sub.agent_id,
-                            jsonl_path      = sub.jsonl_path,
-                            parent_id       = sub.parent_id,
-                            spawn_depth     = sub.spawn_depth,
-                            status          = sub.status,
-                            run_count       = sub.run_count,
-                            is_fork         = sub.is_fork,
-                            resumed         = sub.resumed,
-                            run_start_ts    = parsed_run_start if parsed_run_start > 0 else boundary_ts if boundary_ts > 0 else first_ts,
-                        )
+                        # Every other field (bash_inflight, bg_*, waiting, log_*) carries over.
+                        sub_rebuilt = RunningSubagent(**{
+                            **{slot.lstrip('_'): getattr(sub, slot.lstrip('_')) for slot in RunningSubagent.__slots__},
+                            'billed_in':        parsed.billed_in,
+                            'output':           parsed.output,
+                            'first_timestamp':  parsed.first_ts,
+                            'model':            parsed.model,
+                            'cache_read_in':    parsed.cache_read_in,
+                            'total_input':      parsed.billed_in + parsed.cache_read_in,
+                            'last_activity':    parsed.last_activity,
+                            'run_start_ts':     parsed.run_start_ts if parsed.run_start_ts > 0 else boundary_ts if boundary_ts > 0 else parsed.first_ts,
+                            'last_activity_ts': parsed.last_activity_ts,
+                        })
                         reparsed_subs[id(sub)] = sub_rebuilt
                     except OSError:
                         pass
@@ -1399,19 +1701,21 @@ class RunningSubagents:
     @staticmethod
     def _parse_transcript(
         jsonl: Path, resume_after: float = 0.0,
-    ) -> tuple[int, int, int, float, str, tuple[str, str, dict[str, object]], float, float]:
+    ) -> ParseResult:
         # Thin delegator to the module-level parse_transcript, kept so existing
         # callers/tests referencing RunningSubagents._parse_transcript still work.
         return parse_transcript(jsonl, resume_after)
 
 
-def _conclusively_retired(now: float, status: str, end_ts: float, mtime: float) -> bool:
+def _conclusively_retired(
+    now: float, status: str, end_ts: float, mtime: float, linger_seconds: float | None = None,
+) -> bool:
     '''Conservative predicate: True only when an agent is provably permanently done.
 
     Returns True when ALL of:
     - status is terminal (in _TERMINAL_STATUSES)
     - end_ts > 0 (authoritative completion signal received)
-    - now - end_ts > max(FINISHED_LINGER_SECONDS, COHORT_GRACE_SECONDS) + TERMINAL_SKEW_SECONDS
+    - now - end_ts > max(FINISHED_DISPLAY_SECONDS, COHORT_GRACE_SECONDS) + TERMINAL_SKEW_SECONDS
       (the agent ended long enough ago to survive clock-skew reconciliation and
       cohort-retirement grace periods combined)
     - now - mtime > ABANDONED_HORIZON_SECONDS + TERMINAL_SKEW_SECONDS (the transcript
@@ -1430,9 +1734,9 @@ def _conclusively_retired(now: float, status: str, end_ts: float, mtime: float) 
     return (
         status in _TERMINAL_STATUSES
         and end_ts > 0
-        and now - end_ts > max(
-            RunningSubagents.FINISHED_LINGER_SECONDS,
-            RunningSubagents.COHORT_GRACE_SECONDS,
+        and now - end_ts > (
+            max(RunningSubagents.FINISHED_DISPLAY_SECONDS, RunningSubagents.COHORT_GRACE_SECONDS)
+            if linger_seconds is None else linger_seconds
         ) + RunningSubagents.TERMINAL_SKEW_SECONDS
         and now - mtime > RunningSubagents.ABANDONED_HORIZON_SECONDS + RunningSubagents.TERMINAL_SKEW_SECONDS
     )

@@ -15,8 +15,8 @@
 # including YAS_SOFT_LIMIT — specificity beats source precedence.)
 
 # [layout]
-# max_width = 140      # int > 0; max box width in columns (ignored when full_width = true)
-# full_width = false   # bool; when true the box fills the terminal and ignores max_width
+# max_width = 140      # int > 0; max box width in columns (only applies when full_width = false)
+# full_width = true    # bool; when true (the default) the box fills the terminal and ignores max_width
 # labels = false       # bool; wide layout only — paint small superscript section
 #                      #   labels into the border/separator rows above each value
 #                      #   (clear/session, 5h/remain/used, input/cache/output, …).
@@ -31,15 +31,22 @@
 # show_git_status = true   # bool; show modified/untracked/deleted/renamed counts beside the
 #                           #   branch. false skips `git status` entirely. Results are cached
 #                           #   5 s per repo, shared across sessions. env: YAS_SHOW_GIT_STATUS
+# show_cost = "auto"        # "auto" | true | false; wide layout only — the cost cell on
+#                           #   the first row. "auto" shows it only when Claude Code's input
+#                           #   has no rate_limits ([rate_limits] simulation does not count).
+#                           #   Cost is dropped first when space is short. env: YAS_SHOW_COST
+# context_bar_max_width = 60  # int > 0; the widest the context bar may be, in cells,
+#                             #   in every layout. Values under 15 act as 15.
+#                             #   env: YAS_CONTEXT_BAR_MAX_WIDTH
 # show_tool_uses = false    # bool; wide layout only — show the per-tool tool_use
-#                           #   counts row below the tokens/cost rows. env: YAS_SHOW_TOOL_USES
+#                           #   counts row below the context row. env: YAS_SHOW_TOOL_USES
 # show_tokens_over_time = false  # bool; wide layout only — add a full-width "tokens over
-#                                #   time" row (t/m rate + sparkline) below the tokens/cost
-#                                #   row. The tokens/cost row's trailing column now always
-#                                #   shows skills + plugins. env: YAS_SHOW_TOKENS_OVER_TIME
+#                                #   time" row (t/m rate + sparkline) below the context
+#                                #   row. env: YAS_SHOW_TOKENS_OVER_TIME
 
 # [tokens]
-# soft_limit = 150000   # int > 0; tokens; context-fill bar / % threshold. Raise for 1M-context models.
+# soft_limit = 150000   # int > 0; tokens; two of the context bar's markers
+#                       #   (soft_limit/2 and soft_limit). Raise for 1M-context models.
 # token_window = 60     # number > 0; seconds; rolling window for the token throughput (t/m) rate
 # show_day_stats = true # bool; show today's cumulative token/cost totals alongside the
 #                       #   session's, as session/day pairs. NOTE: this display toggle
@@ -92,15 +99,18 @@
 
 # [context]
 # Context state word — a morphing Smart -> Coasting -> Foggy -> Cooked -> Dumb
-# label on the context line, naming how full the window is. Off by default.
+# label drawn inside the context bar (wide layout only), naming how full the
+# window is. Off by default. The threshold markers in the bar are always drawn.
 # Ported from Dumbometer (https://github.com/MaximoCorrea1/dumbometer, MIT); see
-# NOTICE. The word is driven by the soft-limit fill ratio, so it agrees with the
-# context bar. (env: YAS_CONTEXT_STATE / YAS_CONTEXT_LABELS / YAS_CONTEXT_THRESHOLDS)
+# NOTICE. The word changes at the same token counts as the markers.
+# (env: YAS_CONTEXT_STATE / YAS_CONTEXT_LABELS / YAS_CONTEXT_THRESHOLDS)
 # state = false
 # labels = ["Smart", "Coasting", "Foggy", "Cooked", "Dumb"]  # exactly 5 non-empty words
 #                                                            # NOTE: this is [context].labels,
 #                                                            # NOT [layout].labels above.
-# thresholds = [25, 50, 70, 90]                              # exactly 4 ascending ints, 1..99
+# thresholds = [75000, 100000, 150000, 180000]               # optional; exactly 4 ascending
+#                                                            # token counts. Unset: soft_limit/2,
+#                                                            # soft_limit, 50% and 75% of the bar.
 
 # [openspec]
 # scan_depth = 1  # int >= 0; repo-levels below cwd the OpenSpec downward scan
@@ -183,3 +193,25 @@
 # cache_creation = 1.25
 # cache_read     = 0.1
 # output         = 5.0
+
+# Running Bash-tool commands are always collected and shown in the agents tree.
+# There is no [shell_commands] table; a leftover one is reported as an ignored
+# key, and ops/install.sh comments out removed keys in an existing yas.toml.
+# Warn colours are fixed at 80 % CPU and 1024 MB memory.
+
+# [agents]
+# tree_max_height = 7
+#   Max rows in the agent section, counting the main row (integer > 0). Whole
+#   parent+children groups are dropped, oldest first, to fit. Default 7 (main + 6).
+# finished_display_seconds = 30
+#   Seconds a finished agent stays visible (number > 0). It is a maximum: rows can
+#   still be dropped sooner to fit tree_max_height. Default 30.
+#
+# [agents.resource_usage]   # or inline: resource_usage = { cpu = "current", ... }
+# cpu     = "current"   # "current" | "average" | "disabled"
+# memory  = "current"   # "current" | "disabled"
+# elapsed = "enabled"   # "enabled" | "disabled"
+#   Columns shown on each agent row (summed per agent, elapsed = longest).
+#   Bad values fall back to the default and are reported. Old bool forms
+#   (resource_usage = false, cpu = true) are rejected and reported.
+#   Unknown keys in [agents] are reported as errors.

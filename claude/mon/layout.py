@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from yas.constants import _ANSI_RE
+from yas.render.text import _ansi_byte_offset, _visible_width, cut_width, pad_right
+
 from .discovery import ActiveSession
 
 # ANSI escape helpers
@@ -8,36 +11,13 @@ _DIM    = '\033[38;5;244m'   # dim grey for separators / labels
 _BRIGHT = '\033[1m'          # bold/bright for values
 
 
-def _visible_len(s: str) -> int:
-    """Return the printable (visible) length of a string by stripping ANSI escapes."""
-    import re
-    return len(re.sub(r'\033\[[0-9;]*m', '', s))
-
-
 def _pad_or_clip(s: str, width: int) -> str:
     """Pad a string with trailing spaces or clip it so its visible width equals width."""
-    vis = _visible_len(s)
-    if vis < width:
-        return s + ' ' * (width - vis)
-    if vis > width:
-        # Clip: remove characters from the raw string until visible width == width
-        # Walk the raw string, skipping escape sequences.
-        import re
-        _ESC = re.compile(r'\033\[[0-9;]*m')
-        result = []
-        current_width = 0
-        pos = 0
-        while pos < len(s) and current_width < width:
-            m = _ESC.match(s, pos)
-            if m:
-                result.append(m.group())
-                pos = m.end()
-            else:
-                result.append(s[pos])
-                current_width += 1
-                pos += 1
-        return ''.join(result) + _RESET
-    return s
+    if _visible_width(s) <= width:
+        return pad_right(s, width)
+    kept = cut_width(_ANSI_RE.sub('', s), width)
+    # A dropped wide char leaves one column, padded after the reset so it is uncoloured.
+    return pad_right(s[:_ansi_byte_offset(s, len(kept))] + _RESET, width)
 
 
 def format_header(
@@ -89,12 +69,12 @@ def format_footer(
 
 def _centre_line(text: str, width: int) -> str:
     """Centre text within width columns (plain spaces either side)."""
-    text_len = len(text)
-    if text_len >= width:
-        return text[:width]
-    pad_left = (width - text_len) // 2
-    pad_right = width - text_len - pad_left
-    return ' ' * pad_left + text + ' ' * pad_right
+    gap = width - _visible_width(text)
+    if gap >= 0:
+        return pad_right(' ' * (gap // 2) + text, width)
+    if '\x1b' in text:
+        return _pad_or_clip(text, width)
+    return pad_right(cut_width(text, width), width)
 
 
 def format_empty_body(width: int, height: int) -> str:

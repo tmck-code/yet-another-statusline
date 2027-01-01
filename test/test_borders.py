@@ -7,7 +7,7 @@ import yas.renderer as renderer_mod
 from yas.constants import ELLIPSIS, LABEL_ABBREVIATIONS, PILL_LEFT, PILL_RIGHT, PILL_TL, PILL_TR, PILL_BL, PILL_BR
 from yas.render.pill import Pill
 from yas.render.text import _visible_width, superscript
-from helper import strip_ansi
+from helper import strip_ansi, touching_labels
 
 Renderer = renderer_mod.Renderer
 
@@ -292,19 +292,14 @@ def test_label_differs_only_at_overlaid_columns(r: borders.BorderRenderer, metho
             assert labc == barec, col
 
 
-def test_label_shifts_left_to_fit_before_elbow(r: borders.BorderRenderer) -> None:
-    # 'session' (7 glyphs) anchored at col 20, with an elbow at col 24 as the
-    # only thing bounding it on the right (nothing bounds it on the left
-    # short of the border's own start) — the anchor-to-elbow gap (cols
-    # 20..23, 4 columns) is too short for the full word, but the *whole*
-    # contiguous fill run the anchor sits in (cols 2..23, 22 columns) easily
-    # holds it. Rather than clipping or shrinking, the label shifts left just
-    # far enough to end right before the elbow, landing in full.
+def test_label_over_elbow_is_not_shifted_left_to_avoid_it(r: borders.BorderRenderer) -> None:
+    # 'session' (7 glyphs) anchored at col 20, with an elbow at col 24. The
+    # full run left of the elbow could hold it elbow-free, but that would move
+    # it off its column: it is drawn whole at its anchor over the elbow instead.
     out = r.border_separator(width=60, downs=(24,), labels=(('session', 20),))
     stripped = strip_ansi(out)
-    assert stripped[23] == '┬'  # elbow (col 24) intact
-    sup = superscript('session')
-    assert stripped[16:23] == sup  # shifted left 3 cols, written in full
+    assert stripped[19:26] == superscript('session')  # starts at the anchor, covers col 24
+    assert '┬' not in stripped
     assert _visible_width(out) == 60
 
 
@@ -322,56 +317,91 @@ def test_label_never_shifts_past_its_own_anchor_column(r: borders.BorderRenderer
     assert (anchor - 1) in range(diffs[0], diffs[-1] + 1)
 
 
-def test_label_uses_caller_abbreviation_when_full_text_cannot_shift_to_fit(r: borders.BorderRenderer) -> None:
-    # 'loc read/write' doesn't fit even the full run between two nearby
-    # elbows, but its registered abbreviation ('loc r/w') does -- and that's
-    # preferred over an ellipsis shrink of the full phrase.
+def test_label_drawn_whole_over_elbow_rather_than_abbreviated(r: borders.BorderRenderer) -> None:
+    # 'loc read/write' fits no elbow-free position between two nearby elbows.
+    # Its abbreviation would fit the run, but an elbow alone never justifies
+    # abbreviating: the full label is drawn at its anchor over the elbow.
     out = r.border_separator(width=60, downs=(9, 20), labels=(('loc read/write', 12),))
     stripped = strip_ansi(out)
-    assert stripped[8] == '┬' and stripped[19] == '┬'  # both elbows intact
-    run = stripped[9:19]  # the whole fill run between the two elbows
-    assert superscript('loc r/w') in run
-    assert ELLIPSIS not in run  # abbreviation fits outright, no shrink needed
+    assert stripped[8] == '┬'  # elbow left of the label stays
+    assert stripped[11:25] == superscript('loc read/write')  # covers the elbow at col 20
+    assert superscript('loc r/w') not in stripped
+    assert ELLIPSIS not in stripped
 
 
-def test_label_word_boundary_shrink_never_cuts_a_word(r: borders.BorderRenderer) -> None:
-    # A run of exactly 3 columns can't hold 'ab cd ef' (8 chars) or even its
-    # first two tokens ('ab cd', 5 chars), but it can hold the first whole
-    # token plus a trailing ellipsis ('ab…', 3 chars) -- never a fragment of
-    # a token itself (never 'a…' cutting "ab" in half).
-    out = r.border_separator(width=60, downs=(16, 20), labels=(('ab cd ef', 17),))
+def test_label_over_elbow_is_never_shrunk_to_a_word_boundary(r: borders.BorderRenderer) -> None:
+    # A 3-column run cannot hold 'ab cd ef' (8 chars), but an elbow never
+    # justifies an ellipsis shrink: the whole label is drawn at its anchor,
+    # over the elbow at col 20 it covers. The elbow at col 17 is left of it.
+    out = r.border_separator(width=60, downs=(16, 20, 23), labels=(('ab cd ef', 17),))
     stripped = strip_ansi(out)
-    assert stripped[15] == '┬' and stripped[19] == '┬'
-    assert stripped[16:19] == superscript('ab') + ELLIPSIS
+    assert stripped[15] == '┬'
+    assert stripped[16:24] == superscript('ab cd ef')
+    assert ELLIPSIS not in stripped
 
 
-def test_label_dropped_when_no_readable_form_fits(r: borders.BorderRenderer) -> None:
-    # A single-token label ('xxxxxxxxxx', no spaces) in a 1-column run: not
-    # even one token plus an ellipsis can fit, and there's no shorter word
-    # boundary to fall back to -- the label is dropped entirely rather than
-    # printing a lone unreadable glyph.
-    bare = r.border_separator(width=60, downs=(19, 21))
-    lab = r.border_separator(width=60, downs=(19, 21), labels=(('xxxxxxxxxx', 20),))
-    assert bare == lab
+def test_label_never_dropped_for_elbows_in_a_one_column_run(r: borders.BorderRenderer) -> None:
+    # A 10-glyph label anchored in a 1-column run between elbows is drawn
+    # whole over them; line width is unchanged.
+    lab = r.border_separator(width=60, downs=(19, 21, 23), labels=(('xxxxxxxxxx', 20),))
+    stripped = strip_ansi(lab)
+    assert stripped[19:29] == superscript('xxxxxxxxxx')
+    assert stripped[18] == '┬'  # elbow left of the label is untouched
+    assert _visible_width(lab) == 60
 
 
-def test_label_dropped_when_anchor_run_too_short_and_unsplittable(r: borders.BorderRenderer) -> None:
-    # Same as above but confirms the elbows on both sides stay untouched and
-    # the single fill column between them is unaffected too.
-    bare = r.border_separator(width=60, downs=(19, 21))
-    lab = r.border_separator(width=60, downs=(19, 21), labels=(('xxxxxxxxxx', 20),))
-    stripped_bare = strip_ansi(bare)
-    stripped_lab = strip_ansi(lab)
-    assert stripped_bare[18] == stripped_lab[18] == '┬'
-    assert stripped_bare[20] == stripped_lab[20] == '┬'
-    assert stripped_bare[19] == stripped_lab[19]
+def test_label_over_elbow_keeps_uncovered_elbows(r: borders.BorderRenderer) -> None:
+    # Elbows the label does not cover stay exactly as they are.
+    bare = strip_ansi(r.border_separator(width=60, downs=(19, 21, 23)))
+    stripped = strip_ansi(r.border_separator(width=60, downs=(19, 21, 23), labels=(('xxxxxxxxxx', 20),)))
+    assert bare[18] == stripped[18] == '┬'
+    assert stripped[19:29] == superscript('xxxxxxxxxx')  # covers the col-21 and col-23 elbows
+    assert stripped[29:] == bare[29:]
 
 
-def test_label_dropped_when_anchor_is_elbow(r: borders.BorderRenderer) -> None:
-    # Anchor sits on an elbow column → label dropped entirely, output unchanged.
-    bare = r.border_separator(width=60, downs=(20,))
-    lab = r.border_separator(width=60, downs=(20,), labels=(('input', 20),))
-    assert bare == lab
+@pytest.mark.parametrize('method', ['border_top', 'border_separator', 'border_separator_dim'])
+@pytest.mark.parametrize('edge', ['downs', 'ups'])
+def test_label_anchored_on_elbow_is_drawn_at_anchor(r: borders.BorderRenderer, method: str, edge: str) -> None:
+    # Nothing but the elbow blocks the label: it is drawn whole at its anchor,
+    # over the elbow, and the line width is unchanged. (A top border has no ups.)
+    kwargs = {'downs': (20,)} if method == 'border_top' else {edge: (20,)}
+    out = getattr(r, method)(width=60, labels=(('input', 20),), **kwargs)
+    stripped = strip_ansi(out)
+    assert stripped[19:24] == superscript('input')
+    assert _visible_width(out) == 60
+
+
+def test_label_anchored_on_elbow_with_elbow_beside_it_is_drawn_at_anchor(r: borders.BorderRenderer) -> None:
+    stripped = strip_ansi(r.border_separator(width=60, downs=(20, 21), labels=(('input', 20),)))
+    assert stripped[19:24] == superscript('input')
+
+
+def test_label_anchored_on_elbow_reproductions(r: borders.BorderRenderer) -> None:
+    cpu = strip_ansi(r.border_separator(width=60, ups=(8,), labels=(('cpu', 8),)))
+    assert cpu[7:10] == superscript('cpu')
+    inp = strip_ansi(r.border_separator(width=40, downs=(20,), labels=(('input', 20),)))
+    assert inp[19:24] == superscript('input')
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+def test_three_labels_with_elbows_at_anchors_keep_anchor_and_gap(r: borders.BorderRenderer, method: str) -> None:
+    out = strip_ansi(getattr(r, method)(width=60, ups=(10, 16), labels=(('input', 6), ('cpu', 12), ('mem', 16))))
+    assert out[15:18] == superscript('mem')  # anchored at 16 over the elbow
+    assert out[11:14] == superscript('cpu')
+    assert out[14] != superscript('x')[0] and out[14] in '─┄'  # one-cell gap from cpu
+    assert not touching_labels(out, ['input', 'cpu', 'mem'])
+
+
+@pytest.mark.parametrize('method', ['border_top', 'border_separator', 'border_separator_dim'])
+def test_label_anchored_on_elbow_sweep_starts_at_anchor(r: borders.BorderRenderer, method: str) -> None:
+    # Single label, nothing else nearby: for any width and any elbow anchor the
+    # label starts at its anchor and the visible width is unchanged.
+    for width in range(40, 121, 10):
+        for anchor in range(4, width - 12, 3):
+            kwargs = {'downs': (anchor,)} if method == 'border_top' else {'ups': (anchor,), 'downs': (anchor,)}
+            out = getattr(r, method)(width=width, labels=(('input', anchor),), **kwargs)
+            assert _visible_width(out) == width
+            assert strip_ansi(out)[anchor - 1:anchor + 4] == superscript('input'), (method, width, anchor)
 
 
 def test_label_dropped_on_session_id(r: borders.BorderRenderer) -> None:
@@ -451,16 +481,12 @@ def _is_valid_rendered_label(written: str, text: str) -> bool:
 
 @pytest.mark.parametrize('method', ['border_top', 'border_separator', 'border_separator_dim'])
 @pytest.mark.parametrize('width', [40, 55, 60, 80, 100, 120, 160])
-def test_label_sweep_never_clips_mid_word_or_hits_elbow(r: borders.BorderRenderer, method: str, width: int) -> None:
-    # Sweep a range of widths (crossing the narrow/medium/wide thresholds),
-    # run lengths, and label texts (including the exact phrases from the bug
-    # report, one of which has a registered abbreviation and one that
-    # doesn't). Each run is bounded by two elbows close together so the fit
-    # logic (shift / abbreviate / word-boundary shrink / drop) actually gets
-    # exercised instead of always having room to shift into. At every
-    # combination: the label is either untouched-from-bare (dropped) or a
-    # legitimate rendering per `_is_valid_rendered_label`; either way neither
-    # elbow is ever disturbed and the two elbows' own columns never move.
+def test_label_sweep_always_whole_and_only_label_cells_change(r: borders.BorderRenderer, method: str, width: int) -> None:
+    # Sweep widths (crossing the narrow/medium/wide thresholds), run lengths and
+    # label texts. Each run is bounded by two close elbows, so a whole elbow-free
+    # position often does not exist. At every combination the label is drawn
+    # whole (never dropped, shrunk or cut), the line width is unchanged, and the
+    # only cells that differ from the label-free border are the label's own.
     labels = ['input', 'output', 'cost', 'loc read/write', 'output sess/day']
     for text in labels:
         for run_len in range(1, 12):
@@ -469,23 +495,238 @@ def test_label_sweep_never_clips_mid_word_or_hits_elbow(r: borders.BorderRendere
             anchor = left_elbow + 1 + (run_len // 2)  # anchor somewhere inside the run
             if right_elbow >= width - 1:
                 continue
-            kwargs: dict = {'width': width, 'downs': (left_elbow, right_elbow),
+            kwargs: dict = {'width': width, 'downs': (left_elbow, right_elbow, right_elbow + 2),
                              'labels': ((text, anchor),)}
             out = getattr(r, method)(**kwargs)
             bare = getattr(r, method)(**{k: v for k, v in kwargs.items() if k != 'labels'})
             stripped = strip_ansi(out)
             bare_stripped = strip_ansi(bare)
             assert _visible_width(out) == width
-            # Both elbows survive untouched, always.
-            assert stripped[left_elbow - 1] == '┬'
-            assert stripped[right_elbow - 1] == '┬'
-            assert stripped == bare_stripped[:left_elbow] + stripped[left_elbow:right_elbow - 1] + bare_stripped[right_elbow - 1:]
-            window = stripped[left_elbow:right_elbow - 1]
-            bare_window = bare_stripped[left_elbow:right_elbow - 1]
-            if window == bare_window:
-                continue  # dropped -- run untouched, already covered by the elbow asserts above
-            # Find the contiguous written span within the window and validate it.
-            diffs = [i for i in range(len(window)) if window[i] != bare_window[i]]
-            assert diffs, 'window differs from bare but no differing index found'
-            span = window[diffs[0]:diffs[-1] + 1]
-            assert _is_valid_rendered_label(span, text), f'{span!r} is not a legitimate rendering of {text!r}'
+            diffs = [i for i in range(width) if stripped[i] != bare_stripped[i]]
+            assert diffs, f'{text!r} dropped (run_len={run_len})'
+            sup = superscript(text)
+            first = diffs[0]
+            assert stripped[first:first + len(sup)] == sup, f'{text!r} not whole (run_len={run_len})'
+            assert diffs[-1] < first + len(sup)
+            assert stripped[:first] == bare_stripped[:first]
+            assert stripped[first + len(sup):] == bare_stripped[first + len(sup):]
+
+
+def _label_span(stripped: str, text: str) -> int:
+    'Index where the superscript `text` starts in `stripped`, or -1.'
+    return stripped.find(superscript(text))
+
+
+def test_label_slides_past_elbow_when_blocked_by_another_label(r: borders.BorderRenderer) -> None:
+    # 'tok' leaves no gapped anchor for 'loc r/w' (anchor 83 touches it), so it
+    # is displaced whole just right of the elbow at col 88 instead of shrinking
+    # to 'loc...' or being dropped.
+    out = r.border_separator_dim(width=120, ups=(88,), labels=(('tok', 80), ('loc r/w', 83)))
+    stripped = strip_ansi(out)
+    assert stripped[87] == '┴'
+    assert _label_span(stripped, 'loc r/w') == 88
+    assert ELLIPSIS not in stripped
+
+
+def test_label_anchored_on_elbow_stays_over_it_beside_another_label(r: borders.BorderRenderer) -> None:
+    # The elbow at 88 is the anchor of 'loc r/w'; 'tok' does not block it, so
+    # it is drawn at col 88 over the elbow.
+    out = r.border_separator_dim(width=120, ups=(88,), labels=(('tok', 80), ('loc r/w', 88)))
+    stripped = strip_ansi(out)
+    assert _label_span(stripped, 'loc r/w') == 87
+    assert '┴' not in stripped
+    assert _visible_width(out) == 120
+
+
+@pytest.mark.parametrize('anchor', [85, 87])
+def test_label_with_free_space_nearby_stays_at_anchor_over_elbow(r: borders.BorderRenderer, anchor: int) -> None:
+    # Elbow-free room exists just right of the elbow, but an elbow alone never
+    # displaces: 'loc r/w' starts at its own anchor and covers the elbow.
+    out = r.border_separator_dim(width=120, ups=(88,), labels=(('tok', 80), ('loc r/w', anchor)))
+    stripped = strip_ansi(out)
+    assert _label_span(stripped, 'loc r/w') == anchor - 1
+    assert '┴' not in stripped
+    assert _visible_width(out) == 120
+
+
+def test_over_elbow_label_does_not_take_an_elbow_free_labels_cells(r: borders.BorderRenderer) -> None:
+    # 'abc' anchored left of an elbow would cover it, 'xy' sits just right of
+    # the elbow at its own anchor. Elbow-free anchors are placed first, and the
+    # over-elbow label keeps a gap from it.
+    out = strip_ansi(r.border_separator(width=60, downs=(21,), labels=(('session', 18), ('xy', 25))))
+    assert _label_span(out, 'xy') == 24
+    assert superscript('session') in out
+    spans = _label_runs(out, ['session', 'xy'])
+    assert spans['xy'][0] - spans['session'][1] >= 2
+
+
+def test_label_stays_left_of_elbow_when_it_fits_there(r: borders.BorderRenderer) -> None:
+    out = r.border_separator(width=120, downs=(88,), labels=(('loc r/w', 70),))
+    assert _label_span(strip_ansi(out), 'loc r/w') == 69
+
+
+def test_label_not_moved_when_run_past_elbow_is_also_too_short(r: borders.BorderRenderer) -> None:
+    # Neither run beside the anchor holds 'loc r/w', so it is drawn whole at its
+    # anchor over the elbow at col 88 (never shrunk or dropped).
+    out = strip_ansi(r.border_separator(width=120, downs=(88, 93), labels=(('tok', 80), ('loc r/w', 85))))
+    assert out[79:82] == superscript('tok')
+    assert out[84:91] == superscript('loc r/w')
+    assert out[92] == '┬'
+    assert ELLIPSIS not in out
+
+
+def test_label_gap_user_case_tok_keeps_anchor_loc_slides_past_elbow(r: borders.BorderRenderer) -> None:
+    # tok at cols 81-83, elbow at 88: 'loc r/w' (anchor 84) cannot fit in the
+    # three columns left of the elbow, so it moves whole to col 89, not 'loc…'.
+    out = strip_ansi(r.border_separator_dim(width=120, ups=(88,), labels=(('tok', 81), ('loc r/w', 84))))
+    assert out[80:83] == superscript('tok')
+    assert out[87] == '┴'
+    assert _label_span(out, 'loc r/w') == 88
+    assert ELLIPSIS not in out
+
+
+def test_label_gap_fixture_loc_anchored_tok_not_pressed_against_it(r: borders.BorderRenderer) -> None:
+    # Elbow at 81, loc r/w anchored at 85 and fits there. tok's anchor is on the
+    # elbow; it is drawn at its anchor over the elbow with a one-cell gap to loc.
+    out = strip_ansi(r.border_separator_dim(width=120, ups=(81,), labels=(('tok', 81), ('loc r/w', 85))))
+    assert out[80:83] == superscript('tok')
+    assert _label_span(out, 'loc r/w') == 84
+    assert out[83] == '┄'
+    assert ELLIPSIS not in out
+
+
+def test_label_gap_user_case_rendered_segment(r: borders.BorderRenderer) -> None:
+    out = strip_ansi(r.border_separator_dim(width=120, ups=(88,), labels=(('tok', 81), ('loc r/w', 84))))
+    assert out[76:100] == '┄┄┄┄ᵗᵒᵏ┄┄┄┄┴ˡᵒᶜ ʳᐟʷ┄┄┄┄┄'
+
+
+def test_adjacent_anchored_labels_keep_a_border_cell_between_them(r: borders.BorderRenderer) -> None:
+    # Shell-commands list header: labels anchored side by side never touch.
+    labels = (('agent', 11), ('model', 16), ('name', 25), ('tok', 29), ('loc read/write', 33))
+    out = strip_ansi(r.border_separator(width=140, ups=(43,), labels=labels))
+    assert out[10:15] == superscript('agent')
+    assert out[24:28] == superscript('name')
+    assert not touching_labels(out, [t for t, _ in labels])
+
+
+def test_anchored_long_labels_that_would_touch_drop_rather_than_truncate(r: borders.BorderRenderer) -> None:
+    # No gapped whole position for `loc r/w` exists before the elbow, so the
+    # later label is dropped; nothing is truncated to make room.
+    out = strip_ansi(r.border_separator(width=120, ups=(39,), labels=(('tok', 29), ('loc read/write', 32))))
+    assert out[28:39] == superscript('tok') + '───────┴'
+    assert ELLIPSIS not in out
+
+
+def test_displaced_label_never_touches_neighbour_or_shrinks(r: borders.BorderRenderer) -> None:
+    # tok at 29, loc r/w anchored at 33 inside tok's span, elbow at 39. The
+    # only elbow-free position left of the elbow would touch tok, so loc r/w is
+    # drawn whole over the elbow, keeping a border cell after tok.
+    out = strip_ansi(r.border_separator(width=120, ups=(39,), labels=(('tok', 29), ('loc r/w', 33))))
+    assert out[28:31] == superscript('tok')
+    assert out[31] == '─'
+    assert out[32:39] == superscript('loc r/w')
+    assert ELLIPSIS not in out
+
+
+def _label_runs(stripped: str, texts: list[str]) -> dict[str, tuple[int, int]]:
+    'Inclusive (start, end) index of each rendered label, keyed by text.'
+    spans = {}
+    for text in texts:
+        for form in (superscript(text), superscript(LABEL_ABBREVIATIONS.get(text, text))):
+            i = stripped.find(form)
+            if i >= 0:
+                spans[text] = (i, i + len(form) - 1)
+                break
+    return spans
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+def test_labels_gap_only_for_displaced(r: borders.BorderRenderer, method: str) -> None:
+    texts = ['tok', 'loc read/write']
+    for elbow in range(60, 100, 3):
+        for tok_anchor in range(70, 96, 3):
+            for loc_anchor in range(tok_anchor + 1, 100, 4):
+                anchors = {'tok': tok_anchor - 1, 'loc read/write': loc_anchor - 1}
+                kwargs = {'width': 120, 'downs': (elbow,), 'labels': (('tok', tok_anchor), ('loc read/write', loc_anchor))}
+                out = strip_ansi(getattr(r, method)(**kwargs))
+                assert len(out) == 120
+                spans = _label_runs(out, texts)
+                ordered = sorted(spans.items(), key=lambda kv: kv[1])
+                for (t1, (_, e1)), (t2, (s2, _)) in zip(ordered, ordered[1:]):
+                    anchored = spans[t1][0] == anchors[t1] and s2 == anchors[t2]
+                    # Touching is allowed only when no gapped full position existed;
+                    # the sweep test below pins that labels then stay whole.
+                    assert anchored or s2 - e1 >= 2 or ELLIPSIS not in out, f'{kwargs}: {out}'
+                    assert s2 > e1, f'{kwargs}: {out}'
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+def test_label_that_fits_at_anchor_is_at_anchor(r: borders.BorderRenderer, method: str) -> None:
+    for elbow in range(60, 100, 3):
+        for tok_anchor in range(70, 96, 3):
+            for loc_anchor in range(tok_anchor + 1, 100, 4):
+                kwargs = {'width': 120, 'downs': (elbow,), 'labels': (('tok', tok_anchor), ('loc r/w', loc_anchor))}
+                out = strip_ansi(getattr(r, method)(**kwargs))
+                for text, anchor in kwargs['labels']:
+                    room = next((i for i in range(anchor - 1, 120) if out[i] == '┬'), 120) - (anchor - 1)
+                    fits = out[anchor - 1] != '┬' and elbow != anchor and room >= len(text) and anchor < elbow
+                    others = [a for t, a in kwargs['labels'] if t != text]
+                    covered = any(abs(o - anchor) < 8 for o in others)
+                    if fits and not covered:
+                        assert out[anchor - 1:anchor - 1 + len(text)] == superscript(text), kwargs
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+def test_label_shown_whole_when_any_whole_position_is_reachable(r: borders.BorderRenderer, method: str) -> None:
+    # Whenever a whole `loc r/w` fits somewhere in the run left of the elbow or
+    # the run right of it (gapped or touching), the ellipsis form never shows.
+    for elbow in range(60, 100, 3):
+        for tok_anchor in range(70, 96, 3):
+            for loc_anchor in range(tok_anchor + 1, 100, 4):
+                kwargs = {'width': 120, 'downs': (elbow,), 'labels': (('tok', tok_anchor), ('loc r/w', loc_anchor))}
+                out = strip_ansi(getattr(r, method)(**kwargs))
+                left = elbow - 1 - (tok_anchor - 1 + 3)
+                right = 120 - elbow
+                reachable = loc_anchor < elbow and left >= 7 and loc_anchor + 7 > elbow - 7
+                if reachable or (loc_anchor >= elbow and right >= 7):
+                    assert ELLIPSIS not in out, f'{kwargs}: {out}'
+
+
+@pytest.mark.parametrize('method', ['border_top', 'border_separator', 'border_separator_dim'])
+@pytest.mark.parametrize('anchor', range(24, 29))
+def test_label_cut_by_elbow_with_no_free_position_is_whole_and_width_exact(r: borders.BorderRenderer, method: str, anchor: int) -> None:
+    # Elbows on every other column leave no elbow-free window for 'mem'; it is
+    # drawn whole at its anchor over the elbows it covers, and the line keeps
+    # its width.
+    downs = tuple(range(16, 38, 2))
+    out = getattr(r, method)(width=60, downs=downs, labels=(('mem', anchor),))
+    stripped = strip_ansi(out)
+    bare = strip_ansi(getattr(r, method)(width=60, downs=downs))
+    assert _visible_width(out) == 60
+    assert stripped[anchor - 1:anchor + 2] == superscript('mem')
+    assert stripped[:anchor - 1] == bare[:anchor - 1]
+    assert stripped[anchor + 2:] == bare[anchor + 2:]  # elbows it does not cover stay
+
+
+MAIN_ROW_LABELS = (('cpu', 40), ('mem', 46), ('time', 53))
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+@pytest.mark.parametrize('elbow', range(46, 49))
+def test_mem_label_present_for_elbow_at_each_mem_column(r: borders.BorderRenderer, method: str, elbow: int) -> None:
+    # The 3-column `mem` field at cols 46..48: an elbow at each of its columns
+    # must not drop or shorten the label.
+    out = getattr(r, method)(width=100, ups=(elbow,), labels=MAIN_ROW_LABELS)
+    stripped = strip_ansi(out)
+    assert _visible_width(out) == 100
+    assert superscript('mem') in stripped
+    assert ELLIPSIS not in stripped
+    assert not touching_labels(stripped, ['cpu', 'mem', 'time'])
+
+
+@pytest.mark.parametrize('method', ['border_separator', 'border_separator_dim'])
+def test_labels_never_touch_with_elbows_between_them(r: borders.BorderRenderer, method: str) -> None:
+    for elbow in range(38, 60):
+        out = strip_ansi(getattr(r, method)(width=100, ups=(elbow,), labels=MAIN_ROW_LABELS))
+        assert len(out) == 100
+        assert not touching_labels(out, ['cpu', 'mem', 'time']), out

@@ -38,6 +38,27 @@ curl -fsSL https://raw.githubusercontent.com/tmck-code/yet-another-statusline/ma
 curl -fsSL https://raw.githubusercontent.com/tmck-code/yet-another-statusline/main/ops/install.sh | YAS_NO_TTY=1 YAS_PYTHON=3.15 bash
 ```
 
+### Bleeding edge — the `dev` branch
+
+`dev` is the integration branch: changes land there first and are promoted to
+`main` once they have had some real-world use. Install it with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tmck-code/yet-another-statusline/dev/ops/install.sh | bash -s -- --dev
+```
+
+Or manually:
+
+```bash
+claude plugin marketplace add tmck-code/yet-another-statusline#dev
+claude plugin install yas@yet-another-statusline
+claude -p "/yas:init"
+```
+
+The installer pins the marketplace to the selected ref, so re-running the
+normal `main` one-liner switches an existing install back to the stable branch.
+`YAS_REF=<branch-or-tag>` is equivalent to `--dev` for scripted installs.
+
 ### Upgrading — the `yas/` layout move
 
 Everything YAS writes except `yas.toml` now lives under a single
@@ -95,7 +116,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 | Knob | Env var | Legacy alias | `yas.toml` key | Default |
 |------|---------|--------------|----------------|---------|
 | `max_width` | `YAS_MAX_WIDTH` | — | `[layout].max_width` | `140` |
-| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `false` |
+| `full_width` | `YAS_FULL_WIDTH` | — | `[layout].full_width` | `true` |
 | `soft_limit` | `YAS_SOFT_LIMIT` | — | `[tokens].soft_limit` | `150000` |
 | `token_window` | `YAS_TOKEN_WINDOW` | `STATUSLINE_TOKEN_WINDOW` | `[tokens].token_window` | `60` |
 | `theme` | `YAS_THEME` (also `--theme` CLI) | `CLAUDE_STATUSLINE_THEME` | `[appearance].theme` | `claude-dark` |
@@ -105,9 +126,11 @@ aliases when both are set — the aliases keep working but are deprecated.
 | `show_icons` | `YAS_SHOW_ICONS` | — | `[appearance.glyphs].show_icons` | `true` |
 | `context_state` | `YAS_CONTEXT_STATE` | — | `[context].state` | `false` |
 | `context_labels` | `YAS_CONTEXT_LABELS` | — | `[context].labels` | `Smart,Coasting,Foggy,Cooked,Dumb` |
-| `context_thresholds` | `YAS_CONTEXT_THRESHOLDS` | — | `[context].thresholds` | `25,50,70,90` |
+| `context_thresholds` | `YAS_CONTEXT_THRESHOLDS` | — | `[context].thresholds` | unset (see [Context markers](#context-state-word)) |
 | `show_render_time` | `YAS_SHOW_RENDER_TIME` | — | `[layout].show_render_time` | `false` |
 | `show_git_status` | `YAS_SHOW_GIT_STATUS` | — | `[layout].show_git_status` | `true` |
+| `show_cost` | `YAS_SHOW_COST` | — | `[layout].show_cost` | `"auto"` |
+| `context_bar_max_width` | `YAS_CONTEXT_BAR_MAX_WIDTH` | — | `[layout].context_bar_max_width` | `60` |
 | `show_tool_uses` | `YAS_SHOW_TOOL_USES` | — | `[layout].show_tool_uses` | `false` |
 | `show_tokens_over_time` | `YAS_SHOW_TOKENS_OVER_TIME` | — | `[layout].show_tokens_over_time` | `false` |
 | `labels` | `YAS_LABELS` | — | `[layout].labels` | `false` |
@@ -129,13 +152,15 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 #### Behaviour notes
 
-- **`single_width`** — orthogonal boolean that folds double-width dynamic content (wide emoji, CJK in branch names/paths) to width-1; combinable with any `glyph_mode`. The statusline's own glyphs are already width-1, so column geometry is preserved.
+- **`single_width`** — orthogonal boolean that replaces emoji (U+1F300–U+1FAFF) in dynamic content with `·` plus a space, so column geometry is preserved; combinable with any `glyph_mode`. CJK and other wide characters are kept and counted as 2 columns.
 - **`show_icons`** — when `false`, drops essentially every icon/glyph the statusline draws, including the top-left home/folder glyph. The exceptions — glyphs that still render — are the task-plan checkboxes, the subagent status markers, and the box/border and workflow structural glyphs (frame, sparkline blocks, separators, row markers). Text and numbers still render; only the glyph beside each is omitted, and column/border alignment is preserved. `true` by default, preserving current behaviour.
-- **`full_width`** — when `true`, makes the box fill the terminal and ignore `max_width`.
+- **`full_width`** — when `true` (the default), makes the box fill the terminal and ignore `max_width`. Set it to `false` for `max_width` to take effect.
 - **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.
 - **`show_git_status`** — when `false`, skips `git status` entirely and shows no modified/untracked/deleted/renamed counts next to the branch (the branch name still shows). On by default. When on, counts are cached for 5 s per repo, shared across sessions, and invalidated early when `.git/index`, `HEAD` or the branch ref changes.
-- **`show_tool_uses`** — when `true`, adds a row (wide layout only) under the tokens/cost band, listing per-tool `tool_use` counts.
-- **`show_tokens_over_time`** — when `true`, adds a full-width "tokens over time" row (wide layout only) under the tokens/cost band, showing the `t/m` rate and live sparkline. The trailing column of the tokens/cost row always shows skills + plugins; the sparkline is opt-in via this row.
+- **`show_cost`** — `"auto"` (the default), `true` or `false`. Controls the cost cell on the first row (wide layout only). `"auto"` shows cost only when Claude Code's input has no `rate_limits`. Values simulated by the `[rate_limits]` config do not count. Cost is the first cell dropped from the first row when space is short, so `true` does not guarantee that it is visible. There is no CLI flag.
+- **`context_bar_max_width`** — the widest the context bar may be, in cells (every layout). The default is `60`. Values under `15` act as `15`. In the wide layout the bar is on the second row, and takes free width up to this value before the skills + plugins cell gets more than its minimum. Width that no cell uses stays blank at the right of the row. There is no CLI flag.
+- **`show_tool_uses`** — when `true`, adds a row (wide layout only) under the context row, listing per-tool `tool_use` counts.
+- **`show_tokens_over_time`** — when `true`, adds a full-width "tokens over time" row (wide layout only) under the context row, showing the `t/m` rate and live sparkline. This setting alone controls the row.
 - **`labels`** — when `true`, paints small superscript field captions into the border/separator rows (wide layout only). **Note:** this is a different knob from `[context].labels`, which is the five-word state list — see [Context state word](#context-state-word). The two share a key name but live in different sections and take different types.
 - **`justify`** — when `true`, aligns fields into columns instead of packing them left (wide layout only).
 - **`show_day_stats`** — when `true` (the default), shows today's cumulative token and cost totals alongside the session's, as `session/day` pairs. **Note:** this key lives under **`[tokens]`**, not `[layout]`, unlike the other display toggles.
@@ -150,25 +175,79 @@ aliases when both are set — the aliases keep working but are deprecated.
 
 ### Context state word
 
-`context_state` adds a morphing word to the context line that names how full the
+`context_state` adds a morphing word to the context bar that names how full the
 context window is — `Smart → Coasting → Foggy → Cooked → Dumb` — so you can read
 the state at a glance instead of doing percentage math. It is **off by default**;
 enable it with `YAS_CONTEXT_STATE=1` or `[context].state = true`.
 
-The word is tinted with the same threshold colour as the context bar and sits
-just before it; in a narrow box it sheds first (the bar and percentage stay).
+The context bar holds its own text, and is the same in every layout. The token count and the
+percentage are normally at its right end (see below). The bar's full length is the auto-compact
+window. A window larger than the context window is reduced to the context
+window. You set it with `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the
+`modelSettings.<id>.autoCompactWindow` setting or the `autoCompactWindow`
+setting, checked in that order. The percentage uses the same value.
+
+If you set none (or `auto`), the length is the context window, up to 400K. For a
+model with a larger window, the length is the window that Claude Code reports
+through `used_percentage`, worked out from that percentage and the token count.
+It is 400K until usage is high enough to tell: a window other than 400K is used
+from a minimum percentage: 5% for the full window, and more for a window in between
+(12% for 450K). Without
+`used_percentage` it is 400K, or the full window once the token count is clearly
+past 400K.
+
+A thin vertical marker is drawn at each of four token counts:
+
+- half of `soft_limit`
+- `soft_limit`
+- 50% of the bar's full length
+- 75% of the bar's full length
+
+The four counts are used in ascending order. The band colours and the state word
+change at the same counts, compared with the used tokens. Two examples with a
+`soft_limit` of 150,000:
+
+| Bar length | Markers |
+|---|---|
+| 200K | 75K, 100K, 150K |
+| 400K | 75K, 150K, 200K, 300K |
+| 1M | 75K, 150K, 500K, 750K |
+
+When two counts are equal, one marker is drawn and the word between them is
+never shown. In the 200K example, 150K occurs twice and `Cooked` is skipped.
+The markers are drawn even when `context_state` is off; that option controls the
+word only.
+
+The fill advances in eighths of a cell: the cell at the leading edge is drawn as
+a partial block. A cell that holds text cannot be partial, so it is filled once
+the fill reaches half of it.
+
+Markers win over text: no text is drawn on a marker's cell.
+
+- The token count and percentage are at the right end. If they would cover a
+  marker there, the percentage is dropped.
+- If the token count alone would still cover a marker, it moves left, into the
+  right-most space between markers (or between a marker and a bar end) that fits
+  it, leaving one cell free at the bar's ends.
+- The token count is always drawn. Only when no space fits it, on a very short
+  bar, is it drawn at the right end over a marker, which is then not visible.
+- The state word is drawn inside the bar, as near as possible to the current
+  state's marker (the first state starts at the left): usually just after it. It
+  leaves a blank beside the token count. If no space fits it, it is not drawn.
 
 - `context_labels` — exactly 5 comma-separated words (`Smart,Coasting,Foggy,Cooked,Dumb` by default).
-- `context_thresholds` — exactly 4 strictly-ascending integers in `1..99` (`25,50,70,90` by default), the start percentage of bands 2–5.
+- `context_thresholds` — optional. It replaces the four counts above with your own: exactly 4 strictly-ascending positive integers, in tokens, for example `75000,100000,150000,180000`. These are the start of states 2–5.
 
-The percentage driving the word is YAS's **soft-limit fill ratio** (the same
-basis as the context bar), so the word and the bar always agree — the word turns
-`Dumb` exactly as the bar fills toward the compaction `soft_limit`.
+Older versions read `context_thresholds` as percentages of `soft_limit`. A list
+in which every value is 99 or less is now ignored, and counted in the
+`⚠ yas.toml: N values ignored` row. The installer converts such a list in
+`yas.toml` to token counts, using the global `[tokens].soft_limit` (150,000 if
+unset). It does not convert `YAS_CONTEXT_THRESHOLDS`.
 
 > Credit: the state-word idea and its default labels/thresholds are ported from
 > [**Dumbometer**](https://github.com/MaximoCorrea1/dumbometer) by Maximo Correa
 > Rosas (MIT). See [`NOTICE`](NOTICE). Dumbometer maps the word to the *full
-> context window*; YAS maps it to the soft-limit fill ratio for bar consistency.
+> context window*; YAS changes it at the token counts listed above.
 
 ### `yas.toml`
 
@@ -179,6 +258,7 @@ template; copy it to `~/.claude/yas.toml` and uncomment what you want.
 
 ```toml
 [layout]
+full_width = false
 max_width = 140
 
 [tokens]
@@ -197,11 +277,88 @@ show_icons = true
 [context]
 state = false
 labels = ["Smart", "Coasting", "Foggy", "Cooked", "Dumb"]
-thresholds = [25, 50, 70, 90]
+# thresholds = [75000, 100000, 150000, 180000]
 
 [openspec]
 scan_depth = 1
+
+[agents]
+tree_max_height = 7
+finished_display_seconds = 30
+resource_usage = { cpu = "current", memory = "current", elapsed = "enabled" }
 ```
+
+Running Bash-tool commands are always collected and shown in the agents tree.
+There is no `[shell_commands]` table any more. A leftover `[shell_commands]`
+table is reported as an ignored key, and `ops/install.sh` comments out removed
+keys in an existing `yas.toml`.
+
+The agent section always draws a synthetic **main** row first, even when main is
+idle and there are no subagents. Each row shows the current activity (`Bash[...]`,
+`thinking`, `waiting` or the current tool call, with a leading status icon), then
+`cpu` / `mem` / `time` columns, right-aligned and 2 spaces apart. With
+`labels = true`, `cpu`, `mem` and `time` labels are drawn over the columns. The
+columns are dropped when they would leave a row too narrow.
+
+- `tree_max_height` (integer > 0, default 7) is the most rows the agent section
+  shows, counting the main row. Whole parent+children groups are dropped, oldest
+  first, to fit. A bad value falls back to the default and is reported as
+  `agents.tree_max_height`.
+- `finished_display_seconds` (number > 0, default 30) is how many seconds a
+  finished agent stays visible. It is a maximum: rows can still be dropped sooner
+  to fit `tree_max_height`. A bad value falls back to the default and is reported
+  as `agents.finished_display_seconds`.
+- `resource_usage` sets the resource columns. It can be an inline table or an
+  `[agents.resource_usage]` sub-table:
+  - `cpu`: `"current"` (CPU used since the previous refresh divided by wall time;
+    blank on the first refresh and after a PID is reused), `"average"` (total CPU
+    time divided by time since start) or `"disabled"`.
+  - `memory`: `"current"` or `"disabled"`.
+  - `elapsed`: `"enabled"` or `"disabled"`.
+  A bad value falls back to its default and is reported, for example as
+  `agents.resource_usage.cpu`. The old bool forms (`resource_usage = false`,
+  `cpu = true`) are rejected and reported.
+- Warn colours are fixed: CPU at or above 80 % and memory at or above 1024 MB.
+- A process belongs to a subagent when its command text equals a Bash call of that
+  subagent that has no result yet, or was run in the background. If several owners
+  have the same command, the call closest to the process start wins; two owners
+  whose calls are within 1 s of each other are indistinguishable, so the process
+  stays with main. Several commands under one owner are aggregated on its row
+  (CPU and memory summed, elapsed = longest).
+- A foreground command shows on its owner's row as `Bash[<live child>]`; `+N` counts
+  the further foreground commands. The `+N` is always visible: a long command is
+  cut inside the brackets (`Bash[cmd…] +N`).
+- Each running background command gets its own line directly under its owner
+  (main included), before the owner's child agents: that command's own cpu / mem /
+  time, then `├╌ bg[<live child>]` (`└╌` on the owner's last visible line) in the
+  command column, with a grey elbow. A long command is cut inside the brackets
+  (`bg[cmd…]`). The agent column shows only the `│` bars of tree lines that
+  continue to later agent rows. An owner with only background commands shows
+  `waiting` on its row. Command
+  lines count toward `tree_max_height` and are hidden before any agent row. They
+  follow the agent rows' column dropping: where the command column is not shown, no
+  command lines are shown either (the owner's totals stay).
+- A command whose work runs elsewhere has unknown cpu and mem, because the client
+  process's own numbers say nothing about the real work. That is any descendant of the
+  shell that is `docker` / `podman` (`exec`, `run`, `compose`, `attach`, `start -a/-i`),
+  `docker-compose`, `ssh` (any use except `-V` / `-h`) or `kubectl` (`exec`, `run`,
+  `attach`). They show as `?` on its line or row, with no warn colour, and an agent
+  row whose commands include one shows `?` for its cpu and mem totals. `time` is
+  unaffected. A column disabled in `[agents.resource_usage]` stays hidden.
+- An agent that finished its turn stays visible, as `waiting`, while it owns a running
+  background command, and its `bg` lines stay under it.
+- Activity text that is not a shell command (`waiting`, `thinking`, `Read[...]`,
+  results, ...) is drawn brighter than shell-command text.
+- Commands run under the session's own `claude` process are all shown. A session
+  can also be served by a second `claude` process (for example after Claude Code
+  parks it into a background daemon). That process is found through
+  `<config dir>/sessions/<pid>.json` (matching session id, `jobId` or
+  `parkedJobId`, and `procStart`). Its shells are shown only when the command
+  text equals an in-flight Bash call of this session. Background commands end
+  when their task notification arrives or a `TaskStop` / `KillShell` call names them.
+- The preview always follows the live child process, never a whole `&&` / `;` / `|`
+  chain. A leading `cd <path> &&` segment is dropped when a later command is shown.
+- Unknown `[agents]` keys are reported as `agents.<key>`.
 
 > **`yas.toml` requires Python 3.11+** — it is parsed with the stdlib `tomllib`.
 > On Python 3.10 the file is silently skipped; **environment variables work on
@@ -288,6 +445,7 @@ make test            # run pytest suite
 make demo            # animated demo at current terminal width
 make statusline/test # same as demo — use during development
 make demo/img        # render snapshots into demo/
+make demo/png-docker # PNG of one scenario via Docker: DEMO_ONLY=<scenario> make demo/png-docker
 make mon/run         # launch multi-session monitor TUI
 ```
 

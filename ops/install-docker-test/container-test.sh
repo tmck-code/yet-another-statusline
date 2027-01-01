@@ -3,7 +3,7 @@
 #
 # Proves ops/install.sh works end-to-end with NO jq anywhere (the stock image
 # ships no jq — the harness's own JSON reads go through a python one-liner too)
-# across three scenarios:
+# across four scenarios:
 #
 #   S1 (uv present): install.sh --wire-only provisions a private uv-managed
 #       CPython (the resolved ${YAS_PYTHON:-3.13} default — stable 3.13) under
@@ -15,6 +15,8 @@
 #       resolved default (3.13).
 #   S3 (uninstall):  install.sh --uninstall strips .statusLine AND removes both
 #       $CLAUDE_PLUGIN_ROOT/.python and $CLAUDE_PLUGIN_ROOT/.uv.
+#   S4 (upgrade):    install.sh --wire-only over a yas.toml that sets max_width
+#       adds full_width = false.
 #
 # NOTE: -e is intentionally omitted. install.sh and several probes below are
 # expected to exit non-zero on some branches; -e would abort mid-assertion. We
@@ -284,10 +286,35 @@ else
     fail "S3: uninstall did not fully round-trip"
 fi
 
+# === S4: upgrade with an existing max_width config ============================
+printf '\n############ S4: existing yas.toml upgrade ############\n'
+S4_CONFIG="$WORK/.claude-test-s4"
+mkdir -p "$S4_CONFIG"
+printf '[layout]\nmax_width = 100\n' > "$S4_CONFIG/yas.toml"
+S4_OUT=$(CLAUDE_PLUGIN_ROOT="$WORK" CLAUDE_CONFIG_DIR="$S4_CONFIG" bash "$WORK/ops/install.sh" --wire-only 2>&1)
+S4_RC=$?
+printf '%s\n' "$S4_OUT"
+printf '  install.sh exit code: %d\n' "$S4_RC"
+if [ "$S4_RC" -eq 0 ] && grep -q '^full_width = false' "$S4_CONFIG/yas.toml"; then
+    pass "S4: full_width = false added to the existing yas.toml"
+else
+    fail "S4: existing max_width config was not migrated"
+fi
+
+# === every scenario: the container has no terminal ============================
+printf '\n== No terminal-device errors in any scenario ==\n'
+for scenario in S1 S2 S3 S4; do
+    out_var="${scenario}_OUT"
+    case "${!out_var}" in
+        *"/dev/tty"*) fail "$scenario: output contains a terminal-device error" ;;
+        *) pass "$scenario: no terminal-device error" ;;
+    esac
+done
+
 # --- summary ------------------------------------------------------------------
 printf '\n== SUMMARY ==\n'
 if [ "$FAILS" -eq 0 ]; then
-    printf 'ALL SCENARIOS PASSED (S1, S2, S3)\n'
+    printf 'ALL SCENARIOS PASSED (S1, S2, S3, S4)\n'
     exit 0
 else
     printf '%d ASSERTION(S) FAILED\n' "$FAILS"

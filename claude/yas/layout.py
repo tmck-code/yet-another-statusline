@@ -2,40 +2,41 @@
 
 from __future__ import annotations
 
+import copy
 import time
-from typing import NamedTuple
+from typing import Callable, Collection, NamedTuple
 
 from yas.config import Config
+from yas.compact_window import auto_compact_window
 from yas.constants import (
+    CONTEXT_BAR_MIN_W,
+    SKILLS_CELL_MIN_W,
     _ANSI_RE,
     BOX_H,
     BOX_H_DASH4,
     BOX_V,
     BOX_V_DASH4,
+    SHELL_COL_GAP,
     CLR_WARN,
     CLR_WHITE_BRT,
     DEFAULT_SOFT_LIMIT,
     ELLIPSIS,
     GLYPH_CONFIG_WARN,
-    GLYPH_HOURGLASS,
     GLYPH_RENAMED,
     GLYPH_WF_DIVIDER,
-    NARROW_SIDE_BY_SIDE_MIN_WIDTH,
-    PLAN_ONELINE_MIN_W,
-    PLUGINS_TRAILING_MAX_W,
     RESET,
     SUBAGENT_DESC_FLOOR,
-    SUBAGENT_DISPLAY_CAP,
     SUBAGENT_NAME_MAX,
     SUBAGENT_ONELINE_MIN_W,
     SUBAGENT_RETENTION_SECONDS,
     SUBAGENT_STATS_ACTIVITY_GAP,
-    subagent_is_terminal,
-    subagent_status,
     SUBAGENT_TREE_PLAN_PAD,
     SUBAGENT_TREE_PLAN_WIDTH,
-    TOKENS_COST_MIN_WIDTH,
+    subagent_is_terminal,
+    subagent_status,
     TOPROW_JUSTIFY_OUTER_CAP,
+    TASKS_SIDE_AGENT_MIN_W,
+    TASKS_SIDE_MIN_WIDTH,
     TOOL_COUNTS_LABEL,
     TREE_PREFIX_BASE_W,
     TREE_PREFIX_STEP_W,
@@ -44,12 +45,17 @@ from yas.constants import (
     WORKFLOW_RUN_CAP,
 )
 from yas.info import SessionView, _fmt_elapsed_clock
+from yas.info.git import GitInfo
+from yas.info.shell_commands import MAIN_AGENT_ID, AgentUsage, ShellCommand
 from yas.info.subagents import (
+    Activity,
     RunningSubagent,
+    RunningSubagents,
     cap_tree_groups,
     read_last_prompt_ts,
     tree_order_full,
 )
+from yas.info.tasks import TaskList
 from yas.render.metrics import (
     subagent_cluster_field_offsets,
     subagent_cluster_width,
@@ -58,8 +64,14 @@ from yas.render.metrics import (
 )
 from yas.render.pill import Pill
 from yas.render.gradient import model_display
-from yas.renderer import Renderer
-from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, fmt_tok_fixed
+from yas.renderer import (
+    Renderer,
+    UsagePlan,
+    _ctx_used_tokens,
+    agent_status_parts,
+    clear_label_start,
+)
+from yas.render.text import _ansi_byte_offset, _visible_width, _token_offsets, clip_visible, cut_width, fmt_tok_fixed
 from yas.tokens import TickRecord
 
 # Characters that can start a dirty-status block in the plain-text path string.
@@ -70,14 +82,14 @@ _DIRTY_CHARS = frozenset('•*-' + GLYPH_RENAMED)
 # The branch-separator glyph used in path_git / path_git_compact.
 _BRANCH_SEP = '∈'   # U+2208 ELEMENT OF (plain Unicode, not PUA)
 
+# Visible width of the '  │  ' divider between top-row cells.
+_VSEP_W = 5
+
 
 class _TopRowShed(NamedTuple):
-    """Winning state from `build_wide`'s top-row shed ladder.
+    """Winning state from `build_wide`'s top-row shed ladder (`_shed_toprow`).
 
-    Every return point in `_resolve_toprow_shed` constructs one of these
-    explicitly, so the "does the loop always assign before use" question is
-    answered by the return type itself rather than left for a reader (or
-    mypy) to prove by tracing `break`/`continue` edges.
+    `line_path` is empty until the ladder has picked a path.
     """
     line_path:         str
     target_w:          int
@@ -90,12 +102,14 @@ class _TopRowShed(NamedTuple):
     cache_section_w:   int
     elapsed_content:   str
     elapsed_section_w: int
+    cost_content:      str
+    cost_section_w:    int
 
 
 class RowSpec:
     __slots__ = (
         'kind', 'content', 'bg_lead', 'bg_trail', 'pill_flush', 'ups', 'downs',
-        'pill', 'pill_edge', 'right_pill', 'labels',
+        'pill', 'pill_edge', 'right_pill', 'labels', 'label_spans',
     )
 
     def __init__(
@@ -111,6 +125,9 @@ class RowSpec:
         pill_edge:  str = 'bottom',
         right_pill: str = '',
         labels:     list[tuple[str, int]] | None = None,
+        # One inclusive (lo, hi) column span per label. Non-empty keeps each
+        # label inside its span and off junctions ('separator_dim' only).
+        label_spans: list[tuple[int, int]] | None = None,
     ) -> None:
         self.kind       = kind
         self.content    = content
@@ -123,6 +140,7 @@ class RowSpec:
         self.pill_edge  = pill_edge
         self.right_pill = right_pill
         self.labels     = labels if labels is not None else []
+        self.label_spans = label_spans if label_spans is not None else []
 
 
 class LayoutSpec:
@@ -155,7 +173,7 @@ def append_error_row(rows: list[RowSpec], cfg: Config, width: int, r: Renderer) 
     text  = f'{GLYPH_CONFIG_WARN} yas.toml: {len(cfg.errors)} values ignored ({names})'
     avail = max(1, width - 4)  # inner content area between "│ " and " │"
     if _visible_width(text) > avail:
-        text = text[:avail - 1] + ELLIPSIS
+        text = cut_width(text, avail - 1) + ELLIPSIS
     bottom = rows.pop()  # the bottom_border RowSpec
     rows.append(RowSpec('separator_dim', ups=bottom.ups))
     rows.append(RowSpec('content', content=f'{CLR_WARN}{text}{RESET}'))
@@ -193,8 +211,10 @@ def _fit_column(line: str, col_w: int) -> str:
     """
     vis = _visible_width(line)
     if vis > col_w:
-        cut = _ansi_byte_offset(line, col_w)
-        return f'{line[:cut]}{RESET}'
+        # A wide char straddling the limit is dropped, so the cut may need a pad.
+        plain = cut_width(_ANSI_RE.sub('', line), col_w)
+        line  = f'{line[:_ansi_byte_offset(line, len(plain))]}{RESET}'
+        vis   = _visible_width(plain)
     if vis < col_w:
         return f'{line}{" " * (col_w - vis)}'
     return line
@@ -231,16 +251,23 @@ def zip_columns(
     return rows
 
 
+def subagent_cap(view: SessionView) -> int:
+    """Subagent rows allowed below main: `[agents] tree_max_height` counts the
+    main row, which every agent section renders first."""
+    return max(0, view.cfg.agents.tree_max_height - 1)
+
+
 def select_visible_cohort(
     visible_subs: list[RunningSubagent],
     cap: int,
     *,
     now: float | None = None,
+    retention: float = SUBAGENT_RETENTION_SECONDS,
 ) -> list[RunningSubagent]:
     """Apply retention, cascade-clear, then the display cap to a raw cohort.
 
     Retention: a terminal (non-running) row drops outright once
-    ``SUBAGENT_RETENTION_SECONDS`` have passed since its ``end_ts`` — a
+    ``retention`` seconds have passed since its ``end_ts`` — a
     maximum, not a guarantee; the cap below can still evict it sooner.
 
     Cascade clear: once a parent reaches any terminal status, every
@@ -258,11 +285,13 @@ def select_visible_cohort(
     """
     if now is None:
         now = time.time()
+    if cap <= 0:  # `cap_tree_groups` always keeps one root
+        return []
 
     visible_subs = [
         sub for sub in visible_subs
         if not subagent_is_terminal(subagent_status(sub))
-        or now - sub.end_ts <= SUBAGENT_RETENTION_SECONDS
+        or now - sub.finished_ts <= retention
     ]
 
     by_id: dict[str, RunningSubagent] = {}
@@ -297,6 +326,14 @@ def select_visible_cohort(
     # evicted while a finished child (later timestamp) lingers and fills the
     # cap's slice.
     return cap_tree_groups(visible_subs, cap)
+
+
+def tree_columns_str(continues: tuple[bool, ...], active: tuple[bool, ...]) -> str:
+    'One `│`/`┊`/blank column per ancestor level: a vertical run while the ancestor has later siblings.'
+    return ''.join(
+        f'{CLR_WHITE_BRT}{(BOX_V if act else BOX_V_DASH4) if cont else " "}{RESET}'
+        for cont, act in zip(continues, active)
+    )
 
 
 def subagent_cells(
@@ -348,10 +385,7 @@ def subagent_cells(
         visible_subs,
     ):
         own_h = BOX_H if own_active else BOX_H_DASH4
-        cols = ''.join(
-            f'{CLR_WHITE_BRT}{(BOX_V if active else BOX_V_DASH4) if cont else " "}{RESET}'
-            for cont, active in zip(ancestor_continues, ancestor_active)
-        )
+        cols   = tree_columns_str(ancestor_continues, ancestor_active)
         elbow  = f'{CLR_WHITE_BRT}{"└" if last else "├"}{RESET}'
         branch = f'{CLR_WHITE_BRT}{"┬" if has_children else own_h}{RESET}'
         raw    = cols + elbow + branch
@@ -379,12 +413,28 @@ def tree_desc_content_width(cells: list[tuple[RunningSubagent, str, int]]) -> in
     return max((_visible_width(sub.description or '') for sub, _, _ in cells), default=0)
 
 
+def tree_duration_width(cells: list[tuple[RunningSubagent, str, int]]) -> int:
+    """Widest duration string across a tree cohort's visible rows.
+
+    `subagent_dur_str` is not fixed-width: it rolls from ``M:SS`` to
+    ``H:MM:SS`` at one hour, so a long-running agent's timer is two columns
+    wider than a fresh child's. Rendering each row's duration at its own
+    width pushes that row's elbow/name (and every column after it) two
+    columns right, which is exactly the ragged tree the cohort-wide value
+    prevents. `subagent_row` right-justifies every row's duration to this
+    measured width.
+    """
+    now = time.time()
+    return max((_visible_width(subagent_dur_str(sub, now)) for sub, _, _ in cells), default=0)
+
+
 def tree_columns(
     cells: list[tuple[RunningSubagent, str, int]],
     width: int,
     *,
     cluster_full_w: int = 0,
     model_w: int = 0,
+    dur_w: int = 0,
 ) -> tuple[int, int, int]:
     """Compute the (desc_col, stats_col, activity_col) anchors for tree-single rows.
 
@@ -413,6 +463,10 @@ def tree_columns(
     accounted for; past that, the description is held at its floor and the
     cluster starts shedding fields instead (see the "anchored" branch of
     `Renderer.subagent_row`).
+
+    ``dur_w`` is the cohort-wide duration-field width (see
+    `tree_duration_width`); when supplied, every row's front field is measured
+    at that width, matching the right-justified timer `subagent_row` paints.
     """
     now      = time.time()
     desc_col = 0
@@ -430,10 +484,10 @@ def tree_columns(
         # field after the name, where X is the run-state marker/separator
         # glyph (0 when model_w is 0, e.g. an empty cohort) — keep all of it
         # in lockstep with `subagent_row`'s own front_w formula.
-        dur_w      = _visible_width(subagent_dur_str(sub, now))
+        row_dur_w  = dur_w or _visible_width(subagent_dur_str(sub, now))
         model_gap  = 3 if model_w else 0  # ' X ' marker/separator ahead of the model field
         name_w     = min(_visible_width(subagent_type_label(sub)), SUBAGENT_NAME_MAX)
-        front_w    = dur_w + 1 + name_w + model_gap + model_w  # dur + ' ' + type + marker + model
+        front_w    = row_dur_w + 1 + name_w + model_gap + model_w  # dur + ' ' + type + marker + model
         desc_col   = max(desc_col, prefix_w + front_w + 1)  # +1: leading space of ' · '
 
     # Everything after `desc_col + 3` (the ' · ' before the description) is up
@@ -505,7 +559,18 @@ def tree_model_width(cells: list[tuple[RunningSubagent, str, int]]) -> int:
     return max((_visible_width(model_display(sub.model)) for sub, _, _ in cells), default=0)
 
 
-def tree_lines_width(cells: list[tuple[RunningSubagent, str, int]], per_agent: dict[str, tuple[int, int]]) -> int:
+def lines_for(view: SessionView, sub: RunningSubagent) -> tuple[int, int] | None:
+    """Self-scoped read/changed pair for one row, main thread included."""
+    if sub.agent_id == MAIN_AGENT_ID:
+        return view.tool_counts.main_lines
+    return view.tool_counts.per_agent.get(sub.jsonl_path)
+
+
+def tree_lines_width(
+    cells: list[tuple[RunningSubagent, str, int]],
+    per_agent: dict[str, tuple[int, int]],
+    main_lines: tuple[int, int] = (0, 0),
+) -> int:
     """Widest `fmt_tok` string any cohort row's read/changed count needs.
 
     Passed to `Renderer.subagent_row` as `tree_lines_w` so the Lines Read/
@@ -518,7 +583,7 @@ def tree_lines_width(cells: list[tuple[RunningSubagent, str, int]], per_agent: d
     """
     widths = []
     for sub, _, _ in cells:
-        pair = per_agent.get(sub.jsonl_path)
+        pair = main_lines if sub.agent_id == MAIN_AGENT_ID else per_agent.get(sub.jsonl_path)
         if pair is None:
             continue
         read, changed = pair
@@ -626,11 +691,16 @@ def build_workflow_rows(
             left_count   = (len(agents) + 1) // 2  # ceil: left column gets the extra agent
             left_agents  = agents[:left_count]
             right_agents = agents[left_count:]
+            dur_w        = tree_duration_width([(a, '', 0) for a in agents])
             for i in range(len(left_agents)):
-                left_raw = r.subagent_row(left_agents[i], half_w, twoline=True, session_inout=0)
+                left_raw = r.subagent_row(
+                    left_agents[i], half_w, twoline=True, session_inout=0, tree_dur_w=dur_w,
+                )
                 left_lines = [f'{ln}{" " * max(0, half_w - _visible_width(ln))}' for ln in left_raw.split('\n')]
                 if i < len(right_agents):
-                    right_raw = r.subagent_row(right_agents[i], half_w, twoline=True, session_inout=0)
+                    right_raw = r.subagent_row(
+                        right_agents[i], half_w, twoline=True, session_inout=0, tree_dur_w=dur_w,
+                    )
                     right_lines = [f'{ln}{" " * max(0, half_w - _visible_width(ln))}' for ln in right_raw.split('\n')]
                 else:
                     right_lines = [' ' * half_w] * len(left_lines)
@@ -647,13 +717,376 @@ def build_workflow_rows(
         if per_agent:
             agents        = run.agents[-WORKFLOW_AGENT_CAP:]  # most recent, chronological (first_timestamp asc)
             hidden_agents = run.agent_count - len(agents)
+            dur_w = tree_duration_width([(a, '', 0) for a in agents])
             for sub in agents:
-                for line in r.subagent_row(sub, inner, twoline=width > 100, session_inout=0).split('\n'):
+                for line in r.subagent_row(
+                    sub, inner, twoline=width > 100, session_inout=0, tree_dur_w=dur_w,
+                ).split('\n'):
                     out.append(RowSpec('content', content=line))
         out.append(RowSpec('content', content=r.workflow_summary(run, inner, hidden_agents=hidden_agents, show_icons=view.cfg.show_icons)))
     if hidden_runs > 0:
         out.append(RowSpec('content', content=f'{r.LABEL}+{hidden_runs} more workflows{r.R}'))
     return out
+
+
+# Shell data is best effort: an unreadable transcript/process table or a
+# malformed command entry must not take the statusline down. Anything else is
+# a real bug and should surface instead of silently emptying the section.
+_SHELL_LAYOUT_ERRORS = (OSError, ValueError, KeyError, TypeError)
+
+
+def usage_plan(
+    view: SessionView, r: Renderer, cells: list[tuple[RunningSubagent, str, int]],
+    *, labelled: bool, room: int, floor: int,
+    usage: dict[str, AgentUsage] | None = None, extra_ids: Collection[str] = (),
+) -> UsagePlan | None:
+    """Resource columns for the visible agent rows, or None to omit them.
+
+    None when no visible agent owns a process (or is thinking), or when the
+    columns would leave a row fewer than `floor` of its `room` columns (the
+    columns give way, never the row). `usage` overrides the default
+    per-subagent source with a pre-resolved map (the agents style, where the
+    main session also has a row). `extra_ids` are further keys of `usage` that
+    take a column value without being a row of `cells` (background command lines).
+    """
+    try:
+        ids = {sub.agent_id for sub, _, _ in cells} | set(extra_ids)
+        source = view.subagent_usage if usage is None else usage
+        picked = {aid: u for aid, u in source.items() if aid in ids}
+        plan = r.agent_usage_plan(picked, view.cfg.agents.resource_usage, labelled=labelled)
+    except _SHELL_LAYOUT_ERRORS:
+        return None
+    return plan if plan is not None and room - plan.width >= floor else None
+
+
+def attach_usage(lines: list[str], sub: RunningSubagent, plan: UsagePlan | None, row_w: int) -> list[str]:
+    'Pad each line of a row rendered at `row_w - plan.width` and append its resource block (blank except on the first line).'
+    if plan is None:
+        return lines
+    body = row_w - plan.width
+    gap = ' ' * SHELL_COL_GAP
+    own = plan.cells.get(sub.agent_id, plan.blank)
+    return [f'{_fit_column(line, body)}{gap}{own if i == 0 else plan.blank}' for i, line in enumerate(lines)]
+
+
+def attach_labels(
+    rows: list[RowSpec],
+    labels: list[tuple[str, int]],
+    *,
+    kind: str = 'separator_dim',
+    ups: tuple[int, ...] = (),
+) -> None:
+    """Put `labels` on the separator above the next rows, adding one if needed.
+
+    The label row doubles as the next section's rule when a separator already
+    sits directly above; an `ups` elbow means that separator belongs to the
+    previous section and a fresh one is required.
+    """
+    if rows and rows[-1].kind.startswith('separator') and not ups:
+        rows[-1].labels.extend(labels)
+    else:
+        rows.append(RowSpec(kind, ups=ups, labels=labels))
+
+
+def _activity_row(sub: RunningSubagent, usage: AgentUsage | None) -> RunningSubagent:
+    """Copy of `sub` with its status text set in `log_text` (the log column).
+
+    `with_activity` has already rewritten `last_activity` from live-process
+    ownership; `agent_status_parts` maps that activity plus live `usage` to the
+    one status string. The description is never touched.
+    """
+    text, suffix = agent_status_parts(sub.last_activity, usage)
+    if not text:
+        return sub
+    clone = copy.copy(sub)
+    clone.log_text = text
+    clone.log_suffix = suffix
+    return clone
+
+
+def main_agent_subagent(view: SessionView, usage: AgentUsage | None) -> RunningSubagent:
+    """Synthetic, `subagent_row`-compatible row for the main Claude session.
+
+    The name is `main` in both modes. The status goes through the same
+    `agent_status_text` formatter as a subagent row and lands in `log_text`:
+    a current non-Bash tool call or text reply, else a live Bash command
+    (`Bash[...] +N`), waiting on a live child, or thinking; a stale Bash call
+    still renders `Bash[...]`. A live usage state (command, waiting,
+    thinking) takes priority over a text reply.
+    """
+    activity = view.main_activity
+    row = RunningSubagent(
+        agent_type       = 'main',
+        description      = '',
+        billed_in        = 0,
+        output           = 0,
+        first_timestamp  = activity.first_ts or view.now,
+        model            = view.session.model_name,
+        total_input      = view.session.context_window.total_input_tokens,
+        last_activity    = activity.activity,
+        mtime            = activity.mtime or view.now,
+        agent_id         = MAIN_AGENT_ID,
+        status           = 'running',
+    )
+    live = usage is not None and bool(usage.command or usage.waiting or usage.thinking)
+    if activity.kind == 'text' and live:
+        row.last_activity = Activity('', '', {})
+    return _activity_row(row, usage)
+
+
+def agents_cells(
+    view: SessionView, visible_subs: list[RunningSubagent],
+) -> tuple[list[tuple[RunningSubagent, str, int]], dict[str, AgentUsage]]:
+    'Main first, then the visible subagents in tree order, with activity labels applied.'
+    usage = view.agent_usage
+    cells: list[tuple[RunningSubagent, str, int]] = [
+        (main_agent_subagent(view, usage.get(MAIN_AGENT_ID)), '', 0),
+    ]
+    cells.extend(
+        (_activity_row(sub, usage.get(sub.agent_id)), prefix, depth)
+        for sub, prefix, depth in subagent_cells(visible_subs)
+    )
+    return cells, usage
+
+
+TreeOrder = list[tuple[RunningSubagent, int, bool, bool, tuple[bool, ...], tuple[bool, ...], bool]]
+
+
+def command_stems(order: TreeOrder) -> dict[str, str]:
+    """Agent-column text of the command lines under main and under each agent.
+
+    Only the tree's vertical runs that continue past the line: one column per
+    ancestor level, the agent's own column (a run while the agent has later
+    siblings) and its children's column (a run while it has child agents).
+    Main has only the children's column. A column is solid when a live agent
+    still follows below it, as in `subagent_cells`.
+    """
+    stems = {MAIN_AGENT_ID: tree_columns_str((bool(order),), (any(entry[6] for entry in order),))}
+    for i, (sub, depth, last, has_children, continues, active, _) in enumerate(order):
+        later = False
+        child = False
+        for nxt in order[i + 1:]:
+            if nxt[1] < depth:
+                break
+            later = later or (nxt[1] == depth and nxt[6])
+        for nxt in order[i + 1:]:
+            if nxt[1] <= depth:
+                break
+            child = child or (nxt[1] == depth + 1 and nxt[6])
+        stems[sub.agent_id] = tree_columns_str(
+            continues + (not last, has_children), active + (later or child, child),
+        )
+    return stems
+
+
+def visible_commands(
+    view: SessionView, visible_subs: list[RunningSubagent], order: TreeOrder,
+) -> dict[str, tuple[ShellCommand, ...]]:
+    """Background commands to show, in tree order, within `[agents] tree_max_height`.
+
+    The height counts main, every agent row and every command line. Agent rows
+    are never given up for command lines: the lines take only the height the
+    agents leave over, and the ones last in tree order are hidden first.
+    """
+    try:
+        owned = view.background_commands
+    except _SHELL_LAYOUT_ERRORS:
+        return {}
+    budget = max(0, view.cfg.agents.tree_max_height - 1 - len(visible_subs))
+    out: dict[str, tuple[ShellCommand, ...]] = {}
+    for owner in (MAIN_AGENT_ID, *(entry[0].agent_id for entry in order)):
+        keep = owned.get(owner, ())[:budget]
+        if keep:
+            out[owner] = keep
+            budget -= len(keep)
+    return out
+
+
+def command_line_key(owner: str, index: int) -> str:
+    'Key of one command in the usage map the resource columns are planned from.'
+    return f'{owner}\0command{index}'
+
+
+def command_lines(
+    r: Renderer,
+    commands: dict[str, tuple[ShellCommand, ...]],
+    stems: dict[str, str],
+    plan: UsagePlan | None,
+    *, inner: int, stats_w: int, dur_w: int,
+) -> dict[str, list[str]]:
+    'Rendered command lines per owner, each exactly `inner` columns wide.'
+    out: dict[str, list[str]] = {}
+    for owner, cmds in commands.items():
+        out[owner] = [
+            _fit_column(r.command_row(
+                stems[owner],
+                cmd.line_text,
+                last=i == len(cmds) - 1,
+                content_width=inner, stats_w=stats_w, dur_w=dur_w,
+                resource=plan.cells.get(command_line_key(owner, i), plan.blank) if plan else '',
+                resource_w=plan.width if plan else 0,
+            ), inner)
+            for i, cmd in enumerate(cmds)
+        ]
+    return out
+
+
+def agents_rows(
+    view: SessionView, r: Renderer, width: int, visible_subs: list[RunningSubagent],
+    *, labelled: bool, per_agent: dict[str, tuple[int, int]], twoline: bool,
+    ups: tuple[int, ...] = (),
+) -> tuple[list[str], list[tuple[str, int]]]:
+    """Content rows for the agents style, plus separator labels.
+
+    Main is always the first row. Every row carries its current activity in the
+    description area and shares one resource-column plan (`cpu`/`mem`/`time`)
+    at the row's right end, so the numbers line up across main and subagents.
+
+    `ups` are the 1-indexed border columns holding `┴` elbows on the separator
+    that will carry the labels. A label slides within its own data column to
+    avoid them, because the border renderer would otherwise displace it away
+    from the column it names.
+    """
+    inner = width - 4
+    order = tree_order_full(visible_subs)
+    wanted = visible_commands(view, visible_subs, order) if twoline else {}
+    cells, usage = agents_cells(view, visible_subs)
+    command_usage = {
+        command_line_key(owner, i): AgentUsage.of((cmd,))
+        for owner, cmds in wanted.items() for i, cmd in enumerate(cmds)
+    }
+    plan = usage_plan(
+        view, r, cells, labelled=labelled, room=inner,
+        floor=max(SUBAGENT_ONELINE_MIN_W, oneline_right_floor(cells)),
+        usage={**usage, **command_usage}, extra_ids=command_usage.keys(),
+    )
+    uw      = plan.width if plan else 0
+    model_w = tree_model_width(cells)
+    dur_w   = tree_duration_width(cells)
+    name_w  = oneline_name_width(cells)
+    lines: list[str] = []
+    if twoline:
+        lines_w = tree_lines_width(cells, per_agent, view.tool_counts.main_lines)
+        cluster_w = subagent_cluster_width(lines_w)
+        desc_col, stats_col, activity_col = tree_columns(
+            cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w, dur_w=dur_w,
+        )
+        if desc_col + cluster_w > inner:
+            # The lines field does not fit after the front field: drop it (and
+            # its label) for the whole cohort, keeping the token count.
+            lines_w = 0
+            cluster_w = subagent_cluster_width(lines_w)
+            desc_col, stats_col, activity_col = tree_columns(
+                cells, inner - uw, cluster_full_w=cluster_w, model_w=model_w, dur_w=dur_w,
+            )
+        # The cluster must end inside the row. A cohort with no room for the
+        # description gives up its ' · ' columns, down to one space after the
+        # front field.
+        stats_col = min(stats_col, max(desc_col, inner - cluster_w))
+        # Where `subagent_row` ends the stats cluster, and so where the
+        # resource block and the command column of a command line start.
+        cmd_stats_w = min(inner, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
+        cmd_res_w   = uw if inner - cmd_stats_w >= uw else 0
+        if wanted and inner - cmd_stats_w - cmd_res_w - SUBAGENT_STATS_ACTIVITY_GAP < 1:
+            # No command column at this width: no command lines either.
+            wanted = {}
+        cmd_lines = command_lines(
+            r, wanted, command_stems(order), plan, inner=inner, stats_w=cmd_stats_w, dur_w=dur_w,
+        )
+        for sub, prefix, depth in cells:
+            lines.extend(r.subagent_row(
+                sub, inner, twoline=True, session_inout=0, stats_col=stats_col,
+                tree_prefix=prefix, tree_depth=depth, tree_single=True,
+                tree_desc_col=desc_col, tree_activity_col=activity_col,
+                tree_model_w=model_w, tree_lines_w=lines_w, tree_dur_w=dur_w,
+                lines=(view.tool_counts.main_lines if sub.agent_id == MAIN_AGENT_ID
+                       else per_agent.get(sub.jsonl_path)),
+                resource=plan.cells.get(sub.agent_id, plan.blank) if plan else '',
+                resource_w=uw,
+            ).split('\n'))
+            lines.extend(cmd_lines.get(sub.agent_id, ()))
+    else:
+        for sub, prefix, depth in cells:
+            lines.extend(attach_usage(
+                r.subagent_row(
+                    sub, inner - uw, twoline=False, session_inout=0,
+                    tree_prefix=prefix, tree_depth=depth,
+                    oneline_name_w=name_w, oneline_model_w=model_w,
+                    tree_dur_w=dur_w,
+                ).split('\n'),
+                sub, plan, inner,
+            ))
+    labels: list[tuple[str, int]] = [('agent', 11)] if labelled else []
+    if twoline and labelled:
+        # Label the main/subagent stats cluster ('· tok · read / changed') from
+        # the same anchors and offsets the rows use, so main-only and cohort
+        # layouts carry identical labels at identical columns.
+        tok_off, lines_off = subagent_cluster_field_offsets(lines_w)
+        # The offsets count from the cluster's leading space; the '·' anchor
+        # (`stats_col`) is one column to its right. 1-indexed field starts:
+        tok_start   = 3 + stats_col + tok_off - 1
+        lines_start = 3 + stats_col + lines_off - 1
+        # 'tokens' is one wider than its 5-column field: right-aligned by
+        # default, free to slide one column either side of the field. An elbow
+        # inside the field never shortens it: with no free start it keeps its
+        # preferred column and the border renderer draws it whole over the
+        # elbow (it abbreviates only to keep clear of another label).
+        lo, hi = tok_start - 1, tok_start
+        tok_at = clear_label_start(tok_start - 1, len('tokens'), lo, hi, ups)
+        labels.append(('tokens', tok_start - 1 if tok_at is None else tok_at))
+        if lines_w:
+            loc_at = clear_label_start(
+                lines_start, len('loc'), lines_start, lines_start + 2 * lines_w, ups,
+            )
+            labels.append(('loc', lines_start if loc_at is None else loc_at))
+    if plan is not None and labelled:
+        if twoline:
+            stats_w = max(0, activity_col - SUBAGENT_STATS_ACTIVITY_GAP)
+            labels.extend(plan.labels(3 + stats_w, ups))
+            # The activity text (icon, then command / status) starts two columns
+            # past the '·' that follows the resource block.
+            cmd_start = 3 + stats_w + uw + 3
+            cmd_at = clear_label_start(cmd_start, len('command'), cmd_start, cmd_start + 8, ups)
+            labels.append(('command', cmd_start if cmd_at is None else cmd_at))
+        else:
+            labels.extend(plan.labels(3 + inner - uw))
+    return lines, labels
+
+
+def _context_bar_painter(view: SessionView, r: Renderer, soft_limit: int) -> Callable[[int], str]:
+    """The context cell of every layout, as a function of the bar's cell width.
+
+    A width of 0 gives only what precedes the bar.
+    """
+    cfg = view.cfg
+    ctx = view.session.context_window
+    # Resolved once: it reads the settings file.
+    scale = auto_compact_window(
+        ctx.context_window_size, view.session.model.id,
+        _ctx_used_tokens(ctx), ctx.used_percentage,
+    )
+
+    def paint(bar_w: int) -> str:
+        return r.context_line(
+            ctx, bar_w, scale, soft_limit,
+            state_labels=cfg.context_labels if cfg.context_state else None,
+            state_thresholds=cfg.context_thresholds, show_icons=cfg.show_icons,
+        )
+
+    return paint
+
+
+def _context_bar_width(cfg: Config, avail: int) -> int:
+    """Cells the context bar takes out of `avail`, capped by
+    ``context_bar_max_width``."""
+    return max(0, min(max(CONTEXT_BAR_MIN_W, cfg.context_bar_max_width), avail))
+
+
+def _compact_context_cell(view: SessionView, width: int, r: Renderer, soft_limit: int) -> str:
+    """The context row of the narrow and medium layouts, with the same
+    1-column right margin as wide row 2."""
+    paint = _context_bar_painter(view, r, soft_limit)
+    return paint(_context_bar_width(view.cfg, width - 4 - _visible_width(paint(0))))
 
 
 def build_narrow(
@@ -677,7 +1110,7 @@ def build_narrow(
         session.model_name, session.rate_limits, max_right, effort_for_bg,
         show_icons=view.cfg.show_icons,
     )
-    line_context = r.context_line_compact(ctx, width - 3, soft_limit)
+    line_context = _compact_context_cell(view, width, r, soft_limit)
 
     pill: Pill | None = None
     if pill_pct:
@@ -686,8 +1119,10 @@ def build_narrow(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
     spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
     if pill_pct:
         rows: list[RowSpec] = [
@@ -704,75 +1139,22 @@ def build_narrow(
             RowSpec('content', content=full),
             RowSpec('separator_dim'),
         ]
-    # Plan + subagent side-by-side (narrow tier). Declarative cross-column
-    # precedence (highest retained first): 1 subagent timer/tokens/LOC,
-    # 2 plan timers/tickboxes/numbers, 3 subagent type/model, 4 plan item
-    # name, 5 remaining subagent fields (activity/log). Both `task_row`
-    # (non-compact) and `subagent_row`'s oneline form already shed their OWN
-    # elastic field (item name; type/model then emergency-ellipsis) ahead of
-    # their own protected fields as their column narrows, and the activity/
-    # log segment (item 5) is opportunistic — it only appears with >=12 cols
-    # of slack past the token field, so at these column widths it is already
-    # absent in practice. What's left to drive here is the split between the
-    # two columns: give the subagent column its untruncated (type+model
-    # visible in full) floor first, so the plan column's item name is what
-    # shrinks under pressure (4 sheds before 3) — matching the required
-    # "plan item name -> subagent type+model" drop order.
-    side_by_side = False
-    tail_ups: tuple[int, ...] = ()
-    if tasks.is_visible() and visible_subs:
-        inner = width - 4
-        avail = inner - 3  # minus the '  │  '-style one-space-each-side divider
-        cells = subagent_cells(visible_subs)
-        right_floor = oneline_right_floor(cells)
-        if width >= NARROW_SIDE_BY_SIDE_MIN_WIDTH:
-            side_by_side = True
-            right_w = min(right_floor, avail - PLAN_ONELINE_MIN_W)
-            right_w = max(right_w, SUBAGENT_ONELINE_MIN_W)
-            left_w  = avail - right_w
-            divider_col = 3 + left_w + 1  # 1-indexed visual column of the │
-            left_lines  = r.task_row(tasks, left_w)
-            name_w  = oneline_name_width(cells)
-            model_w = tree_model_width(cells)
-            right_lines = [
-                r.subagent_row(sub, right_w, twoline=False, session_inout=0,
-                                tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                oneline_model_w=model_w)
-                for sub, prefix, depth in cells
-            ]
-            div_color = r.grad_at(divider_col - 1, width, fill=fill)
-            divider   = f'{div_color}{BOX_V}{RESET}'
-            rows.append(RowSpec('separator_dim', downs=(divider_col,)))
-            for line in zip_columns(left_lines, right_lines, left_w, right_w, divider):
-                rows.append(RowSpec('content', content=line))
-            tail_ups = (divider_col,)
-
-    if not side_by_side:
-        if tasks.is_visible():
-            for line in r.task_row(tasks, width - 4, compact=True):
-                rows.append(RowSpec('content', content=line))
-            rows.append(RowSpec('separator_dim'))
-        if visible_subs:
-            cells = subagent_cells(visible_subs)
-            name_w = oneline_name_width(cells)
-            model_w = tree_model_width(cells)
-            for sub, prefix, depth in cells:
-                for line in r.subagent_row(sub, width - 4, twoline=width > 100, session_inout=0,
-                                           stats_col=100 if width >= 125 else None,
-                                           tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                           oneline_model_w=model_w).split('\n'):
-                    rows.append(RowSpec('content', content=line))
-            rows.append(RowSpec('separator_dim'))
+    if tasks.is_visible():
+        for line in r.task_row(tasks, width - 4, compact=True):
+            rows.append(RowSpec('content', content=line))
+        rows.append(RowSpec('separator_dim'))
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent={}, twoline=True,
+    )
+    if labels:
+        attach_labels(rows, labels)
+    rows.extend(RowSpec('content', content=line) for line in lines)
+    rows.append(RowSpec('separator_dim'))
     wf_rows = build_workflow_rows(view, width, r, per_agent=False)
     if wf_rows:
         rows.extend(wf_rows)
-        rows.append(RowSpec('separator_dim', ups=tail_ups))
-        tail_ups = ()
-    if tail_ups:
-        # No workflow rows to close the divider's elbow: fold the closing ┴
-        # into the context line's own leading edge via a bare separator_dim,
-        # matching the wide layout's pending_ups pattern.
-        rows.append(RowSpec('separator_dim', ups=tail_ups))
+        rows.append(RowSpec('separator_dim'))
     rows.append(RowSpec('content', content=line_context))
     rows.append(RowSpec('bottom_border'))
     append_error_row(rows, view.cfg, width, r)
@@ -797,7 +1179,7 @@ def build_medium(
     pill_anchor, pill_shift = r._model_anchor_pair(session.model_name) if pill_pct else ((0,0,0), (0,0,0))
 
     git          = view.git
-    line_context = r.context_line_compact(ctx, width - 3, soft_limit)
+    line_context = _compact_context_cell(view, width, r, soft_limit)
 
     max_right    = max(8, width // 2)
     rate_text, right_text, right_w = r.model_right_section_compact(
@@ -836,24 +1218,23 @@ def build_medium(
     tasks     = view.tasks
     subagents = view.subagents
     last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
     rows: list[RowSpec] = [top_row, content_row, sep_row]
     if tasks.is_visible():
         for line in r.task_row(tasks, width - 4):
             rows.append(RowSpec('content', content=line))
         rows.append(RowSpec('separator_dim'))
-    if visible_subs:
-        cells = subagent_cells(visible_subs)
-        name_w = oneline_name_width(cells)
-        model_w = tree_model_width(cells)
-        for sub, prefix, depth in cells:
-            for line in r.subagent_row(sub, width - 4, twoline=width > 100, session_inout=0,
-                                       stats_col=100 if width >= 125 else None,
-                                       tree_prefix=prefix, tree_depth=depth, oneline_name_w=name_w,
-                                       oneline_model_w=model_w).split('\n'):
-                rows.append(RowSpec('content', content=line))
-        rows.append(RowSpec('separator_dim'))
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent={}, twoline=True,
+    )
+    if labels:
+        attach_labels(rows, labels)
+    rows.extend(RowSpec('content', content=line) for line in lines)
+    rows.append(RowSpec('separator_dim'))
     wf_rows = build_workflow_rows(view, width, r, per_agent=False)
     if wf_rows:
         rows.extend(wf_rows)
@@ -865,6 +1246,940 @@ def build_medium(
     return spec
 
 
+SKILLS_LABEL = 'skills + plugins'
+
+# Left-to-right cell order of wide row 2: the only place the order is defined.
+# The tests also run ('context', 'tokens', 'loc', 'skills').
+WIDE_ROW2_ORDER: tuple[str, ...] = ('tokens', 'loc', 'context', 'skills')
+
+
+class _ContextRow(NamedTuple):
+    line: str
+    cols: tuple[int, ...]           # border columns of the cell dividers
+    labels: list[tuple[str, int]]   # for the separator above the row
+    spans: list[tuple[int, int]]    # the cell of each label
+
+
+def _context_row(
+    view: SessionView,
+    tick: TickRecord,
+    width: int,
+    r: Renderer,
+    soft_limit: int,
+    fill: float,
+) -> _ContextRow:
+    """Wide row 2: tokens, loc, context bar and skills+plugins cells, in
+    ``WIDE_ROW2_ORDER``.
+
+    The bar takes the available width up to ``cfg.context_bar_max_width``
+    while skills is held at ``SKILLS_CELL_MIN_W``; skills gets what is left
+    over, clipped with an ellipsis. The bar is never under ``CONTEXT_BAR_MIN_W``
+    while another cell is shown. When space is short it shrinks to that first,
+    then skills is dropped, then loc, then tokens. Space no cell uses is left
+    blank after the last cell.
+    """
+    session = view.session
+    usage   = view.transcript_usage
+    log     = tick.token_log
+    cfg     = view.cfg
+    context = _context_bar_painter(view, r, soft_limit)
+
+    skill_display = ','.join(s.split(':', 1)[-1] for s in view.skills.names)
+    # lstrip: the no-icons row margin is not needed inside a cell.
+    skills = r.plugins_skills(
+        len(view.skills.names), skill_display, session.workspace.plugins, show_icons=cfg.show_icons,
+    ).lstrip(' ')
+    # With nothing loaded the cell stays, blank, under its header.
+    blank_skills = not skills
+    if blank_skills:
+        skills = ' ' * (len(SKILLS_LABEL) if cfg.labels else SKILLS_CELL_MIN_W)
+    groups = r.tokens_cell(
+        usage.billed_in, usage.cache_read, usage.out,
+        log.day_in, log.day_cache_read, log.day_out,
+        session.session_id, cfg.show_day_stats, cfg.show_icons,
+    )
+    # Reading `view.tool_counts` forces its transcript scan on every wide render
+    # (design.md Decision 6).
+    loc = r.lines_cell(view.tool_counts.lines_read, view.tool_counts.lines_changed, cfg.show_icons)
+
+    sep_w     = 4   # '  │ '
+    group_ws  = [_visible_width(g) for g in groups]
+    tokens_w  = sum(group_ws) + 2
+    loc_w     = _visible_width(loc)
+    prefix_w  = _visible_width(context(0))   # badge and icon
+    row_w     = width - 4   # content width less a 1-column right margin
+    room      = row_w - prefix_w - CONTEXT_BAR_MIN_W
+    tok_need  = sep_w + tokens_w
+    loc_need  = sep_w + loc_w
+    skill_min = sep_w + SKILLS_CELL_MIN_W
+
+    show_tokens = tok_need <= room
+    show_loc    = tok_need + loc_need <= room
+    show_skills = tok_need + loc_need + skill_min <= room
+
+    fixed_w = (tok_need if show_tokens else 0) + (loc_need if show_loc else 0)
+    avail   = row_w - prefix_w - fixed_w - (skill_min if show_skills else 0)
+    bar_w   = _context_bar_width(cfg, avail)
+
+    spare = row_w - prefix_w - fixed_w - bar_w
+    if show_skills:
+        skills_room = spare - sep_w
+        skills      = skills[:skills_room] if blank_skills else clip_visible(skills, skills_room)
+        # Short content still holds the minimum, so justify cannot take it.
+        spare      -= sep_w + max(_visible_width(skills), SKILLS_CELL_MIN_W)
+    # Justify widens the two tokens gaps out of the cells no other cell took.
+    extra = 0
+    if show_tokens and cfg.justify and cfg.show_day_stats:
+        extra = max(0, min(spare, 2 * (r.JUSTIFY_PAD_CAP - 1)))
+    gap1, gap2 = 1 + (extra + 1) // 2, 1 + extra // 2
+    tokens = f'{groups[0]}{" " * gap1}{groups[1]}{" " * gap2}{groups[2]}'
+
+    shown = {'context': context(bar_w)}
+    if show_tokens:
+        shown['tokens'] = tokens
+    if show_loc:
+        shown['loc'] = loc
+    if show_skills:
+        shown['skills'] = skills
+    cells = [(name, shown[name]) for name in WIDE_ROW2_ORDER if name in shown]
+
+    line = cells[0][1]
+    cols: list[int] = []
+    for _, cell in cells[1:]:
+        col = _visible_width(line) + 5
+        cols.append(col)
+        line = f'{line}{r.vsep_block(col, width, fill=fill, leader=True)}{cell}'
+    if not cfg.labels:
+        return _ContextRow(line, tuple(cols), [], [])
+
+    # Each anchor comes from its own cell's start column; the separator moves a
+    # label that collides, within its cell.
+    cells_span = [(lo + 1, hi - 1) for lo, hi in zip([1, *cols], [*cols, width])]
+    labels: list[tuple[str, int]] = []
+    spans:  list[tuple[int, int]] = []
+
+    def place(label: str, anchor: int, cell: int) -> None:
+        labels.append((label, anchor))
+        spans.append(cells_span[cell])
+
+    def centred(label: str, text: str, start: int, fallback: int, cell: int) -> None:
+        slash = _ANSI_RE.sub('', text).find('/')
+        place(label, fallback if slash == -1 else start + slash - len(label) // 2, cell)
+
+    for i, ((name, _), start) in enumerate(zip(cells, [3, *(col + 2 for col in cols)])):
+        if name == 'tokens':
+            at = start
+            for label, group, group_w, gap in zip(('input', 'cache', 'output'), groups, group_ws, (gap1, gap2, 0)):
+                centred(label, group, at, at, i)
+                at += group_w + gap
+        elif name == 'loc':
+            place('loc', start - 1, i)
+            centred('r/w', loc, start, start - 1, i)
+        else:
+            place('context' if name == 'context' else SKILLS_LABEL, start, i)
+    return _ContextRow(line, tuple(cols), labels, spans)
+
+
+# NamedTuple, not a frozen dataclass: dataclass generates its methods at every process start.
+class _TopRowInputs(NamedTuple):
+    """Everything the top row is built from that does not change while shedding."""
+    view:      SessionView
+    r:         Renderer
+    width:     int
+    pill_pct:  int
+    git:       GitInfo
+    sess_cost: float
+    day_cost:  float
+    elapsed:   str
+    clear_str: str
+    cache_cd:  tuple[float, int] | None
+
+
+class _ShedState(NamedTuple):
+    """What the top row still shows at one rung of the shed ladder."""
+    include_7d: bool   # priority 6 — shed before the path shrinks
+    timer_mode: str    # priority 5
+    cache_on:   bool   # priority 2
+    model_form: str    # priority 1
+    cost_on:    bool
+
+
+def _clear_timer(view: SessionView) -> str:
+    clear_epoch = view.clear_epoch
+    if clear_epoch is None:
+        return ''
+    clear_ms = max(0.0, view.now - clear_epoch) * 1000
+    return _fmt_elapsed_clock(int(clear_ms))
+
+
+def _toprow_sections(inp: _TopRowInputs, state: _ShedState) -> _TopRowShed:
+    """Render every top-row section except the path (`line_path` is left empty)."""
+    view, r, session = inp.view, inp.r, inp.view.session
+    helper_5h, helper_7d, right_text, right_w = r.model_right_section(
+        session.model_name, session.model_thinking, session.rate_limits,
+        session.effort.level if session.thinking.enabled else '',
+        fast_mode=session.fast_mode, show_icons=view.cfg.show_icons,
+        include_7d=state.include_7d, model_form=state.model_form,
+    )
+    helper_5h_w = _visible_width(helper_5h)
+    has_7d      = bool(helper_7d)
+    helper_7d_w = _visible_width(helper_7d) if has_7d else 0
+    # Icons off + labels on: the `⁵ʰ`/`⁷ᵈ` window tags ride the top
+    # border, 2 glyph-columns wide, so each section's value needs a
+    # permanent 2-column reservation ahead of it (tag + one fill
+    # column) or `remain`/`used` reads flush against the tag at any
+    # width -- not just when `justify` happens to have spare slack
+    # to spend on it. Fold the reservation into the width budget
+    # here, unconditionally, so path sizing already leaves
+    # room for it rather than a later pass trying to claw it back.
+    tag_pad  = 2 if (view.cfg.labels and not view.cfg.show_icons) else 0
+    helper_w = helper_5h_w + tag_pad + (4 + helper_7d_w + tag_pad if has_7d else 0)
+
+    cache_content   = ''
+    cache_section_w = 0
+    if state.cache_on and inp.cache_cd is not None:
+        cache_content, cache_w = r.cache_section(*inp.cache_cd, show_icons=view.cfg.show_icons)
+        cache_section_w = _VSEP_W + cache_w
+
+    cost_content   = ''
+    cost_section_w = 0
+    if state.cost_on:
+        cost_content, cost_w = r.cost_section(inp.sess_cost, inp.day_cost, view.cfg.show_day_stats, show_icons=view.cfg.show_icons)
+        cost_section_w = _VSEP_W + 1 + cost_w
+
+    if state.timer_mode == 'full':
+        elapsed_content, elapsed_cw = r.elapsed_section(inp.elapsed, inp.clear_str, show_icons=view.cfg.show_icons)
+    elif state.timer_mode == 'clearonly':
+        elapsed_content, elapsed_cw = r.elapsed_section('', inp.clear_str, show_icons=view.cfg.show_icons)
+    else:
+        elapsed_content, elapsed_cw = '', 0
+    elapsed_section_w = (elapsed_cw + 3) if state.timer_mode != 'none' else 0
+
+    target_w = (inp.width - 4) - _VSEP_W - elapsed_section_w - helper_w - cache_section_w - cost_section_w - right_w
+    # The cache cell has one more leading space than cache_section_w
+    # counts. The pill row has a spare column for it; without a pill the
+    # gap before the model text needs it.
+    if cache_section_w and not inp.pill_pct:
+        target_w -= 1
+
+    return _TopRowShed(
+        '', target_w, right_w, right_text, helper_5h, helper_7d,
+        has_7d, cache_content, cache_section_w, elapsed_content, elapsed_section_w,
+        cost_content, cost_section_w,
+    )
+
+
+def _next_shed_before_path_shrinks(state: _ShedState, clear_str: str) -> _ShedState | None:
+    """Shed 7d, then the timer (one tier at a time). None when both are gone."""
+    if state.include_7d:
+        return state._replace(include_7d=False)
+    if state.timer_mode == 'full':
+        return state._replace(timer_mode='clearonly' if clear_str else 'none')
+    if state.timer_mode == 'clearonly':
+        return state._replace(timer_mode='none')
+    return None
+
+
+def _shed_toprow(inp: _TopRowInputs) -> _TopRowShed:
+    """Walk the top-row precedence ladder until the path fits.
+
+    HIGHEST retained first (dropped LAST): 1 five-hour token stats,
+    2 cache countdown, 3 branch name, 4 dir name, 5 session timer,
+    6 seven-day token stats, 7 changes (dirty), 8 commit. So the drop order
+    as width shrinks is: cost -> commit -> changes -> 7d -> timer -> dir ->
+    branch -> cache -> 5h. The cost cell (when `show_cost` allows one) is
+    dropped before anything else, leaving the row as it is without cost.
+    Priorities 3/4/7/8 (branch/dir/changes/commit) live
+    inside `Renderer.fit_path`'s own include/omit ladder (renderer.py) —
+    driven here in two phases so 6/5 (7d/timer) get a chance to shed
+    BEFORE the path itself starts shrinking past "commit+changes dropped,
+    dir still full width" (phase 1), and only fall to the path's own
+    compact -> branch-only -> glyph-only rungs (phase 2, `compact_only`)
+    once 7d and the timer are both gone. Cache (2) and the model pill (1)
+    are the last resorts, applied only once the path has hit its
+    glyph-only floor and there is still nothing left to shed.
+    """
+    view, r, session = inp.view, inp.r, inp.view.session
+    state = _ShedState(
+        include_7d = True,
+        timer_mode = 'full' if (inp.elapsed or inp.clear_str) else 'none',
+        cache_on   = inp.cache_cd is not None,
+        model_form = 'full',
+        cost_on    = view.cfg.show_cost is True or (view.cfg.show_cost == 'auto' and not session.has_rate_limits),
+    )
+
+    while True:
+        sections = _toprow_sections(inp, state)
+        target_w = sections.target_w
+
+        # Phase 1: try the path with dir still at full width (priorities 8/7
+        # — commit, then commit+changes — shed within this phase; the dir
+        # itself, priority 4, is not touched yet).
+        dirfull = (
+            r.path_git(session.short_pwd, inp.git, show_icons=view.cfg.show_icons),
+            r.path_git(session.short_pwd, inp.git, show_commit=False, show_icons=view.cfg.show_icons),
+            r.path_git(session.short_pwd, inp.git, show_commit=False, show_dirty=False, show_icons=view.cfg.show_icons),
+        )
+        # Cost is dropped before anything else, commit included.
+        if state.cost_on:
+            if _visible_width(dirfull[0]) <= target_w:
+                return sections._replace(line_path=dirfull[0])
+            state = state._replace(cost_on=False)
+            continue
+        fit = next((c for c in dirfull if _visible_width(c) <= target_w), None)
+        if fit is not None:
+            return sections._replace(line_path=fit)
+
+        # Dir-full path doesn't fit even with commit+changes dropped: shed
+        # the next lower-priority section (7d, then the timer) before
+        # letting the path itself shrink.
+        shed = _next_shed_before_path_shrinks(state, inp.clear_str)
+        if shed is not None:
+            state = shed
+            continue
+
+        # 7d and the timer are both gone; the path now degrades through its
+        # own compact -> branch-only -> glyph-only ladder (priorities 4, 3).
+        compact = r.fit_path(
+            session.short_pwd, inp.git, target_w, compact_only=True,
+            show_icons=view.cfg.show_icons,
+        )
+        if _visible_width(compact) <= target_w:
+            return sections._replace(line_path=compact)
+
+        # Even the glyph-only floor overflows: shed cache (2), then narrow
+        # the model pill (1) — the last resorts. The five-hour stats
+        # themselves are never dropped, only the pill around them.
+        if state.cache_on:
+            state = state._replace(cache_on=False)
+            continue
+        if state.model_form == 'full':
+            state = state._replace(model_form='short')
+            continue
+        # Nothing left to shed (extreme-narrow edge case): accept the
+        # glyph-only-floor overflow rather than fall through with no
+        # path at all — this is the guaranteed last resort.
+        return sections._replace(line_path=compact)
+
+
+class _Slack(NamedTuple):
+    """Extra columns each top-row section gets, and the 5h/7d separator gaps."""
+    path:     int = 0
+    elapsed:  int = 0
+    h5_left:  int = 0
+    h5_right: int = 0
+    h7_left:  int = 0
+    h7_right: int = 0
+    cache:    int = 0
+    cost:     int = 0
+    last:     int = 0
+    gap_5h:   int = 1
+    gap_7d:   int = 1
+
+
+def _split_slack(total_slack: int, n: int) -> list[int]:
+    """Split `total_slack` across `n` slots; only the last one is uncapped.
+
+    Cap every slot except the last at TOPROW_JUSTIFY_OUTER_CAP: without a cap,
+    `total_slack` scales linearly with `width` once nothing is being shed
+    (proven — see constants.py's docstring on this constant for the empirical
+    A/B evidence), so an equal N-way split turns into several
+    individually-growing, uncapped blank runs scattered across the row. Any
+    slack a capped slot can't absorb rolls forward into the LAST slot (ahead of
+    the model pill) instead of widening its own run — so there is at most one
+    uncapped run in this row, not N of them.
+    """
+    extra_per, remainder = divmod(total_slack, n)
+    extras: list[int] = []
+    rollover = 0
+    for i in range(n):
+        share = extra_per + (1 if i < remainder else 0) + rollover
+        if i < n - 1:
+            capped   = min(TOPROW_JUSTIFY_OUTER_CAP, share)
+            rollover = share - capped
+            extras.append(capped)
+        else:
+            extras.append(share)  # last slot: uncapped, absorbs all rollover
+    return extras
+
+
+def _justify_slack(shed: _TopRowShed, total_slack: int, tagged: bool) -> _Slack:
+    """Distribute horizontal slack across the active top-row sections
+    (path, [elapsed], 5h, [7d], [cache], [cost], last-slot).
+
+    `tagged` is labels on with icons off: the window tags need outer padding.
+    """
+    has_elapsed = shed.elapsed_section_w > 0
+    has_cache   = shed.cache_section_w > 0
+    n = 3 + (1 if has_elapsed else 0) + (1 if shed.has_7d else 0) + (1 if has_cache else 0) + (1 if shed.cost_section_w else 0)
+    extras = iter(_split_slack(total_slack, n))
+    path    = next(extras)
+    elapsed = next(extras) if has_elapsed else 0
+
+    # Spend each helper section's slack first as inter-stat breathing room
+    # (separators widen from 1 toward a 3-char cap, symmetric within the
+    # section), then centre whatever remains as outer padding. The section's
+    # total width is unchanged — inner growth is matched by outer shrink — so
+    # the divider columns are unaffected. The 5h section has two
+    # separators (countdown↔pct, pct↔trend); 7d has one (pct↔trend).
+    # Window tags (icons off): `⁵ʰ`/`⁷ᵈ` ride the top border right after
+    # each section's leading ┬ (see `_usage_labels`), so `remain`'s own
+    # anchor -- the value's real first column -- must clear the tag's 2
+    # glyph-columns or the anchor lands on a column the tag already wrote,
+    # dropping the label outright. Route ALL of this section's slack to
+    # outer padding (skip the inner-gap widening) so there's always
+    # room; symmetric outer padding also reads better than a lopsided
+    # inner gap in labelled-no-icon mode.
+    h5_extra = next(extras)
+    gap_5h   = 1 if tagged else 1 + min(2, h5_extra // 2)   # ≤3; both 5h separators at this width
+    h5_outer = h5_extra if tagged else h5_extra - 2 * (gap_5h - 1)
+    h5_left  = h5_outer // 2
+    gap_7d   = 1
+    h7_left  = h7_right = 0
+    if shed.has_7d:
+        h7_extra = next(extras)
+        gap_7d   = 1 if tagged else 1 + min(2, h7_extra)    # ≤3; the single 7d separator
+        h7_outer = h7_extra if tagged else h7_extra - (gap_7d - 1)
+        # RHS has 2 more built-in spaces than LHS (sep_rate trailing=1 vs
+        # explicit-space+cache_vsep-lead=3), so bias the split left by 1.
+        h7_left  = (h7_outer + 2) // 2
+        h7_right = h7_outer - h7_left
+    cache = next(extras) if has_cache else 0
+    cost  = next(extras) if shed.cost_section_w else 0
+    return _Slack(
+        path=path, elapsed=elapsed, h5_left=h5_left, h5_right=h5_outer - h5_left,
+        h7_left=h7_left, h7_right=h7_right, cache=cache, cost=cost, last=next(extras),
+        gap_5h=gap_5h, gap_7d=gap_7d,
+    )
+
+
+def _floor_tag_room(slack: _Slack, has_7d: bool) -> _Slack:
+    """Structural floor for the window tags, not a by-product of slack.
+
+    The `⁵ʰ`/`⁷ᵈ` tags are 2 glyph-columns wide, so `remain`/`used`'s own
+    anchor -- the value's real first column -- must clear both of those PLUS
+    one more column, or the border reads `┬⁷ᵈused` with the tag and label
+    flush against each other (or worse, the anchor lands on a column the tag
+    already wrote and the label is dropped outright). Unconditional -- this is
+    NOT gated on `justify`/slack: with `justify` off (or with zero slack),
+    `h5_left`/`h7_left` never get a chance to earn this room from the N-way
+    split, so the base 2 columns has to be added here regardless. The width
+    budget already reserved space for it (`tag_pad` folded into `helper_w`
+    before path sizing), so this never needs to borrow or grow the row.
+    """
+    h7_left = max(slack.h7_left, 2) if has_7d else slack.h7_left
+    return slack._replace(h5_left=max(slack.h5_left, 2), h7_left=h7_left)
+
+
+def _pad_path(line_path: str, extra: int) -> str:
+    """Widen `line_path` by `extra` columns.
+
+    With a git block, half goes before the ∈ separator, half after the
+    branch/commit and before the dirty-status indicator (or at the end when
+    absent). Without one, simple append.
+    """
+    plain = _ANSI_RE.sub('', line_path)
+    sep_i = plain.find(_BRANCH_SEP)
+    if sep_i == -1:
+        return f'{line_path}{" " * extra}'
+    dirty_i = _dirty_block_offset(plain, sep_i)
+    # Split: half before ∈, half before dirty (or at end).
+    left  = extra // 2
+    right = extra - left
+    # Byte offsets in the ANSI string for the two insertion points.
+    b_sep = _ansi_byte_offset(line_path, sep_i)
+    if dirty_i == -1:
+        return line_path[:b_sep] + ' ' * left + line_path[b_sep:] + ' ' * right
+    b_dirt = _ansi_byte_offset(line_path, dirty_i)
+    return line_path[:b_sep] + ' ' * left + line_path[b_sep:b_dirt] + ' ' * right + line_path[b_dirt:]
+
+
+def _dirty_block_offset(plain: str, sep_i: int) -> int:
+    """Index of the ' ' that starts the dirty block after the ∈ separator, or -1.
+
+    The leading-space requirement keeps a '-' inside a branch name from matching.
+    """
+    for i in range(sep_i + 1, len(plain) - 1):
+        if plain[i] == ' ' and plain[i + 1] in _DIRTY_CHARS:
+            return i
+    return -1
+
+
+def _balance_elapsed(content: str, section_w: int, extra: int) -> tuple[str, int]:
+    """Centre the elapsed cell, giving it `extra` more columns.
+
+    `content` may already carry asymmetric leading padding baked in by the
+    renderer's fixed-width `rjust` (elapsed_section right-justifies to a
+    constant cell width). Strip that baked-in run of leading spaces and fold it
+    back into the slack pool before splitting, so the TOTAL whitespace either
+    side of the visible digits ends up balanced -- not just the slack added
+    here. This applies even with no slack: a sibling section (e.g. `fit_path`
+    crossing a growth threshold) can consume the entire row's slack in the same
+    pass, while the elapsed cell's own baked-in asymmetry is still present and
+    otherwise never gets corrected.
+    """
+    plain      = _ANSI_RE.sub('', content)
+    baked_left = len(plain) - len(plain.lstrip(' '))
+    if baked_left:
+        b_end   = _ansi_byte_offset(content, baked_left)
+        content = content[:b_end].rstrip(' ') + content[b_end:]
+    total_pad = baked_left + extra
+    if not total_pad:
+        return content, section_w
+    # Ceiling on the left: an odd `total_pad` biases the extra column ahead of
+    # `clear` rather than into the clear<->session gap, keeping the leading
+    # margin from reading thinner than the section's other outer paddings.
+    left = (total_pad + 1) // 2
+    return f'{" " * left}{content}{" " * (total_pad - left)}', section_w + extra
+
+
+def _justify_toprow(inp: _TopRowInputs, shed: _TopRowShed) -> tuple[_TopRowShed, _Slack]:
+    """Apply `cfg.justify` to the shed result: widened path, helpers and elapsed.
+
+    Falls through silently when there is no slack (D3).
+    """
+    cfg         = inp.view.cfg
+    tagged      = cfg.labels and not cfg.show_icons
+    total_slack = shed.target_w - _visible_width(shed.line_path)
+    slack       = _Slack()
+    if cfg.justify and total_slack > 0:
+        slack = _justify_slack(shed, total_slack, tagged)
+        if slack.gap_5h != 1 or slack.gap_7d != 1:
+            # `_rate_helpers` always computes BOTH helpers regardless of
+            # `include_7d` (that gate lives in the caller, `model_right_section`,
+            # not here) -- so unconditionally reassigning `helper_7d` from this
+            # call would resurrect a 7d section the shed loop already dropped
+            # for width (`has_7d=False`), and that resurrected text would leak
+            # straight into the helper text un-padded -- silently overflowing
+            # the row by the 7d section's full width. Only accept the widened
+            # helper_7d when 7d is actually still active.
+            helper_5h, helper_7d = inp.r._rate_helpers(
+                inp.view.session.rate_limits, slack.gap_5h, slack.gap_7d, show_icons=cfg.show_icons,
+            )
+            shed = shed._replace(helper_5h=helper_5h, helper_7d=helper_7d if shed.has_7d else shed.helper_7d)
+        if slack.path:
+            shed = shed._replace(line_path=_pad_path(shed.line_path, slack.path))
+    if tagged:
+        slack = _floor_tag_room(slack, shed.has_7d)
+    if cfg.justify and shed.elapsed_section_w > 0:
+        content, section_w = _balance_elapsed(shed.elapsed_content, shed.elapsed_section_w, slack.elapsed)
+        shed = shed._replace(elapsed_content=content, elapsed_section_w=section_w)
+    return shed, slack
+
+
+class _TopRow(NamedTuple):
+    """The assembled top row, with the columns its borders and labels need."""
+    middle:          str                 # path | [elapsed |] helper [| cache] [| cost]
+    path_w:          int
+    helper_w:        int
+    shed:            _TopRowShed         # justified sections; cache/cost already padded
+    padded_5h:       str
+    padded_7d:       str
+    path_div_col:    int
+    elapsed_div_col: int | None
+    sep_rate_col:    int | None
+    cache_div_col:   int | None
+    cost_div_col:    int | None
+
+    @property
+    def helper_anchor(self) -> int:
+        return self.elapsed_div_col if self.elapsed_div_col is not None else self.path_div_col
+
+    @property
+    def cols(self) -> tuple[int, ...]:
+        """Every │ in the content row must have a matching ┬/┴ on the borders
+        above and below."""
+        cols = (self.path_div_col, self.elapsed_div_col, self.sep_rate_col, self.cache_div_col, self.cost_div_col)
+        return tuple(c for c in cols if c is not None)
+
+
+def _assemble_top_row(inp: _TopRowInputs, shed: _TopRowShed, slack: _Slack, fill: float) -> _TopRow:
+    r, width, cfg     = inp.r, inp.width, inp.view.cfg
+    tagged            = cfg.labels and not cfg.show_icons
+    elapsed_section_w = shed.elapsed_section_w
+    path_w            = _visible_width(shed.line_path)
+
+    path_div_col = 3 + path_w + 2
+    vsep         = r.vsep_block(path_div_col, width, fill=fill, leader=True)
+
+    elapsed_div_col: int | None = None
+    elapsed_vsep = ''
+    if elapsed_section_w:
+        elapsed_div_col = path_div_col + elapsed_section_w
+        elapsed_vsep    = r.vsep_block(elapsed_div_col, width, fill=fill, leader=True, lead=1)
+
+    helper_anchor = elapsed_div_col if elapsed_div_col is not None else path_div_col
+
+    # Build the helper section from the 5h and (optional) 7d sub-sections.
+    # When 7d is active, join them with a proper vsep │ that receives ┬/┴ elbows.
+    # helper content starts at absolute col helper_anchor + 2 (one col for trailing
+    # space of the preceding vsep block; then content at +2 after that │ col).
+    padded_5h = shed.helper_5h
+    if slack.h5_left or slack.h5_right:
+        padded_5h = f'{" " * slack.h5_left}{padded_5h}{" " * slack.h5_right}'
+    sep_rate_col: int | None = None
+    sep_rate_vsep = ''
+    if shed.has_7d:
+        sep_rate_col  = helper_anchor + 2 + _visible_width(padded_5h) + 2
+        sep_rate_vsep = r.vsep_block(sep_rate_col, width, fill=fill, leader=True)
+    padded_7d = shed.helper_7d
+    if slack.h7_left or slack.h7_right:
+        padded_7d = f'{" " * slack.h7_left}{padded_7d}{" " * slack.h7_right}'
+    helper_text = f'{padded_5h}{sep_rate_vsep}{padded_7d}'
+    helper_w    = _visible_width(helper_text)
+
+    if slack.cache:
+        # Sibling cells (session/5h/7d) settle near a 3-column left margin
+        # after their vsep. cache_vsep's trailing already supplies 2 of
+        # those, so 1 more space matches the convention; the rest of the
+        # slack goes to the right, same as the "value hugs the divider,
+        # padding trails" shape the other cells converge on at this width.
+        # In icons-off/labels-on mode, `middle`'s own literal leading space
+        # (ahead of cache_vsep, below) plus cache_vsep's 2-space trailing
+        # already puts the value flush at the section's 2-column margin, so
+        # the extra column growing the left margin further would overshoot
+        # the value's target column relative to the `cache` border label --
+        # route it all to the right there instead.
+        left = 0 if tagged else min(slack.cache, 1)
+        shed = shed._replace(
+            cache_content   = f'{" " * left}{shed.cache_content}{" " * (slack.cache - left)}',
+            cache_section_w = shed.cache_section_w + slack.cache,
+        )
+
+    cache_div_col = helper_anchor + helper_w + _VSEP_W if shed.cache_section_w else None
+    cache_vsep    = r.vsep_block(cache_div_col, width, fill=fill, leader=False) if cache_div_col else ''
+
+    # The leading space before cache_vsep is the +1 in cache_div_col accounting.
+    middle = f'{shed.line_path}{vsep}'
+    if elapsed_section_w:
+        middle = f'{middle}{shed.elapsed_content}{elapsed_vsep}'
+    middle = f'{middle}{helper_text}'
+    if shed.cache_section_w:
+        middle = f'{middle} {cache_vsep}{shed.cache_content}'
+    cost_div_col: int | None = None
+    if shed.cost_section_w:
+        # Same shape as the cache cell: a space, a 2-space lead, then │.
+        cost_div_col = 3 + _visible_width(middle) + 3
+        left         = 0 if tagged else min(slack.cost, 1)
+        shed = shed._replace(
+            cost_content   = f'{" " * left}{shed.cost_content}{" " * (slack.cost - left)}',
+            cost_section_w = shed.cost_section_w + slack.cost,
+        )
+        middle = f'{middle} {r.vsep_block(cost_div_col, width, fill=fill, leader=False)}{shed.cost_content}'
+
+    return _TopRow(
+        middle, path_w, helper_w, shed, padded_5h, padded_7d,
+        path_div_col, elapsed_div_col, sep_rate_col, cache_div_col, cost_div_col,
+    )
+
+
+def _changes_labels(top: _TopRow) -> list[tuple[str, int]]:
+    """`changes`: over the git dirty block.
+
+    The dirty block sits at the right end of the path content (justify pads
+    before it, so it always abuts the path divider), leaving only a few fill
+    columns to its right — too few for the 7-glyph word. So RIGHT-align the
+    label to the dirty block's right edge (path content end, column
+    `2 + path_w`); it extends left over the branch fill and shows in full.
+    """
+    plain = _ANSI_RE.sub('', top.shed.line_path)
+    sep_i = plain.find(_BRANCH_SEP)
+    if sep_i == -1 or _dirty_block_offset(plain, sep_i) == -1:
+        return []
+    # +3, not +1: the dirty block's right edge is column `2 + path_w`, but the
+    # path's own trailing 2-space margin (baked into
+    # `path_div_col = 3 + path_w + 2`) sits between that edge and the divider --
+    # so a +1 anchor lands 2 columns short of flush against the ┬.
+    return [('changes', max(3, 2 + top.path_w - len('changes') + 3))]
+
+
+def _elapsed_labels(top: _TopRow, show_icons: bool, clear_str: str) -> list[tuple[str, int]]:
+    """Measured from the rendered timers.
+
+    With a clear timer the cell is [glyph, clear, session] (the clear-only
+    degradation tier drops the trailing session token); with no clear timer it
+    is just the session clock. `clear` is emitted ONLY when the clear timer is
+    displayed — never over a value that isn't there.
+    """
+    if not top.shed.elapsed_section_w:
+        return []
+    offsets = _token_offsets(_ANSI_RE.sub('', top.shed.elapsed_content))
+    base    = top.path_div_col + 2
+    if not clear_str:
+        return [('session', base + offsets[0])] if offsets else []
+    # When show_icons hides the leading GLYPH_CLEAR, the token walk starts one
+    # position later — index 0 is the clear value itself rather than the glyph
+    # — so clear/session shift left by one, mirroring `_usage_labels`.
+    shift = 0 if show_icons else -1
+    return [
+        (label, base + offsets[i + shift])
+        for label, i in (('clear', 1), ('session', 2))
+        if len(offsets) >= i + 1 + shift
+    ]
+
+
+def _usage_labels(top: _TopRow, show_icons: bool) -> list[tuple[str, int]]:
+    """5h and 7d cells: the window over the glyph, then one label per sub-value.
+
+    5h tokens are [glyph, …]: the full countdown form is
+    [glyph, (-h:mm), used%, burn-glyph, burn%] (distinguished by the
+    countdown's leading '('); the compact form is [glyph, used%, ∞] and
+    carries only `used`. When show_icons hides the leading glyph, the token
+    walk starts one position later — index 0 is the value itself rather than
+    the glyph — so the whole label sequence shifts left by one (`shift`).
+    """
+    labels: list[tuple[str, int]] = []
+    shift      = 0 if show_icons else -1
+    plain      = _ANSI_RE.sub('', top.padded_5h)
+    offsets    = _token_offsets(plain)
+    base       = top.helper_anchor + 2
+    burn_label = 'burn rate' if show_icons else 'rate'
+    # No icon to carry the "which window" cue (show_icons off): the window tag
+    # rides the top border itself, right after the section's own leading ┬, one
+    # column ahead of where the icon would have sat.
+    if not show_icons:
+        labels.append(('5h', top.helper_anchor + 1))
+    if offsets and show_icons:
+        labels.append(('5h', base + offsets[0]))
+    if offsets and len(offsets) >= 2 + shift:
+        second = plain[offsets[1 + shift]]
+        if second == '(':
+            labels.append(('remain', base + offsets[1 + shift]))
+            if len(offsets) >= 3 + shift:
+                labels.append(('used', base + offsets[2 + shift]))
+            if len(offsets) >= 4 + shift:
+                labels.append((burn_label, base + offsets[3 + shift]))
+        elif second != '∞':
+            labels.append(('used', base + offsets[1 + shift]))
+
+    if not top.shed.has_7d or top.sep_rate_col is None:
+        return labels
+    # 7d tokens: [glyph, used%, burn-glyph, burn%].
+    offsets = _token_offsets(_ANSI_RE.sub('', top.padded_7d))
+    base    = top.sep_rate_col + 2
+    if not show_icons:
+        labels.append(('7d', top.sep_rate_col + 1))
+    if not offsets:
+        return labels
+    if show_icons:
+        labels.append(('7d', base + offsets[0]))
+    if len(offsets) >= 2 + shift:
+        labels.append(('used', base + offsets[1 + shift]))
+    if len(offsets) >= 3 + shift:
+        labels.append((burn_label, base + offsets[2 + shift]))
+    return labels
+
+
+def _value_label(label: str, content: str, div_col: int) -> list[tuple[str, int]]:
+    """Anchor `label` on the value's own first glyph, so left-padding growth
+    doesn't drift it off the value.
+
+    Content starts 3 cols after the cell's divider col. +1 past the value's own
+    first column: the superscript glyph is visually narrower than the digit it
+    sits above, so nudging one column right centres it over the value.
+    """
+    offsets = _token_offsets(_ANSI_RE.sub('', content))
+    return [(label, div_col + 3 + offsets[0] + 1)] if offsets else []
+
+
+def _top_labels(view: SessionView, top: _TopRow, clear_str: str) -> list[tuple[str, int]]:
+    """Section labels (cfg.labels): superscript captions overlaid onto the top
+    border above the path/model row.
+
+    Each anchor is measured from the *rendered* content below it (ANSI
+    stripped, value token offsets), so a label's first glyph sits over the
+    value it names regardless of that value's width. Labels are appended
+    left-to-right; the border primitive truncates/drops them at any elbow,
+    corner, session id, or pill so a wrong column is cosmetic-only.
+    """
+    if not view.cfg.labels:
+        return []
+    show_icons = view.cfg.show_icons
+    labels = _changes_labels(top)
+    labels += _elapsed_labels(top, show_icons, clear_str)
+    labels += _usage_labels(top, show_icons)
+    if top.shed.cache_section_w and top.cache_div_col is not None:
+        labels += _value_label('cache', top.shed.cache_content, top.cache_div_col)
+    if top.cost_div_col is not None:
+        labels += _value_label('cost', top.shed.cost_content, top.cost_div_col)
+    return labels
+
+
+def _header_rows(
+    top: _TopRow, labels: list[tuple[str, int]], pill: Pill | None, last_extra: int, width: int,
+) -> list[RowSpec]:
+    """The top border and the path/model content row."""
+    shed = top.shed
+    if pill is not None:
+        return [
+            RowSpec('top_border', downs=top.cols, pill=pill, labels=labels),
+            RowSpec('content', content=f'{top.middle}{" " * last_extra}', right_pill=shed.right_text),
+        ]
+    # Measure with the cell widths rather than `middle` alone: the elapsed vsep
+    # is built with `lead=1` (4 visible cols, not the generic 5), so the sum
+    # must not count a full vsep for it -- otherwise right_text (which carries
+    # no trailing space of its own) lands flush against the closing border at
+    # widths 79-81 (ascii/justify).
+    pad = max(1, (width - 3) - (top.path_w + _VSEP_W + shed.elapsed_section_w + top.helper_w + shed.cache_section_w + (1 if shed.cache_section_w else 0) + shed.cost_section_w + shed.right_w))
+    return [
+        RowSpec('top_border', downs=top.cols, labels=labels),
+        RowSpec('content', content=f'{top.middle}{" " * pad}{shed.right_text}'),
+    ]
+
+
+class _SectionRows:
+    """Rows below row 2, with the elbow state threaded between sections.
+
+    The first separator after row 2 threads `ups` back into its cell dividers
+    and is drawn as the heavy "seam" marking the static->dynamic split. Only the
+    first one — later inter-section separators keep their normal style. When
+    nothing dynamic follows, no seam is drawn (the bottom border closes off).
+    """
+
+    def __init__(self, rows: list[RowSpec], pending_ups: tuple[int, ...]) -> None:
+        self.rows         = rows
+        self.pending_ups  = pending_ups
+        self.seam_pending = True
+
+    def sep_kind(self, normal: str) -> str:
+        if self.seam_pending:
+            self.seam_pending = False
+            return 'separator_seam'
+        return normal
+
+    def separator(self, view: SessionView, label: str, kind: str = 'separator_dim') -> None:
+        labels: list[tuple[str, int]] = [(label, 3)] if view.cfg.labels else []
+        self.rows.append(RowSpec(self.sep_kind(kind), ups=self.pending_ups, labels=labels))
+
+
+def _add_usage_sections(sections: _SectionRows, view: SessionView, tick: TickRecord, width: int, r: Renderer, fill: float) -> None:
+    """Tool-use counts row and "tokens over time" row."""
+    # Per-tool tool_use counts row (wide-only), directly under row 2.
+    # Full-width content with no internal │, so it threads no ┬/┴ of its
+    # own — the leading separator closes row 2's dividers.
+    # Zero-state (no counted tool uses since /clear): omit both rows, leave
+    # pending_ups intact so the next section inherits those ┴.
+    tc = view.tool_counts
+    if view.cfg.show_tool_uses and tc.counts:
+        sections.separator(view, TOOL_COUNTS_LABEL)
+        sections.rows.append(RowSpec('content', content=r.tool_counts_row(tc.counts, width, fill=fill)))
+        sections.pending_ups = ()
+
+    # Standalone "tokens over time" row (rate label + live sparkline), off by
+    # default (`cfg.show_tokens_over_time`).
+    if view.cfg.show_tokens_over_time:
+        sections.separator(view, 'tokens over time')
+        sections.rows.append(RowSpec('content', content=r.tokens_over_time(
+            tick.tok_rate, view.session.session_id, width, fill=fill, show_icons=view.cfg.show_icons,
+        )))
+        sections.pending_ups = ()
+
+
+def tasks_fit_beside_agents(width: int) -> bool:
+    'Whether a wide box of `width` columns has room for the task list next to the agent section.'
+    return width >= TASKS_SIDE_MIN_WIDTH
+
+
+def _add_agent_sections(
+    sections: _SectionRows, view: SessionView, subagents: RunningSubagents, tasks: TaskList,
+    width: int, r: Renderer, fill: float,
+) -> None:
+    """Agent rows (main first), with the task list to their left when it fits.
+
+    Every row carries its own command/thinking activity plus the shared
+    cpu/mem/time columns; there is no separate shell commands section. A box too
+    narrow for both columns omits the task list; it is never stacked.
+    """
+    last_prompt_ts = read_last_prompt_ts(view.session.session_id)
+    visible_subs   = subagents.visible(time.time(), last_prompt_ts, view.cfg.agents.finished_display_seconds)
+    visible_subs   = select_visible_cohort(
+        visible_subs, subagent_cap(view), retention=view.cfg.agents.finished_display_seconds,
+    )
+
+    if tasks.is_visible() and tasks_fit_beside_agents(width):
+        _add_split_section(sections, view, visible_subs, tasks, width, r, fill)
+        return
+    lines, labels = agents_rows(
+        view, r, width, visible_subs, labelled=view.cfg.labels,
+        per_agent=view.tool_counts.per_agent, twoline=True, ups=sections.pending_ups,
+    )
+    # Consume the seam slot even when the separator directly above already
+    # serves as the section rule (no token rows at this width).
+    attach_labels(sections.rows, labels, kind=sections.sep_kind('separator_dim'), ups=sections.pending_ups)
+    sections.rows.extend(RowSpec('content', content=line) for line in lines)
+    sections.pending_ups = ()
+
+
+def _add_split_section(
+    sections: _SectionRows, view: SessionView, visible_subs: list[RunningSubagent], tasks: TaskList,
+    width: int, r: Renderer, fill: float,
+) -> None:
+    """Task list (left) and agent rows (right), top-aligned around one divider.
+
+    The task column is as wide as its longest line, up to 45% of the box, and
+    never takes the agent column below `TASKS_SIDE_AGENT_MIN_W`.
+    """
+    inner   = width - 4
+    ceiling = min(SUBAGENT_TREE_PLAN_WIDTH, inner * 45 // 100, inner - 3 - TASKS_SIDE_AGENT_MIN_W)
+    content = plan_content_width(r.task_row(tasks, ceiling))
+    left_w  = min(content + SUBAGENT_TREE_PLAN_PAD, ceiling)
+    right_w = inner - 3 - left_w
+    divider_col = 3 + left_w + 1  # 1-indexed border column of the │
+    shift       = left_w + 3      # the right column starts this far into the content
+
+    # `agents_rows` lays out a box of its own: give it one whose content is
+    # `right_w` wide, then move its label columns (and the elbows it must
+    # avoid) between that box and this one.
+    lines, labels = agents_rows(
+        view, r, right_w + 4, visible_subs, labelled=view.cfg.labels,
+        per_agent=view.tool_counts.per_agent, twoline=True,
+        ups=tuple(col - shift for col in sections.pending_ups),
+    )
+    if view.cfg.labels:
+        labels = [('plan', 3), *((label, col + shift) for label, col in labels)]
+    sections.rows.append(RowSpec(
+        sections.sep_kind('separator_dim'), ups=sections.pending_ups, downs=(divider_col,), labels=labels,
+    ))
+    divider = f'{r.grad_at(divider_col - 1, width, fill=fill)}{BOX_V}{RESET}'
+    sections.rows.extend(
+        RowSpec('content', content=line)
+        for line in zip_columns(r.task_row(tasks, left_w), lines, left_w, right_w, divider)
+    )
+    sections.pending_ups = (divider_col,)
+
+
+def _add_closing_sections(
+    sections: _SectionRows, view: SessionView, openspec_bars: list[str], width: int, r: Renderer, fill: float,
+) -> None:
+    """Workflow cohort, openspec bars and the bottom border."""
+    # Workflow cohort: each visible run as a header / per-agent rows / summary
+    # block, after the subagent cohort and task row. The leading separator
+    # closes off any still-pending dividers so the plain content rows below
+    # carry no elbows.
+    wf_rows = build_workflow_rows(view, width, r, per_agent=True, fill=fill)
+    if wf_rows:
+        # Two-column workflow blocks embed a dashed column divider in every row,
+        # but it floats free of the frame — no ┬/┴ elbows thread it into the
+        # separator above the header or the border below the summary. The dashed
+        # bar reads as an internal hint rather than splitting the box in two.
+        sections.separator(view, 'workflow')
+        sections.rows.extend(wf_rows)
+        sections.pending_ups = ()
+
+    if not openspec_bars:
+        sections.rows.append(RowSpec('bottom_border', ups=sections.pending_ups))
+        return
+    sections.separator(view, 'specs', kind='separator')
+    sections.rows.extend(RowSpec('content', content=bar) for bar in openspec_bars)
+    sections.rows.append(RowSpec('bottom_border'))
+
+
+def _openspec_bars(changes: list[tuple[str, int, int]], width: int, r: Renderer) -> list[str]:
+    title_cap = max(10, width - 45)
+    title_w   = min(40, title_cap, max((len(n) for n, _, _ in changes), default=25))
+    return [r.openspec_bar(name, d, t, width, title_w) for name, d, t in changes]
+
+
 def build_wide(
     view: SessionView,
     tick: TickRecord,
@@ -873,14 +2188,10 @@ def build_wide(
     soft_limit: int = DEFAULT_SOFT_LIMIT,
 ) -> LayoutSpec:
     session   = view.session
-    usage     = view.transcript_usage
-    token_log = tick.token_log
-    tok_rate  = tick.tok_rate
     day_cost  = tick.day_cost
     sess_cost = view.session_cost
     subagents = view.subagents
     tasks     = view.tasks
-    skills    = view.skills
     changes   = view.changes
     elapsed   = view.elapsed
     git       = view.git
@@ -893,945 +2204,34 @@ def build_wide(
     pill_pct      = r._model_bg_pct(effort_for_bg)
     pill_anchor, pill_shift = r._model_anchor_pair(session.model_name) if pill_pct else ((0,0,0), (0,0,0))
 
-    skill_display = ','.join(s.split(':', 1)[-1] for s in skills.names)
-    session_inout = view.session_inout
+    openspec_bars = _openspec_bars(changes, width, r)
 
-    # `plugins_line` is computed ahead of `tokens_cost` below since it is now
-    # fed into that row as its trailing column (replacing the old in-row
-    # rate/sparkline leader, which moved to its own standalone `tokens_over_time`
-    # row further down).
-    plugins_line = r.plugins_skills(len(skills.names), skill_display, session.workspace.plugins, show_icons=view.cfg.show_icons)
-    # `plugins_line` now shares the tokens/cost row's trailing column rather
-    # than owning a full-width row of its own, so it is pre-clipped to
-    # `PLUGINS_TRAILING_MAX_W` (see constants.py for why this is a fixed cap,
-    # not `width - 3`). `tokens_cost` clips further still, to whatever
-    # narrower (or wider) width the column actually gets once the
-    # tokens/cost segments claim their share.
-    plugins_avail = min(width - 3, PLUGINS_TRAILING_MAX_W)
-    plugins_line  = clip_visible(plugins_line, plugins_avail)
-
-    # Reading `view.tool_counts` here forces its transcript scan on every wide
-    # render (previously only when `cfg.show_tool_uses` was on, for the
-    # per-tool row further down) — needed to feed the session-total lines
-    # read/changed segment into `tokens_cost` below. Accepted +2.9ms cost per
-    # design.md Decision 6. This cost can be amortized when transcripts are
-    # unchanged via the transcript cache (openspec/changes/cache-transcript-parses).
-    line_tokens, vsep_cols, _mark_col, tokens_min_w, has_lines_seg = r.tokens_cost(
-        usage.billed_in, usage.cache_read, usage.out,
-        token_log.day_in, token_log.day_cache_read, token_log.day_out,
-        sess_cost, day_cost, plugins_line,
-        session.session_id, width, fill, view.cfg.show_day_stats,
-        view.cfg.justify,
-        lines=(view.tool_counts.lines_read, view.tool_counts.lines_changed),
-        show_icons=view.cfg.show_icons,
+    cache_cd  = view.cache_countdown
+    clear_str = _clear_timer(view)
+    inp = _TopRowInputs(
+        view=view, r=r, width=width, pill_pct=pill_pct, git=git, sess_cost=sess_cost,
+        day_cost=day_cost, elapsed=elapsed, clear_str=clear_str, cache_cd=cache_cd,
     )
-    # The tokens │ [lines │] cost │ [skills+plugins] row is fixed-content-width:
-    # at the bottom of the wide band (box ~80-84) it cannot hold the tokens and
-    # cost columns without overflowing the box and detaching its │ from the
-    # ┬/┴ elbows. ``tokens_min_w`` is the exact content-aware floor reported
-    # by tokens_cost; below it (and below the worst-case constant) we drop the
-    # row and fall back to the compact context line the medium layout uses.
-    tokens_fits = width >= max(tokens_min_w, TOKENS_COST_MIN_WIDTH)
-
-    title_cap    = max(10, width - 45)
-    title_w      = min(40, title_cap, max((len(n) for n, _, _ in changes), default=25))
-    openspec_bars = [r.openspec_bar(name, d, t, width, title_w) for name, d, t in changes]
-
-    state_labels = view.cfg.context_labels if view.cfg.context_state else None
-    line_context = (
-        r.context_line(
-            ctx, width - 3, soft_limit, state_labels=state_labels,
-            state_thresholds=view.cfg.context_thresholds, show_icons=view.cfg.show_icons,
-            model_id=session.model.id,
-        )
-        if tokens_fits else
-        r.context_line_compact(ctx, width - 3, soft_limit)
-    )
-
-    spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
-    rows: list[RowSpec] = []
-
-    vsep_w = 5
-
-    # --- Declarative top-row precedence -----------------------------------
-    # HIGHEST retained first (dropped LAST): 1 five-hour token stats,
-    # 2 cache countdown, 3 branch name, 4 dir name, 5 session timer,
-    # 6 seven-day token stats, 7 changes (dirty), 8 commit. So the drop order
-    # as width shrinks is: commit -> changes -> 7d -> timer -> dir -> branch
-    # -> cache -> 5h. Priorities 3/4/7/8 (branch/dir/changes/commit) live
-    # inside `Renderer.fit_path`'s own include/omit ladder (renderer.py) —
-    # driven here in two phases so 6/5 (7d/timer) get a chance to shed
-    # BEFORE the path itself starts shrinking past "commit+changes dropped,
-    # dir still full width" (phase 1), and only fall to the path's own
-    # compact -> branch-only -> glyph-only rungs (phase 2, `compact_only`)
-    # once 7d and the timer are both gone. Cache (2) and the model pill (1)
-    # are the last resorts, applied only once the path has hit its
-    # glyph-only floor and there is still nothing left to shed.
-    cache_cd    = view.cache_countdown
-    clear_epoch = view.clear_epoch
-    clear_str   = ''
-    if clear_epoch is not None:
-        clear_ms  = max(0.0, view.now - clear_epoch) * 1000
-        clear_str = _fmt_elapsed_clock(int(clear_ms))
-
-    include_7d = True          # priority 6 — shed before the path shrinks
-    timer_mode = 'full' if (elapsed or clear_str) else 'none'  # priority 5
-    cache_on   = cache_cd is not None                          # priority 2
-    model_form = 'full'                                        # priority 1
-
-    def _resolve_toprow_shed() -> _TopRowShed:
-        # Closes over `session`, `git`, `r`, `view`, `elapsed`, `clear_str`,
-        # `cache_cd`, `width`, `vsep_w` from the enclosing `build_wide` scope;
-        # `include_7d`/`timer_mode`/`cache_on`/`model_form` are the mutable
-        # shed state, local to this call.
-        include_7d_ = include_7d
-        timer_mode_ = timer_mode
-        cache_on_   = cache_on
-        model_form_ = model_form
-
-        while True:
-            helper_5h, helper_7d, right_text, right_w = r.model_right_section(
-                session.model_name, session.model_thinking, session.rate_limits,
-                session.effort.level if session.thinking.enabled else '',
-                fast_mode=session.fast_mode, show_icons=view.cfg.show_icons,
-                include_7d=include_7d_, model_form=model_form_,
-            )
-            helper_5h_w = _visible_width(helper_5h)
-            has_7d      = bool(helper_7d)
-            helper_7d_w = _visible_width(helper_7d) if has_7d else 0
-            # Icons off + labels on: the `⁵ʰ`/`⁷ᵈ` window tags ride the top
-            # border, 2 glyph-columns wide, so each section's value needs a
-            # permanent 2-column reservation ahead of it (tag + one fill
-            # column) or `remain`/`used` reads flush against the tag at any
-            # width -- not just when `justify` happens to have spare slack
-            # to spend on it. Fold the reservation into the width budget
-            # here, unconditionally, so path sizing (below) already leaves
-            # room for it rather than a later pass trying to claw it back.
-            _tag_pad    = 2 if (view.cfg.labels and not view.cfg.show_icons) else 0
-            helper_w    = helper_5h_w + _tag_pad + (4 + helper_7d_w + _tag_pad if has_7d else 0)
-
-            cache_content   = ''
-            cache_section_w = 0
-            if cache_on_ and cache_cd is not None:
-                _cache_txt, _cache_w = r.cache_section(*cache_cd, show_icons=view.cfg.show_icons)
-                cache_content   = _cache_txt
-                cache_section_w = vsep_w + _cache_w
-
-            if timer_mode_ == 'full':
-                elapsed_content, _elapsed_cw = r.elapsed_section(elapsed, clear_str, show_icons=view.cfg.show_icons)
-            elif timer_mode_ == 'clearonly':
-                elapsed_content, _elapsed_cw = r.elapsed_section('', clear_str, show_icons=view.cfg.show_icons)
-            else:
-                elapsed_content, _elapsed_cw = '', 0
-            elapsed_section_w = (_elapsed_cw + 3) if timer_mode_ != 'none' else 0
-
-            target_w = (width - 4) - vsep_w - elapsed_section_w - helper_w - cache_section_w - right_w
-
-            # Phase 1: try the path with dir still at full width (priorities 8/7
-            # — commit, then commit+changes — shed within this phase; the dir
-            # itself, priority 4, is not touched yet).
-            _dirfull_candidates = (
-                r.path_git(session.short_pwd, git, show_icons=view.cfg.show_icons),
-                r.path_git(session.short_pwd, git, show_commit=False, show_icons=view.cfg.show_icons),
-                r.path_git(session.short_pwd, git, show_commit=False, show_dirty=False, show_icons=view.cfg.show_icons),
-            )
-            _dirfull_fit = next((c for c in _dirfull_candidates if _visible_width(c) <= target_w), None)
-            if _dirfull_fit is not None:
-                return _TopRowShed(
-                    _dirfull_fit, target_w, right_w, right_text, helper_5h, helper_7d,
-                    has_7d, cache_content, cache_section_w, elapsed_content, elapsed_section_w,
-                )
-
-            # Dir-full path doesn't fit even with commit+changes dropped: shed
-            # the next lower-priority section (7d, then the timer) before
-            # letting the path itself shrink.
-            if include_7d_:
-                include_7d_ = False
-                continue
-            if timer_mode_ == 'full':
-                timer_mode_ = 'clearonly' if clear_str else 'none'
-                continue
-            if timer_mode_ == 'clearonly':
-                timer_mode_ = 'none'
-                continue
-
-            # 7d and the timer are both gone; the path now degrades through its
-            # own compact -> branch-only -> glyph-only ladder (priorities 4, 3).
-            _compact_path = r.fit_path(
-                session.short_pwd, git, target_w, compact_only=True,
-                show_icons=view.cfg.show_icons,
-            )
-            if _visible_width(_compact_path) <= target_w:
-                return _TopRowShed(
-                    _compact_path, target_w, right_w, right_text, helper_5h, helper_7d,
-                    has_7d, cache_content, cache_section_w, elapsed_content, elapsed_section_w,
-                )
-
-            # Even the glyph-only floor overflows: shed cache (2), then narrow
-            # the model pill (1) — the last resorts. The five-hour stats
-            # themselves are never dropped, only the pill around them.
-            if cache_on_:
-                cache_on_ = False
-                continue
-            if model_form_ == 'full':
-                model_form_ = 'short'
-                continue
-            # Nothing left to shed (extreme-narrow edge case): accept the
-            # glyph-only-floor overflow rather than fall through with no
-            # path at all — this is the guaranteed last resort.
-            return _TopRowShed(
-                _compact_path, target_w, right_w, right_text, helper_5h, helper_7d,
-                has_7d, cache_content, cache_section_w, elapsed_content, elapsed_section_w,
-            )
-
-    _shed = _resolve_toprow_shed()
-    line_path         = _shed.line_path
-    target_w          = _shed.target_w
-    right_w           = _shed.right_w
-    right_text        = _shed.right_text
-    helper_5h         = _shed.helper_5h
-    helper_7d         = _shed.helper_7d
-    has_7d            = _shed.has_7d
-    cache_content     = _shed.cache_content
-    cache_section_w   = _shed.cache_section_w
-    elapsed_content   = _shed.elapsed_content
-    elapsed_section_w = _shed.elapsed_section_w
-
-    path_w = _visible_width(line_path)
-
-    # Justify: distribute horizontal slack evenly across active top-row sections
-    # (path, [elapsed], 5h, [7d], [cache], last-slot). Gate on cfg.justify and
-    # total_slack > 0; fall through silently when total_slack == 0 (D3).
-    total_slack = target_w - path_w
-    path_extra = elapsed_extra = h5_left = h5_right = h7_left = h7_right = cache_extra = last_extra = 0
-    # `_has_elapsed` is needed both inside the slack-distribution block below
-    # (to size the N-way split) and afterward for the baked-in-padding
-    # rebalance, which must run even when total_slack <= 0 -- so compute it
-    # once, unconditionally, ahead of the slack gate.
-    _has_elapsed = elapsed_section_w > 0
-    if view.cfg.justify and total_slack > 0:
-        _has_cache   = cache_section_w > 0
-        _N           = 3 + (1 if _has_elapsed else 0) + (1 if has_7d else 0) + (1 if _has_cache else 0)
-        _extra_per   = total_slack // _N
-        _remainder   = total_slack % _N
-        # Cap every slot except the last at TOPROW_JUSTIFY_OUTER_CAP: without
-        # a cap, `total_slack` scales linearly with `width` once nothing is
-        # being shed (proven — see constants.py's docstring on this constant
-        # for the empirical A/B evidence), so an equal N-way split turns into
-        # several individually-growing, uncapped blank runs scattered across
-        # the row. Any slack a capped slot can't absorb rolls forward into
-        # the LAST slot (`last_extra`, ahead of the model pill) instead of
-        # widening its own run — so there is at most one uncapped run in this
-        # row, not N of them.
-        _extras      = []
-        _rollover    = 0
-        for i in range(_N):
-            _share = _extra_per + (1 if i < _remainder else 0) + _rollover
-            if i < _N - 1:
-                _capped   = min(TOPROW_JUSTIFY_OUTER_CAP, _share)
-                _rollover = _share - _capped
-                _extras.append(_capped)
-            else:
-                _extras.append(_share)  # last slot: uncapped, absorbs all rollover
-        _idx         = 0
-        path_extra   = _extras[_idx]
-        _idx += 1
-        if _has_elapsed:
-            elapsed_extra = _extras[_idx]
-            _idx += 1
-        # Spend each helper section's slack first as inter-stat breathing room
-        # (separators widen from 1 toward a 3-char cap, symmetric within the
-        # section), then centre whatever remains as outer padding. The section's
-        # total width is unchanged — inner growth is matched by outer shrink — so
-        # the divider columns below are unaffected. The 5h section has two
-        # separators (countdown↔pct, pct↔trend); 7d has one (pct↔trend).
-        # Window tags (icons off): `⁵ʰ`/`⁷ᵈ` ride the top border right after
-        # each section's leading ┬ (see `top_labels` below), so `remain`'s own
-        # anchor -- the value's real first column -- must clear the tag's 2
-        # glyph-columns or the anchor lands on a column the tag already wrote,
-        # dropping the label outright. Route ALL of this section's slack to
-        # outer padding (skip the inner-gap widening) so there's always
-        # room; symmetric outer padding also reads better than a lopsided
-        # inner gap in labelled-no-icon mode.
-        h5_extra = _extras[_idx]
-        _idx += 1
-        if view.cfg.labels and not view.cfg.show_icons:
-            gap_5h   = 1
-            h5_outer = h5_extra
-        else:
-            gap_5h   = 1 + min(2, h5_extra // 2)   # ≤3; both 5h separators at this width
-            h5_inner = 2 * (gap_5h - 1)
-            h5_outer = h5_extra - h5_inner
-        h5_left  = h5_outer // 2
-        h5_right = h5_outer - h5_left
-        gap_7d   = 1
-        if has_7d:
-            h7_extra = _extras[_idx]
-            _idx += 1
-            if view.cfg.labels and not view.cfg.show_icons:
-                gap_7d   = 1
-                h7_outer = h7_extra
-            else:
-                gap_7d   = 1 + min(2, h7_extra)    # ≤3; the single 7d separator
-                h7_inner = gap_7d - 1
-                h7_outer = h7_extra - h7_inner
-            # RHS has 2 more built-in spaces than LHS (sep_rate trailing=1 vs
-            # explicit-space+cache_vsep-lead=3), so bias the split left by 1.
-            h7_left  = (h7_outer + 2) // 2
-            h7_right = h7_outer - h7_left
-        if gap_5h != 1 or gap_7d != 1:
-            # `_rate_helpers` always computes BOTH helpers regardless of
-            # `include_7d` (that gate lives in the caller, `model_right_section`,
-            # not here) -- so unconditionally reassigning `helper_7d` from this
-            # call would resurrect a 7d section the shed loop already dropped
-            # for width (`has_7d=False`), and since `padded_7d` falls back to
-            # the raw `helper_7d` whenever h7_left/h7_right are both 0 (the
-            # not-has_7d case), that resurrected text would leak straight into
-            # `helper_text` un-padded -- silently overflowing the row by the
-            # 7d section's full width. Only accept the widened helper_7d when
-            # 7d is actually still active.
-            new_helper_5h, new_helper_7d = r._rate_helpers(
-                session.rate_limits, gap_5h, gap_7d, show_icons=view.cfg.show_icons,
-            )
-            helper_5h = new_helper_5h
-            if has_7d:
-                helper_7d = new_helper_7d
-        if _has_cache:
-            cache_extra = _extras[_idx]
-            _idx += 1
-        last_extra = _extras[_idx]
-        if path_extra:
-            # Distribute path_extra around the git block when one is present:
-            # half before the ∈ separator, half after the branch/commit and
-            # before the dirty-status indicator (or at the end when absent).
-            # Fall back to simple append when there is no git block.
-            _plain = _ANSI_RE.sub('', line_path)
-            _sep_i = _plain.find(_BRANCH_SEP)
-            if _sep_i != -1:
-                # Locate the dirty block: ' ' + a dirty char after the sep.
-                _dirty_i = -1
-                for _ci in range(_sep_i + 1, len(_plain) - 1):
-                    if _plain[_ci] == ' ' and _plain[_ci + 1] in _DIRTY_CHARS:
-                        _dirty_i = _ci
-                        break
-                # Split: half before ∈, half before dirty (or at end).
-                _p_left  = path_extra // 2
-                _p_right = path_extra - _p_left
-                # Byte offsets in the ANSI string for the two insertion points.
-                _b_sep   = _ansi_byte_offset(line_path, _sep_i)
-                if _dirty_i != -1:
-                    # Offset of dirty section shifts by _p_left spaces we inserted.
-                    _b_dirt = _ansi_byte_offset(line_path, _dirty_i)
-                    line_path = (
-                        line_path[:_b_sep]
-                        + ' ' * _p_left
-                        + line_path[_b_sep:_b_dirt]
-                        + ' ' * _p_right
-                        + line_path[_b_dirt:]
-                    )
-                else:
-                    line_path = (
-                        line_path[:_b_sep]
-                        + ' ' * _p_left
-                        + line_path[_b_sep:]
-                        + ' ' * _p_right
-                    )
-            else:
-                line_path = f'{line_path}{" " * path_extra}'
-            path_w += path_extra
-    if view.cfg.labels and not view.cfg.show_icons:
-        # Structural floor, not a by-product of slack: the `⁵ʰ`/`⁷ᵈ` window
-        # tags are 2 glyph-columns wide, so `remain`/`used`'s own anchor --
-        # the value's real first column -- must clear both of those PLUS
-        # one more column, or the border reads `┬⁷ᵈused` with the tag and
-        # label flush against each other (or worse, the anchor lands on a
-        # column the tag already wrote and the label is dropped outright).
-        # Unconditional -- this is NOT gated on `justify`/slack the way the
-        # rest of this function's padding is: with `justify` off (or with
-        # zero slack), `h5_left`/`h7_left` never get a chance to earn this
-        # room from the N-way split above, so the base 2 columns has to be
-        # added here regardless. The width budget already reserved space
-        # for it (`_tag_pad` folded into `helper_w` before path sizing, in
-        # the shed closure above), so this never needs to borrow or grow
-        # the row -- it's already paid for.
-        h5_left = max(h5_left, 2)
-        if has_7d:
-            h7_left = max(h7_left, 2)
-    if view.cfg.justify and _has_elapsed:
-        # `elapsed_content` may already carry asymmetric leading padding
-        # baked in by the renderer's fixed-width `rjust` (elapsed_section
-        # right-justifies to a constant cell width). Strip that baked-in
-        # run of leading spaces and fold it back into the slack pool
-        # before splitting, so the TOTAL whitespace either side of the
-        # visible digits ends up balanced -- not just the slack added
-        # here. This runs whenever elapsed is present and justify is on,
-        # *independent* of `total_slack > 0`: a sibling section (e.g.
-        # `fit_path` crossing a growth threshold) can consume the entire
-        # row's slack in the same pass, leaving `total_slack == 0` while
-        # the elapsed cell's own baked-in asymmetry is still present and
-        # otherwise never gets corrected (D3's "silent fall-through" only
-        # applies to *distributed* slack, not this pre-existing bake).
-        _plain_e    = _ANSI_RE.sub('', elapsed_content)
-        _baked_left = len(_plain_e) - len(_plain_e.lstrip(' '))
-        if _baked_left:
-            _b_end          = _ansi_byte_offset(elapsed_content, _baked_left)
-            elapsed_content = elapsed_content[:_b_end].rstrip(' ') + elapsed_content[_b_end:]
-        _total_pad = _baked_left + elapsed_extra
-        if _total_pad:
-            # Ceiling on the left: an odd `_total_pad` biases the extra
-            # column ahead of `clear` rather than into the clear<->session
-            # gap, keeping the leading margin from reading thinner than the
-            # section's other outer paddings.
-            _e_left           = (_total_pad + 1) // 2
-            _e_right          = _total_pad - _e_left
-            elapsed_content   = f'{" " * _e_left}{elapsed_content}{" " * _e_right}'
-            elapsed_section_w += elapsed_extra
+    shed, slack = _justify_toprow(inp, _shed_toprow(inp))
 
     pill: Pill | None = None
     if pill_pct:
-        pill = Pill(start=width - right_w + 1, end=width, anchor=pill_anchor, shift=pill_shift, pct=pill_pct)
+        pill = Pill(start=width - shed.right_w + 1, end=width, anchor=pill_anchor, shift=pill_shift, pct=pill_pct)
 
-    path_div_col = 3 + path_w + 2
-    vsep         = r.vsep_block(path_div_col, width, fill=fill, leader=True)
+    top  = _assemble_top_row(inp, shed, slack, fill)
+    rows = _header_rows(top, _top_labels(view, top, clear_str), pill, slack.last, width)
 
-    if elapsed_section_w:
-        elapsed_div_col = path_div_col + elapsed_section_w
-        elapsed_vsep    = r.vsep_block(elapsed_div_col, width, fill=fill, leader=True, lead=1)
-    else:
-        elapsed_div_col = None
-        elapsed_vsep    = ''
+    context_row = _context_row(view, tick, width, r, soft_limit, fill)
+    rows.append(RowSpec('separator_dim', ups=top.cols, downs=context_row.cols, pill=pill, labels=context_row.labels, label_spans=context_row.spans))
+    rows.append(RowSpec('content', content=context_row.line))
 
-    helper_anchor = elapsed_div_col if elapsed_div_col is not None else path_div_col
-
-    # Build the helper section from the 5h and (optional) 7d sub-sections.
-    # When 7d is active, join them with a proper vsep │ that receives ┬/┴ elbows.
-    # helper content starts at absolute col helper_anchor + 2 (one col for trailing
-    # space of the preceding vsep block; then content at +2 after that │ col).
-    padded_5h = f'{" " * h5_left}{helper_5h}{" " * h5_right}' if (h5_left or h5_right) else helper_5h
-    sep_rate_col: int | None = None
-    sep_rate_vsep = ''
-    if has_7d:
-        sep_rate_col  = helper_anchor + 2 + _visible_width(padded_5h) + 2
-        sep_rate_vsep = r.vsep_block(sep_rate_col, width, fill=fill, leader=True)
-    padded_7d = f'{" " * h7_left}{helper_7d}{" " * h7_right}' if (h7_left or h7_right) else helper_7d
-    helper_text = f'{padded_5h}{sep_rate_vsep}{padded_7d}'
-    helper_w    = _visible_width(helper_text)
-
-    if cache_extra:
-        # Sibling cells (session/5h/7d) settle near a 3-column left margin
-        # after their vsep. cache_vsep's trailing already supplies 2 of
-        # those, so 1 more space matches the convention; the rest of the
-        # slack goes to the right, same as the "value hugs the divider,
-        # padding trails" shape the other cells converge on at this width.
-        # In icons-off/labels-on mode, `middle`'s own literal leading space
-        # (ahead of cache_vsep, below) plus cache_vsep's 2-space trailing
-        # already puts the value flush at the section's 2-column margin, so
-        # the extra column growing the left margin further would overshoot
-        # the value's target column relative to the `cache` border label --
-        # route it all to the right there instead.
-        if view.cfg.labels and not view.cfg.show_icons:
-            _c_left = 0
-        else:
-            _c_left = min(cache_extra, 1)
-        _c_right        = cache_extra - _c_left
-        cache_content   = f'{" " * _c_left}{cache_content}{" " * _c_right}'
-        cache_section_w += cache_extra
-
-    cache_div_col = helper_anchor + helper_w + vsep_w if cache_section_w else None
-    cache_vsep    = r.vsep_block(cache_div_col, width, fill=fill, leader=False) if cache_div_col else ''
-
-    # Build the middle section: path | [elapsed |] helper [| cache].
-    # The leading space before cache_vsep is the +1 in cache_div_col accounting.
-    middle = f'{line_path}{vsep}'
-    if elapsed_section_w:
-        middle = f'{middle}{elapsed_content}{elapsed_vsep}'
-    middle = f'{middle}{helper_text}'
-    if cache_section_w:
-        middle = f'{middle} {cache_vsep}{cache_content}'
-
-    # Collect divider columns for elbow math — every │ in the content row
-    # must have a matching ┬/┴ on the borders above and below.
-    path_row_cols: list[int] = [path_div_col]
-    if elapsed_section_w:
-        path_row_cols.append(elapsed_div_col)  # type: ignore[arg-type]
-    if sep_rate_col is not None:
-        path_row_cols.append(sep_rate_col)
-    if cache_section_w:
-        path_row_cols.append(cache_div_col)    # type: ignore[arg-type]
-    path_row_downs = tuple(path_row_cols)
-    path_row_ups   = path_row_downs
-
-    # Section labels (cfg.labels): hand-tuned superscript captions overlaid onto
-    # the top border above the path/model row. Each (text, start_col) anchor is
-    # derived from the divider/width vars already computed above; the border
-    # primitive truncates/drops them at any elbow, corner, session id, or pill so
-    # a wrong column is cosmetic-only. Empty (and byte-identical to today) when
-    # the knob is off.
-    # Each anchor is measured from the *rendered* content below it (ANSI stripped,
-    # value token offsets), so a label's first glyph sits over the value it names
-    # regardless of that value's width. Labels are appended left-to-right; the
-    # border primitive truncates/drops them at any elbow, corner, session id, or
-    # pill so a wrong column is cosmetic-only.
-    top_labels: list[tuple[str, int]] = []
-    if view.cfg.labels:
-        # `changes`: over the git dirty block. It is always ' ' + a dirty glyph
-        # after the ∈ branch separator; the leading-space requirement keeps a '-'
-        # inside a branch name from matching. The dirty block sits at the right
-        # end of the path content (justify pads before it, so it always abuts the
-        # path divider), leaving only a few fill columns to its right — too few
-        # for the 7-glyph word. So RIGHT-align the label to the dirty block's
-        # right edge (path content end, column `2 + path_w`); it extends left
-        # over the branch fill and shows in full.
-        _pp = _ANSI_RE.sub('', line_path)
-        _ps = _pp.find(_BRANCH_SEP)
-        if _ps != -1:
-            for _ci in range(_ps + 1, len(_pp) - 1):
-                if _pp[_ci] == ' ' and _pp[_ci + 1] in _DIRTY_CHARS:
-                    # +3, not +1: the dirty block's right edge is column
-                    # `2 + path_w`, but the path's own trailing 2-space
-                    # margin (baked into `path_div_col = 3 + path_w + 2`)
-                    # sits between that edge and the divider -- so a +1
-                    # anchor lands 2 columns short of flush against the ┬.
-                    top_labels.append(('changes', max(3, 2 + path_w - len('changes') + 3)))
-                    break
-        # Elapsed cell: measured from the rendered timers. With a clear timer the
-        # cell is [glyph, clear, session] (the clear-only degradation tier drops
-        # the trailing session token); with no clear timer it is just the session
-        # clock. `clear` is emitted ONLY when the clear timer is displayed — never
-        # over a value that isn't there.
-        if elapsed_section_w:
-            _pe   = _ANSI_RE.sub('', elapsed_content)
-            _eo   = _token_offsets(_pe)
-            _ebse = path_div_col + 2
-            # When show_icons hides the leading GLYPH_CLEAR, the token walk
-            # starts one position later — index 0 is the clear value itself
-            # rather than the glyph — so clear/session shift left by one
-            # (`_el_shift`), mirroring `_h5_shift` below.
-            _el_shift = 0 if view.cfg.show_icons else -1
-            if clear_str:
-                if len(_eo) >= 2 + _el_shift:
-                    top_labels.append(('clear', _ebse + _eo[1 + _el_shift]))
-                if len(_eo) >= 3 + _el_shift:
-                    top_labels.append(('session', _ebse + _eo[2 + _el_shift]))
-            elif _eo:
-                top_labels.append(('session', _ebse + _eo[0]))
-        # 5h helper cell: `5h` over the glyph, then one label per rendered
-        # sub-value. padded_5h tokens are [glyph, …]: the full countdown form is
-        # [glyph, (-h:mm), used%, burn-glyph, burn%] (distinguished by the
-        # countdown's leading '('); the compact form is [glyph, used%, ∞] and
-        # carries only `used`.
-        # When show_icons hides the leading glyph, the token walk starts one
-        # position later — index 0 is the value itself rather than the glyph
-        # — so the whole label sequence shifts left by one (`_h5_shift`).
-        _h5_shift = 0 if view.cfg.show_icons else -1
-        _p5     = _ANSI_RE.sub('', padded_5h)
-        _h5     = _token_offsets(_p5)
-        _h5base = helper_anchor + 2
-        # No icon to carry the "which window" cue (show_icons off): the
-        # window tag rides the top border itself, right after the section's
-        # own leading ┬, one column ahead of where the icon would have sat.
-        _burn_label = 'burn rate' if view.cfg.show_icons else 'rate'
-        if not view.cfg.show_icons:
-            top_labels.append(('5h', helper_anchor + 1))
-        if _h5:
-            if view.cfg.show_icons:
-                top_labels.append(('5h', _h5base + _h5[0]))
-            if len(_h5) >= 2 + _h5_shift and _p5[_h5[1 + _h5_shift]] == '(':
-                top_labels.append(('remain', _h5base + _h5[1 + _h5_shift]))
-                if len(_h5) >= 3 + _h5_shift:
-                    top_labels.append(('used', _h5base + _h5[2 + _h5_shift]))
-                if len(_h5) >= 4 + _h5_shift:
-                    top_labels.append((_burn_label, _h5base + _h5[3 + _h5_shift]))
-            elif len(_h5) >= 2 + _h5_shift and _p5[_h5[1 + _h5_shift]] != '∞':
-                top_labels.append(('used', _h5base + _h5[1 + _h5_shift]))
-        # 7d cell, when present: `7d` over the glyph, `used` over the pct, and
-        # `burn rate` over the burn glyph. tokens: [glyph, used%, burn-glyph, burn%].
-        if has_7d and sep_rate_col is not None:
-            _h7_shift = 0 if view.cfg.show_icons else -1
-            _p7     = _ANSI_RE.sub('', padded_7d)
-            _h7     = _token_offsets(_p7)
-            _h7base = sep_rate_col + 2
-            if not view.cfg.show_icons:
-                top_labels.append(('7d', sep_rate_col + 1))
-            if _h7:
-                if view.cfg.show_icons:
-                    top_labels.append(('7d', _h7base + _h7[0]))
-                if len(_h7) >= 2 + _h7_shift:
-                    top_labels.append(('used', _h7base + _h7[1 + _h7_shift]))
-                if len(_h7) >= 3 + _h7_shift:
-                    top_labels.append((_burn_label, _h7base + _h7[2 + _h7_shift]))
-        # Cache countdown cell: anchor on the countdown value's own first
-        # glyph (mirrors the token-offset approach used by the other
-        # cells above) rather than a fixed offset, so left-padding growth
-        # (`_c_left`/`_c_right` above) doesn't drift the label off the value.
-        # cache_content starts 3 cols after the cache vsep's │ (2 lead spaces
-        # + the │ itself land on cache_div_col, then 2 trailing spaces before
-        # the literal leading space `middle` adds ahead of cache_vsep — net
-        # +3 from cache_div_col to the first content column).
-        if cache_section_w and cache_div_col is not None:
-            _pc = _ANSI_RE.sub('', cache_content)
-            _co = _token_offsets(_pc)
-            if _co:
-                # +1 past the value's own first column: the superscript
-                # glyph is visually narrower than the digit it sits above,
-                # so nudging one column right centres it over the value
-                # instead of reading flush to its left edge.
-                top_labels.append(('cache', cache_div_col + 3 + _co[0] + 1))
-
-    if pill_pct:
-        rows += [
-            RowSpec('top_border', downs=path_row_downs, pill=pill, labels=top_labels),
-            RowSpec('content', content=f'{middle}{" " * last_extra}', right_pill=right_text),
-        ]
-    else:
-        # Measure `middle` directly with `_visible_width` instead of hand-summing
-        # its components (path_w + vsep_w + elapsed_section_w + helper_w + ...):
-        # the elapsed vsep is built with `lead=1` (4 visible cols, not the
-        # generic vsep_w=5), so the summed estimate silently overcounted by 1
-        # whenever an elapsed cell was present -- consuming pad's last reserved
-        # column and landing right_text (which carries no trailing space of its
-        # own) flush against the closing border at widths 79-81 (ascii/justify).
-        pad = max(1, (width - 3) - (path_w + vsep_w + elapsed_section_w + helper_w + cache_section_w + (1 if cache_section_w else 0) + right_w))
-        content_full = f'{middle}{" " * pad}{right_text}'
-
-        rows += [
-            RowSpec('top_border', downs=path_row_downs, labels=top_labels),
-            RowSpec('content', content=content_full),
-        ]
-
-    # Context separator labels: `context` over the absolute count, `fill` over
-    # the (% of window) parenthetical, `dumb` over the soft-limit %. Only the
-    # full context_line (tokens_fits) renders those three values; the compact
-    # fallback shows a bare % and carries no labels. Each label is RIGHT-aligned
-    # to its value's right edge (a stable column, since the values are
-    # right-justified in fixed-width fields) so a label wider than its value —
-    # `context` over `30.0K` — extends left into the gap rather than spilling
-    # right into the next label.
-    ctx_labels: list[tuple[str, int]] = []
-    if view.cfg.labels and tokens_fits:
-        _ctx_plain = _ANSI_RE.sub('', line_context)
-        _ctx_off   = _token_offsets(_ctx_plain)
-        _hg = next((k for k, o in enumerate(_ctx_off) if _ctx_plain[o] == GLYPH_HOURGLASS), None)
-        # When show_icons hides the hourglass, there is no glyph token to anchor
-        # on — the first token offset is directly the `context` value instead,
-        # so anchor one position earlier (-1) to keep the same relative walk.
-        if _hg is None and not view.cfg.show_icons:
-            _hg = -1
-        if _hg is not None:
-            for _name, _k in zip(('context', 'fill', 'dumb'),
-                                 range(_hg + 1, _hg + 4)):
-                if _k < len(_ctx_off):
-                    _ctx_end = _ctx_off[_k]
-                    while _ctx_end + 1 < len(_ctx_plain) and _ctx_plain[_ctx_end + 1] != ' ':
-                        _ctx_end += 1
-                    ctx_labels.append((_name, max(3, 3 + _ctx_end - len(_name) + 1)))
-    rows.append(RowSpec('separator_dim', ups=path_row_ups, pill=pill, labels=ctx_labels))
-    rows.append(RowSpec('content', content=line_context))
-
-    # Two elbows: one per vsep │ in the single tokens line. The old 60s tick
-    # marker (a third elbow) was removed once the bar became a flat 60s window.
-    # The row is dropped at the bottom of the wide band (box < tokens_fits floor),
-    # where it cannot fit without overflow; then there are no vseps to thread, so
-    # the seam carries no `ups`.
-    if tokens_fits:
-        # Tokens/cost separator labels: input/cache/output centred over the
-        # `/` in their own value (input's session/day split, cache's `(…)`
-        # parenthetical split, output's session/day split); `loc`/`cost` are
-        # section titles anchored flush at their own cell's start, `r/w`
-        # centres over the loc segment's own `/` divider, and "skills +
-        # plugins" labels the trailing column when present. None of these
-        # carry a `sess/day` suffix any more — the value row's session/day
-        # pairing speaks for itself.
-        #
-        # `vsep_cols` (0-3 entries) doesn't self-describe which segments it
-        # bounds — (lines segment, trailing segment) are each independently
-        # optional (see `tokens_cost`'s shed ladder), so a bare length check
-        # is ambiguous at length 2. `has_lines_seg` comes straight back from
-        # `tokens_cost` (its own shed-ladder decision) rather than being
-        # re-derived by sniffing the rendered content for the read-lines
-        # glyph — that glyph is itself gated on `show_icons`, so with icons
-        # off the glyph-sniff silently read `False` even when the segment
-        # was present, dropping the 'loc'/'r/w' labels and mis-anchoring
-        # 'cost' onto the wrong (elbow) column. `has_trailing_seg` then
-        # follows from the arithmetic (vsep_cols length == 1 + has_lines +
-        # has_trailing).
-        tok_labels: list[tuple[str, int]] = []
-        if view.cfg.labels:
-            _tp      = _ANSI_RE.sub('', line_tokens[0])
-            _cache_i = _tp.find('(')
-            _close_i = _tp.find(')', _cache_i + 1) if _cache_i != -1 else -1
-            _out_i   = -1
-            if _close_i != -1:
-                _j = _close_i + 1
-                while _j < len(_tp) and _tp[_j] == ' ':
-                    _j += 1
-                if _j < len(_tp):
-                    _out_i = _j
-            # `sess/day` no longer names these labels (the value pair below
-            # already shows session/day without a caption); `input`/`cache`/
-            # `output` instead sit CENTRED over their own value's `/` divider,
-            # so the label reads directly above the split it names. `loc`/
-            # `cost` are section TITLES (no suffix to centre against), so
-            # they anchor at their own section's first column — flush after
-            # the leading `┬` — and `r/w` centres over the loc segment's own
-            # `/` divider (`tokens_cost`'s `build_lines`, icons-off form).
-            #
-            # All anchors are threaded through a single running `_prev_end`
-            # left-to-right across the WHOLE row (not just within one
-            # segment) — a centred label's natural position can, for small
-            # enough values, land close enough to its neighbour's (or even a
-            # fixed section-title anchor) to collide with no gap between
-            # them; each candidate anchor is clamped past the previous
-            # label's own end (+1 gap column) so no two labels ever overlap,
-            # falling back to plain left-to-right ordering rather than the
-            # (dropped) collision when centring can't be honoured exactly.
-            def _centre_on_slash(label: str, slash_i: int, fallback_col: int) -> int:
-                if slash_i == -1:
-                    return fallback_col
-                return max(3, 3 + slash_i - len(label) // 2)
-
-            _prev_end = 2  # column 3 is the row's own left edge; nothing precedes it
-
-            def _place(label: str, anchor: int) -> None:
-                nonlocal _prev_end
-                anchor = max(anchor, _prev_end + 1)
-                tok_labels.append((label, anchor))
-                _prev_end = anchor + len(label)
-
-            _place('input', _centre_on_slash('input', _tp.find('/'), 3))
-            if _cache_i != -1:
-                _cache_end     = _close_i if _close_i != -1 else _cache_i
-                _cache_slash_i = _tp.find('/', _cache_i, _cache_end)
-                _place('cache', _centre_on_slash('cache', _cache_slash_i, 3 + _cache_i))
-            if _out_i != -1:
-                _out_slash_i = _tp.find('/', _out_i)
-                _place('output', _centre_on_slash('output', _out_slash_i, 3 + _out_i))
-            _has_lines_seg    = has_lines_seg
-            _has_trailing_seg = len(vsep_cols) > (1 + (1 if _has_lines_seg else 0))
-            if _has_lines_seg:
-                _place('loc', vsep_cols[0] + 1)
-                _rw_lbl        = 'r/w'
-                _lines_start_i = vsep_cols[0] - 2  # 0-indexed content offset just past the tokens│ vsep
-                _lines_end_i   = vsep_cols[1] - 3  # 0-indexed content offset of the lines│ vsep
-                _rw_slash_i    = _tp.find('/', _lines_start_i, _lines_end_i)
-                _place(_rw_lbl, _centre_on_slash(_rw_lbl, _rw_slash_i, vsep_cols[0] + 1))
-            _cost_left = vsep_cols[1] if _has_lines_seg else vsep_cols[0]
-            _place('cost', _cost_left + 1)
-            if _has_trailing_seg:
-                _place('skills + plugins', vsep_cols[-1] + 2)
-        rows.append(RowSpec('separator_dim', downs=vsep_cols, labels=tok_labels))
-        for lt in line_tokens:
-            rows.append(RowSpec('content', content=lt))
-
-    # First post-tokens separator threads `ups` back into the tokens vseps and
-    # is drawn as the heavy "seam" marking the static->dynamic split. Only the
-    # first one — later inter-section separators keep their normal style. When
-    # nothing dynamic follows, no seam is drawn (the bottom border closes off).
-    pending_ups: tuple[int, ...] = vsep_cols if tokens_fits else ()
-    seam_pending = True
-
-    def sep_kind(normal: str) -> str:
-        nonlocal seam_pending
-        if seam_pending:
-            seam_pending = False
-            return 'separator_seam'
-        return normal
-
-    # Per-tool tool_use counts row (wide-only), directly under the tokens/cost
-    # rows. Full-width content with no internal │, so it threads no ┬/┴ of its
-    # own — the leading separator closes the tokens vseps via sep_kind/pending_ups.
-    # Zero-state (no counted tool uses since /clear): omit both rows, leave
-    # pending_ups intact so the next section inherits the tokens vseps' ┴.
-    tc = view.tool_counts
-    if view.cfg.show_tool_uses and tc.counts:
-        tc_labels: list[tuple[str, int]] = [(TOOL_COUNTS_LABEL, 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=tc_labels))
-        rows.append(RowSpec('content', content=r.tool_counts_row(tc.counts, width, fill=fill)))
-        pending_ups = ()
-
-    # Standalone "tokens over time" row (rate label + live sparkline), off by
-    # default (`cfg.show_tokens_over_time`) — formerly the trailing segment of
-    # the tokens/cost row above ("skills + plugins" now occupies that column
-    # instead; see the `tokens_cost` call earlier), now full-width on its own
-    # line below it.
-    if tokens_fits and view.cfg.show_tokens_over_time:
-        tot_labels: list[tuple[str, int]] = [('tokens over time', 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=tot_labels))
-        rows.append(RowSpec('content', content=r.tokens_over_time(
-            tok_rate, session.session_id, width, fill=fill, show_icons=view.cfg.show_icons,
-        )))
-        pending_ups = ()
-
-    last_prompt_ts = read_last_prompt_ts(session.session_id)
-    visible_subs   = subagents.visible(time.time(), last_prompt_ts)
-    visible_subs = select_visible_cohort(visible_subs, SUBAGENT_DISPLAY_CAP)
-
-    # Side-by-side composition (D2/D3/D5/D7): when the wide layout has BOTH a
-    # visible checklist AND >=1 visible subagent, lay the checklist (left) and
-    # the subagent cohort (right) as two columns in one bordered block. The
-    # left column is capped at 45% of the inner width; the right takes the rest.
-    # If the right column would be narrower than 40 cols, fall back to stacking.
-    # `tail_ups` carries the divider's `┴` onto the separator/border below.
-    tail_ups: tuple[int, ...] = ()
-    side_by_side = False
-    if tasks.is_visible() and visible_subs:
-        inner             = width - 4
-        # Size the plan column to its content — the longest rendered plan
-        # line plus SUBAGENT_TREE_PLAN_PAD — so every reclaimed column goes
-        # to the subagent tree instead of a band of trailing padding. `task_row`
-        # right-pads its item rows to the width it is handed, so the content
-        # width is measured off a probe render at the ceiling with trailing
-        # padding stripped (ANSI first, since a trailing RESET follows the pad).
-        # The ceiling is SUBAGENT_TREE_PLAN_WIDTH (a long plan never eats the
-        # whole box) clamped by the 45%-of-inner cap, so a narrow box still
-        # degrades gracefully.
-        plan_ceiling  = min(SUBAGENT_TREE_PLAN_WIDTH, inner * 45 // 100)
-        plan_content  = plan_content_width(r.task_row(tasks, plan_ceiling))
-        left_w        = min(plan_content + SUBAGENT_TREE_PLAN_PAD, plan_ceiling)
-        right_w           = inner - 3 - left_w
-        if right_w >= 40:
-            side_by_side = True
-            divider_col  = 3 + left_w + 1  # 1-indexed visual column of the │
-            left_lines   = r.task_row(tasks, left_w)
-            right_cells  = subagent_cells(visible_subs)
-            right_model_w = tree_model_width(right_cells)
-            right_lines_w = tree_lines_width(right_cells, view.tool_counts.per_agent)
-            right_cluster_w = subagent_cluster_width(right_lines_w)
-            right_desc_col, right_stats_col, right_activity_col = tree_columns(
-                right_cells, right_w, cluster_full_w=right_cluster_w, model_w=right_model_w,
-            )
-            right_lines: list[str] = []
-            for sub, prefix, depth in right_cells:
-                right_lines.extend(
-                    r.subagent_row(sub, right_w, twoline=True, session_inout=session_inout,
-                                   stats_col=right_stats_col, tree_prefix=prefix, tree_depth=depth,
-                                   tree_single=True, tree_desc_col=right_desc_col,
-                                   tree_activity_col=right_activity_col, tree_model_w=right_model_w,
-                                   tree_lines_w=right_lines_w,
-                                   lines=view.tool_counts.per_agent.get(sub.jsonl_path)).split('\n')
-                )
-            div_color = r.grad_at(divider_col - 1, width, fill=fill)
-            divider   = f'{div_color}{BOX_V}{RESET}'
-            # `plan` over the checklist column, `agent` over the cohort column.
-            sbs_labels: list[tuple[str, int]] = (
-                [('plan', 3), ('agent', divider_col + 10)] if view.cfg.labels else []
-            )
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, downs=(divider_col,), labels=sbs_labels))
-            for line in zip_columns(left_lines, right_lines, left_w, right_w, divider):
-                rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-            tail_ups    = (divider_col,)
-
-    if not side_by_side:
-        if tasks.is_visible():
-            plan_labels: list[tuple[str, int]] = [('plan', 3)] if view.cfg.labels else []
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=plan_labels))
-            for line in r.task_row(tasks, width - 4):
-                rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-
-        if visible_subs:
-            sub_labels: list[tuple[str, int]] = [('agent', 11)] if view.cfg.labels else []
-            rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups, labels=sub_labels))
-            sub_cells = subagent_cells(visible_subs)
-            inner = width - 4
-            model_w = tree_model_width(sub_cells)
-            lines_w = tree_lines_width(sub_cells, view.tool_counts.per_agent)
-            cluster_w = subagent_cluster_width(lines_w)
-            desc_col, stats_col_v, activity_col = tree_columns(
-                sub_cells, inner, cluster_full_w=cluster_w, model_w=model_w,
-            )
-            # Overlay column labels on the section header (the
-            # `separator_dim` row just appended above): 'name' over the
-            # desc column, 'model' over the front-embedded model
-            # field, 'tokens' over the tok field, 'loc r/w' over the lines
-            # column, 'log' over the activity column. Derived from the SAME
-            # anchors and field-offset math the rows themselves use
-            # (desc_col/stats_col_v/activity_col plus
-            # `subagent_cluster_field_offsets`) — never a hardcoded guess, so
-            # the header can't drift from the data it labels.
-            if view.cfg.labels and rows and rows[-1].labels is not None:
-                tok_off, lines_off = subagent_cluster_field_offsets(lines_w)
-                # Model now lives at the tail of the front field
-                # (`desc_col - 1` is where ' · description' starts;
-                # the model field is the `model_w` cols immediately
-                # before that, with a 2-col gap ahead of it).
-                model_col = max(0, desc_col - 1 - model_w) if model_w else desc_col
-                # The tok field is right-justified to width 5
-                # (`fmt_tok_fixed(...).rjust(5)`) at `stats_col_v + tok_off`.
-                # A label's anchor is where its OWN text starts (never a
-                # right edge — `_overlay_labels` only ever shifts a label
-                # LEFT of its anchor to make it fit, never right), so anchor
-                # at the field's start, same as 'model' above.
-                tok_col = 3 + stats_col_v + tok_off
-                # The data row renders the lines field as
-                # '<read> /<changed>' — `lines_w`-wide read, then a
-                # space, then the '/'. Measured against the actual
-                # rendered cluster (not re-derived from the field
-                # widths alone — the tok field's own padding shifts
-                # this by a column the naive arithmetic misses), the
-                # '/' lands at `lines_off + lines_w` inside the stats
-                # cluster. 'loc r/w' has its own '/' at index 5
-                # ('l','o','c',' ','r','/'), so anchoring the label
-                # there — rather than at the field's start like the
-                # full-word form — keeps the two '/'s stacked
-                # regardless of the cohort's measured `lines_w`.
-                loc_slash_col = stats_col_v + lines_off + lines_w
-                loc_col = 3 + loc_slash_col - 5
-                rows[-1].labels.extend([
-                    # +2: nudges 'name' off the desc column's exact
-                    # start so it settles visually under the name
-                    # values rather than flush against 'model'.
-                    ('name', 3 + desc_col + 2),
-                    ('model', 3 + model_col),
-                    # 'tokens' (not the full word) — the tok field's 5-wide
-                    # column sits close enough to 'loc r/w' that the full
-                    # word collides with it and gets dropped by the label
-                    # overlay's run-based fitting; the short form fits its
-                    # own run without stealing 'loc r/w's.
-                    ('tok', tok_col),
-                    ('loc r/w', loc_col),
-                    ('log', 3 + activity_col),
-                ])
-            name_w = oneline_name_width(sub_cells)
-            oneline_model_w = tree_model_width(sub_cells)
-            for sub, prefix, depth in sub_cells:
-                for line in r.subagent_row(sub, inner, twoline=width > 100, session_inout=session_inout,
-                                           stats_col=stats_col_v,
-                                           tree_prefix=prefix, tree_depth=depth, tree_single=True,
-                                           tree_desc_col=desc_col, tree_activity_col=activity_col,
-                                           tree_model_w=model_w, tree_lines_w=lines_w,
-                                           oneline_name_w=name_w, oneline_model_w=oneline_model_w,
-                                           lines=view.tool_counts.per_agent.get(sub.jsonl_path)).split('\n'):
-                    rows.append(RowSpec('content', content=line))
-            pending_ups = ()
-
-    # Workflow cohort: each visible run as a header / per-agent rows / summary
-    # block, after the subagent cohort and task row. The leading separator
-    # closes off any still-pending dividers (tokens vseps, side-by-side divider)
-    # so the plain content rows below carry no elbows.
-    wf_rows = build_workflow_rows(view, width, r, per_agent=True, fill=fill)
-    if wf_rows:
-        # Two-column workflow blocks embed a dashed column divider in every row,
-        # but it floats free of the frame — no ┬/┴ elbows thread it into the
-        # separator above the header or the border below the summary. The dashed
-        # bar reads as an internal hint rather than splitting the box in two.
-        wf_labels: list[tuple[str, int]] = [('workflow', 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator_dim'), ups=pending_ups + tail_ups, labels=wf_labels))
-        rows.extend(wf_rows)
-        pending_ups = ()
-        tail_ups    = ()
-
-    if openspec_bars:
-        spec_labels: list[tuple[str, int]] = [('specs', 3)] if view.cfg.labels else []
-        rows.append(RowSpec(sep_kind('separator'), ups=pending_ups + tail_ups, labels=spec_labels))
-        for bar in openspec_bars:
-            rows.append(RowSpec('content', content=bar))
-        rows.append(RowSpec('bottom_border'))
-    else:
-        rows.append(RowSpec('bottom_border', ups=pending_ups + tail_ups))
+    sections = _SectionRows(rows, pending_ups=context_row.cols)
+    _add_usage_sections(sections, view, tick, width, r, fill)
+    _add_agent_sections(sections, view, subagents, tasks, width, r, fill)
+    _add_closing_sections(sections, view, openspec_bars, width, r, fill)
 
     append_error_row(rows, view.cfg, width, r)
+    spec = LayoutSpec(width=width, fill=fill, session_id=session.session_id)
     spec.rows = rows
     return spec
 
@@ -1850,7 +2250,7 @@ def render_layout(spec: LayoutSpec, r: Renderer, timing: str = '', version: str 
             # separators between dynamic sections). Renders via the solid separator.
             lines.append(r.border_separator(spec.width, ups=row.ups, downs=row.downs, fill=spec.fill, labels=tuple(row.labels)))
         elif row.kind == 'separator_dim':
-            lines.append(r.border_separator_dim(spec.width, downs=row.downs, ups=row.ups, fill=spec.fill, pill=row.pill, pill_edge=row.pill_edge, labels=tuple(row.labels)))
+            lines.append(r.border_separator_dim(spec.width, downs=row.downs, ups=row.ups, fill=spec.fill, pill=row.pill, pill_edge=row.pill_edge, labels=tuple(row.labels), label_spans=tuple(row.label_spans)))
         elif row.kind == 'content':
             lines.append(r.border_line(row.content, spec.width, fill=spec.fill, bg_lead=row.bg_lead, bg_trail=row.bg_trail, pill_flush=row.pill_flush, right_pill=row.right_pill))
     return lines

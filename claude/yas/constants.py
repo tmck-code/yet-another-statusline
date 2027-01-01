@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Keep in sync with pyproject.toml's [project] version — pyproject isn't
 # shipped with the runtime copy under ~/.claude, so the value lives here too.
-VERSION    = '0.9.10'
+VERSION    = '0.15.2'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
@@ -70,6 +70,10 @@ def transcript_cache_path(session_id: str) -> Path:
     return cache_dir() / f'transcripts.{session_id}.json'
 
 
+def shell_cpu_cache_path(session_id: str) -> Path:
+    return cache_dir() / f'shell-cpu.{session_id}.json'
+
+
 def tokens_log() -> Path:
     return runtime_dir() / 'tokens.log'
 
@@ -107,20 +111,38 @@ def projects_dir() -> Path:
     return CLAUDE_DIR / 'projects'
 
 
+def claude_sessions_dir() -> Path:
+    'Claude Code\'s per-process session files: `<pid>.json`.'
+    return CLAUDE_DIR / 'sessions'
+
+
 def settings_path() -> Path:
     return CLAUDE_DIR / 'settings.json'
 
 
-# Default auto-compact window (tokens) per model context-window size. The host
-# payload does not carry it. Sizes absent here default to the full window.
-AUTO_COMPACT_WINDOW_DEFAULTS: dict[int, int] = {
-    1_000_000: 400_000,
-}
 AUTO_COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+# What Claude Code's `auto` window is on a model whose context window is larger
+# than this (since about v2.1.334).
+AUTO_COMPACT_DEFAULT_WINDOW = 400_000
+# Window sizes `auto` is assumed to come in, when worked out from `used_percentage`.
+AUTO_COMPACT_WINDOW_STEP = 50_000
+# How far, in percentage points, tokens / window may be from `used_percentage`
+# for the default or the whole context window to count as fitting. 1 also covers a
+# host that truncates or rounds up, so the pick does not change back and forth.
+AUTO_COMPACT_PCT_TOLERANCE = 1.0
+# The percentage from which the whole context window can be picked over the
+# default. It is the common `auto` window on older Claude Code, so this is kept
+# low; a true window of 750K-950K can be mistaken for it until about 30%.
+AUTO_COMPACT_FULL_WINDOW_MIN_PCT = 5
+# With no `used_percentage`, how far past the default window the token count must
+# be before the whole context window is used instead.
+AUTO_COMPACT_OVERFLOW_TOKENS = 20_000
 
 
 MIN_WIDTH    = 40
 DEFAULT_MAX_WIDTH    = 140
+# Fill the terminal; `max_width` applies only when this is off.
+DEFAULT_FULL_WIDTH   = True
 # Repo-levels (not path segments) the OpenSpec downward scan descends below
 # cwd before pruning. 1 (the historic hardcoded behavior) finds a nested
 # openspec/ in a repo directly below cwd; 0 disables the downward scan
@@ -131,6 +153,8 @@ DEFAULT_SOFT_LIMIT   = 150_000
 DEFAULT_TOKEN_WINDOW = 60.0
 DEFAULT_THEME        = 'claude-dark'
 DEFAULT_SHOW_DAY_STATS = True
+# 'auto' shows the cost cell only when the raw payload carries no rate_limits.
+DEFAULT_SHOW_COST: bool | str = 'auto'
 DEFAULT_SHOW_TOOL_USES = False
 DEFAULT_SHOW_GIT_STATUS = True
 # Seconds a cached `git status` result is reused (shared across sessions).
@@ -141,9 +165,20 @@ DEFAULT_LABELS         = False
 # Context-state word (ported from Dumbometer, MIT). Opt-in: off by default so
 # the context line's byte output is unchanged unless explicitly enabled.
 DEFAULT_CONTEXT_STATE      = False
+DEFAULT_CONTEXT_BAR_MAX_WIDTH = 60
+# Threshold marker inside the wide context bar: a thin left-edge bar, so it is
+# not mistaken for a cell divider.
+GLYPH_CTX_MARKER = '\u258f'
+# Leading-edge cell of the wide context bar, 1/8 to 7/8 of a cell (U+258F..U+2589).
+# The 1/8 block is the marker's glyph: an edge is drawn in the band colour on the
+# track, a marker in the theme's unfilled-marker colour (on the fill: black or white).
+GLYPH_CTX_EIGHTHS = '\u258f\u258e\u258d\u258c\u258b\u258a\u2589'
 DEFAULT_CONTEXT_LABELS:     tuple[str, ...] = ('Smart', 'Coasting', 'Foggy', 'Cooked', 'Dumb')
-DEFAULT_CONTEXT_THRESHOLDS: tuple[int, ...] = (25, 50, 70, 90)
-TRANSCRIPT_CACHE_VERSION   = 3
+TRANSCRIPT_CACHE_VERSION   = 4
+# Schema version of the per-subagent parse fold state; bump on any state shape change.
+PARSE_FOLD_VERSION         = 5
+# Schema version of the main-transcript in-flight Bash fold (`shellflight`); bump when which lines it reads changes.
+SHELL_FLIGHT_FOLD_VERSION  = 1
 TRANSCRIPT_CACHE_KEEP_SECONDS = 86400.0  # 24 h — comfortably beyond ABANDONED_HORIZON_SECONDS = 1800
 TRANSCRIPT_CACHE_SUBKEY_MAX = 4          # max sub-keys retained per transcript per result kind
 DEFAULT_TRANSCRIPT_CACHE   = True
@@ -193,6 +228,15 @@ SUBAGENT_TREE_PLAN_WIDTH = 68
 # in the tree-mode side-by-side split. `zip_columns` already puts one space on
 # each side of the `│`, so this is the extra breathing room on top of that.
 SUBAGENT_TREE_PLAN_PAD = 1
+# Floors of the wide-layout task list / agent section split (`_add_agent_sections`).
+# The agent column needs TASKS_SIDE_AGENT_MIN_W to draw name, model, tokens, loc,
+# cpu/mem/time and activity with a description of SUBAGENT_DESC_FLOOR columns.
+# The task column needs TASKS_SIDE_PLAN_MIN_W for a legible subject after its
+# timer, glyph and number. Below the sum (+7: borders, pads and divider) the task
+# list is not drawn.
+TASKS_SIDE_PLAN_MIN_W  = 28
+TASKS_SIDE_AGENT_MIN_W = 100
+TASKS_SIDE_MIN_WIDTH   = TASKS_SIDE_PLAN_MIN_W + TASKS_SIDE_AGENT_MIN_W + 7
 # Narrow-tier plan + subagent side-by-side (build_narrow). Unlike the wide
 # tier's tree-mode split, both columns use their *one-line* forms
 # (task_row's non-compact per-item list, subagent_row's oneline collapse) —
@@ -222,22 +266,10 @@ PLAN_ONELINE_MIN_W = 12
 # column floors above. width - 4 - 3 >= PLAN_ONELINE_MIN_W +
 # SUBAGENT_ONELINE_MIN_W => width >= 7 + 12 + 26 = 45.
 NARROW_SIDE_BY_SIDE_MIN_WIDTH = PLAN_ONELINE_MIN_W + SUBAGENT_ONELINE_MIN_W + 7
-# Floor for the wide layout's three-segment tokens │ cost │ rate row. Below this
-# the row cannot hold both columns at full size plus the rate/spark leader, so
-# build_wide drops it for the compact context line instead of overflowing the
-# box. The exact, content-aware minimum is computed per-render by
-# Renderer.tokens_cost (its ``min_width`` return) — this constant is a flat
-# floor on top of that. Deliberately pinned to MEDIUM_WIDTH (the box width
-# where build_wide itself starts) rather than a higher magic number: the old
-# value of 85 opened an 80-84 band where the plugin row (gated only by
-# MEDIUM_WIDTH) had already appeared but the context/tokens row was still
-# degraded to the compact form — an inconsistent shed ladder. Aligning the
-# two floors means both upgrade together at the same box width.
-TOKENS_COST_MIN_WIDTH = MEDIUM_WIDTH
 # Cap, in columns, on each individually-distributed justify "extra" slot in
 # the wide top row (path/elapsed/5h/7d/cache breathing room — see
 # `build_wide`'s justify block). Below `Renderer.JUSTIFY_PAD_CAP=4`'s sibling
-# for the tokens/cost row, this is the same idea applied one level up: without
+# for the tokens cell, this is the same idea applied one level up: without
 # a cap, `total_slack` (which scales linearly with `width` once nothing is
 # being shed — proven unbounded above width~150 by direct comparison against
 # the pre-refactor renderer) turns into several UNCAPPED, individually-large
@@ -251,31 +283,18 @@ TOKENS_COST_MIN_WIDTH = MEDIUM_WIDTH
 # while the residual outer padding this constant permits (well under 6 cols
 # per side) stays below the width-gap audit's own gap-detection threshold.
 TOPROW_JUSTIFY_OUTER_CAP = 8
-# Floor for the wide layout's four-segment tokens │ lines │ cost │ rate row.
-# This constant gates ONLY the lines segment; TOKENS_COST_MIN_WIDTH must stay
-# at MEDIUM_WIDTH because bumping it would regress every terminal below 103
-# into the compact context line (losing the cost/rate row entirely, not just
-# the lines).
-LINES_SEGMENT_MIN_WIDTH = 103
-# Upper bound, in visible columns, on the "skills + plugins" content fed into
-# the tokens/cost row's trailing column (`tokens_cost`'s `trailing_content`).
-# That column shares the row with the tokens/lines/cost segments, so it never
-# gets anywhere near a full row's width -- pre-clipping to this fixed,
-# realistic-widest cap (rather than the box's own width-3) keeps
-# `tokens_cost`'s own include/shed gate satisfiable even at very wide boxes:
-# without a fixed cap, clipping to `width - 3` makes the trailing content's
-# measured width scale with the box itself, so the row's own min-width-with-
-# leader gate (tokens + cost + trailing + vseps <= box_width) could never be
-# satisfied for a long plugin/skill list at ANY width.
-PLUGINS_TRAILING_MAX_W = 300
+# Wide row 2 (cell order: layout.WIDE_ROW2_ORDER): the context bar is at most
+# `[layout].context_bar_max_width` cells and never under CONTEXT_BAR_MIN_W while
+# another cell is shown (1 pad + 6 amount + 1 space + 6 percentage + 1 pad). The
+# skills cell is clipped down to SKILLS_CELL_MIN_W (room for its label and a
+# full name) before it is dropped.
+CONTEXT_BAR_MIN_W = 15
+SKILLS_CELL_MIN_W = 18
 
-# Minimum trailing-column width `tokens_cost` requires before it will include
-# the "skills + plugins" column at all (few content cols + the ellipsis
-# glyph). The column is included once this minimum fits, then clipped to
-# whatever wider (or narrower) space is actually free -- gating on the full
-# measured `trailing_content` width instead would shed the whole column for
-# any list wider than the free space, rather than truncating it.
-PLUGINS_TRAILING_MIN_W = 8
+# Context-bar band colours: minimum WCAG contrast of a band against the unfilled
+# track, and minimum OKLab distance between neighbouring bands.
+BAND_TRACK_CONTRAST     = 1.5
+BAND_NEIGHBOUR_DISTANCE = 0.08
 
 # Minimum gap between the narrow tasks-header's left cluster (glyph + done/total)
 # and its right-anchored active-task timer. The timer is flush to the content
@@ -311,7 +330,6 @@ CACHE_TTL_1H_SECONDS = 3600
 class BarChars:
     FILLED = '█'
     HEAVY  = '▆'
-    MID    = ''
     EMPTY  = '░'
 
 
@@ -319,6 +337,7 @@ RESET   = '\033[0m'
 BOLD    = '\033[1m'
 FAINT   = '\033[2m'
 ITALIC  = '\033[3m'
+SGR_BG_FG_RGB = '\033[48;2;%d;%d;%dm\033[38;2;%d;%d;%dm'  # % (*bg_rgb, *fg_rgb)
 ITALIC_OFF = '\033[23m'
 BOLD_OFF   = '\033[22m'
 STRIKE  = '\033[9m'   # SGR strikethrough on  (finished-subagent task description)
@@ -374,7 +393,7 @@ GLYPH_PLUGINS       = '\uf1e6' # nf-fa-plug         (plugins label)
 GLYPH_HELPER        = '\uf4cd' # nf-mdi-star_circle (5h rate-limit helper)
 ICON_TOK_RATE       = '\U000f18a7'  # nf-md gauge         (t/m rate label)
 GLYPH_MODEL         = '\U000f08b9' # nf-md-monitor-dashboard
-GLYPH_THINKING      = '\U000f1a53' # nf-md-brain
+GLYPH_THINKING      = '\U000f09d1' # nf-md-brain
 GLYPH_LINES_READ    = '\uf441'  # nf-oct-eye
 GLYPH_LINES_CHANGED = '\uf448'  # nf-oct-pencil
 GLYPH_TASKS         = '\U000f08a8'  # nf-md-clipboard-check-outline (Task Row marker)
@@ -386,10 +405,14 @@ GLYPH_TRASH         = '\U000f0a7a' # nf-md-trash_can     (git deleted count)
 GLYPH_RENAMED       = '\U000f1031' # nf-md-file_move     (git renamed count)
 GLYPH_CONTINUATION  = '└'  # U+2514 BOX DRAWINGS LIGHT UP AND RIGHT
 GLYPH_REPLYING      = '\U000f0189'  # nf-md-message  (replying state)
+GLYPH_WAITING       = '\U000f04b2'  # nf-md-sleep (waiting state)
+GLYPH_TOOL          = '\U000f05b7'  # nf-md-wrench     (tool-call state)
+GLYPH_MCP           = '\U000f109b'  # nf-md-api        (MCP tool-call state)
 GLYPH_HOURGLASS     = '\uf253' # nf-fa-hourglass_half (subagent context size)
 GLYPH_PIE           = '\uf200' # nf-fa-pie_chart     (subagent session share)
 GLYPH_CONFIG_WARN   = '\u26a0' # U+26A0 WARNING SIGN (config-error row marker)
 GLYPH_CACHE         = '\uf49b'  # nf-oct-cache  (cache countdown)
+ICON_TERMINAL       = '\uf120'  # nf-fa-terminal  (shell commands section)
 GLYPH_WF_HEADER     = '\u25b8'  # \u25b8 U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE (workflow run header)
 GLYPH_WF_SUMMARY    = '\u2514'  # \u2514 U+2514 BOX DRAWINGS LIGHT UP AND RIGHT (workflow run summary)
 GLYPH_WF_CURRENT    = '\u276f'  # \u276f U+276F HEAVY RIGHT-POINTING ANGLE QUOTATION MARK ORNAMENT (current-phase marker)
@@ -409,6 +432,50 @@ ARROW_IN_ACTIVE  = '\U0001f847'  # \ud83e\udc47 heavy downwards arrow (billed-in
 ARROW_IN_IDLE    = '\u2193'      # \u2193 U+2193 downwards arrow
 ARROW_OUT_ACTIVE = '\U0001f845'  # \ud83e\udc45 heavy upwards arrow (output recently active)
 ARROW_OUT_IDLE   = '\u2191'      # \u2191 U+2191 upwards arrow
+
+# Codepoint bounds (inclusive). The emoji block is what single-width mode replaces;
+# Supplemental Arrows-C sits inside it but is EAW=N (1 col), so it is excluded.
+EMOJI_FIRST        = 0x1F300
+EMOJI_LAST         = 0x1FAFF
+ARROWS_C_FIRST     = 0x1F800
+ARROWS_C_LAST      = 0x1F8FF
+
+# East-Asian-Width W/F codepoints, inclusive and sorted, generated from Unicode
+# 15.1. Held here rather than read from unicodedata, whose answers depend on the
+# interpreter: before Python 3.12 it reports every unassigned codepoint as 'F'.
+WIDE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x1100, 0x115F), (0x231A, 0x231B), (0x2329, 0x232A), (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615),
+    (0x2648, 0x2653), (0x267F, 0x267F), (0x2693, 0x2693), (0x26A1, 0x26A1),
+    (0x26AA, 0x26AB), (0x26BD, 0x26BE), (0x26C4, 0x26C5), (0x26CE, 0x26CE),
+    (0x26D4, 0x26D4), (0x26EA, 0x26EA), (0x26F2, 0x26F3), (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B),
+    (0x2728, 0x2728), (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755),
+    (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x2E80, 0x2E99),
+    (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5), (0x2FF0, 0x303E), (0x3041, 0x3096),
+    (0x3099, 0x30FF), (0x3105, 0x312F), (0x3131, 0x318E), (0x3190, 0x31E3),
+    (0x31EF, 0x321E), (0x3220, 0x3247), (0x3250, 0x4DBF), (0x4E00, 0xA48C),
+    (0xA490, 0xA4C6), (0xA960, 0xA97C), (0xAC00, 0xD7A3), (0xF900, 0xFAFF),
+    (0xFE10, 0xFE19), (0xFE30, 0xFE52), (0xFE54, 0xFE66), (0xFE68, 0xFE6B),
+    (0xFF01, 0xFF60), (0xFFE0, 0xFFE6), (0x16FE0, 0x16FE4), (0x16FF0, 0x16FF1),
+    (0x17000, 0x187F7), (0x18800, 0x18CD5), (0x18D00, 0x18D08), (0x1AFF0, 0x1AFF3),
+    (0x1AFF5, 0x1AFFB), (0x1AFFD, 0x1AFFE), (0x1B000, 0x1B122), (0x1B132, 0x1B132),
+    (0x1B150, 0x1B152), (0x1B155, 0x1B155), (0x1B164, 0x1B167), (0x1B170, 0x1B2FB),
+    (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A),
+    (0x1F200, 0x1F202), (0x1F210, 0x1F23B), (0x1F240, 0x1F248), (0x1F250, 0x1F251),
+    (0x1F260, 0x1F265), (0x1F300, 0x1F320), (0x1F32D, 0x1F335), (0x1F337, 0x1F37C),
+    (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F43E), (0x1F440, 0x1F440), (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5),
+    (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D7), (0x1F6DC, 0x1F6DF),
+    (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA88), (0x1FA90, 0x1FABD), (0x1FABF, 0x1FAC5), (0x1FACE, 0x1FADB),
+    (0x1FAE0, 0x1FAE8), (0x1FAF0, 0x1FAF8), (0x20000, 0x2FFFD), (0x30000, 0x3FFFD),
+)
+WIDE_FIRSTS: tuple[int, ...] = tuple(first for first, _ in WIDE_RANGES)
 
 MIDDLE_DOT    = '\u00b7'  # \u00b7 U+00B7 MIDDLE DOT (generic separator)
 WF_PHASE_DOT  = MIDDLE_DOT  # workflow phase-trail separator (alias of MIDDLE_DOT)
@@ -487,14 +554,24 @@ ASCII_GLYPHS: dict[str, str] = {
     GLYPH_TRASH:        '-',
     GLYPH_RENAMED:      '>',
     GLYPH_REPLYING:     ':',
+    GLYPH_WAITING:      '.',
+    GLYPH_TOOL:         '>',
+    GLYPH_MCP:          '@',
     GLYPH_HOURGLASS:    'H',
     GLYPH_PIE:          '%',
     GLYPH_CACHE:        '~',
     GLYPH_CLEAR:        'C',
+    ICON_TERMINAL:      '>',
     ICON_LIMIT_5H:      'T',
     ICON_LIMIT_7D:      'D',
     GLYPH_MODEL_LIGHT:  '@',
-    BarChars.MID:       '>',
+    GLYPH_CTX_MARKER:   '|',
+    # Context-bar leading edge; 1/8 (the marker) and 4/8 (PILL_RIGHT) map to '|'.
+    '\u258e':            ':',
+    '\u258d':            ':',
+    '\u258b':            '#',
+    '\u258a':            '#',
+    '\u2589':            '#',
     # Box / structure.
     BOX_H:              '-',
     BOX_V:              '|',
@@ -576,8 +653,7 @@ ASCII_TRANSLATE = {ord(g): a for g, a in ASCII_GLYPHS.items()} | _RAMP_FALLBACK
 # Unicode (no-Nerd-Font) fallbacks. `unicode` glyph_mode replaces ONLY the Nerd
 # Font Private Use Area icon glyphs with non-PUA, width-1 BMP equivalents, while
 # leaving box-drawing, block/sparkline, arrow, and punctuation glyphs (which are
-# standard Unicode) intact. Keys are the 21 PUA ICON_*/GLYPH_* constants plus
-# BarChars.MID; every value is a single non-PUA char (escaped so the bytes
+# standard Unicode) intact. Keys are the PUA ICON_*/GLYPH_* constants; every value is a single non-PUA char (escaped so the bytes
 # survive diff/chat round-trips). Geometric-Shapes/Arrows are preferred over
 # emoji-presentation symbols, which many terminals render double-width.
 UNICODE_PUA: dict[str, str] = {
@@ -601,14 +677,17 @@ UNICODE_PUA: dict[str, str] = {
     GLYPH_TRASH:        '⌫',  # trash-can
     GLYPH_RENAMED:      '⇄',  # file-move
     GLYPH_REPLYING:     '»',  # message
+    GLYPH_WAITING:      '☾',  # sleep
+    GLYPH_TOOL:         '⌥',  # wrench
+    GLYPH_MCP:          '⇌',  # api
     GLYPH_HOURGLASS:    '⧖',  # hourglass
     GLYPH_PIE:          '◕',  # pie-chart
     GLYPH_CACHE:        '↻',  # cache
     GLYPH_CLEAR:        '⟳',  # refresh (since-last-/clear)
+    ICON_TERMINAL:      '›',  # terminal prompt (shell commands)
     ICON_LIMIT_5H:      '◴',  # 5h rate-limit timer
     ICON_LIMIT_7D:      '◵',  # 7d rate-limit window
     GLYPH_MODEL_LIGHT:  '⊡',  # single model-pill
-    BarChars.MID:       '▪',  # progress sep
 }
 
 # Pre-built {codepoint: char} map for str.translate (used by `unicode` glyph_mode).
@@ -664,11 +743,26 @@ WORKFLOW_RUN_CAP          = 2
 # older overflow. Matches WORKFLOW_AGENT_CAP so both sections cap identically.
 SUBAGENT_DISPLAY_CAP      = 6
 
+SHELL_CPU_WARN_PERCENT = 80.0    # agent CPU column turns to the warning colour at or above this
+SHELL_MEMORY_WARN_MB   = 1024.0  # agent memory column turns to the warning colour at or above this
+SHELL_COL_GAP     = 2  # spaces between the command column and each number column
+SHELL_BG_LABEL    = 'bg'  # background process marker before a shell command
+UNKNOWN_VALUE     = '?'  # a cpu / mem value that cannot be measured (the work runs elsewhere: container, remote host)
+
+# Safety bound on the visible columns of any variable activity text (tool arg,
+# reply line, Bash command) before it is cut and suffixed with an ellipsis.
+# This is deliberately far wider than any row: the activity column is the last,
+# elastic field, and each row renderer truncates it to the width actually left
+# in the row, so text only shortens when it really exceeds the remaining space.
+ACTIVITY_TEXT_CAP = 400
+
 # A terminal (completed/killed/stopped/failed) subagent row is retained for at
 # most this many seconds after its end_ts before it drops from the cohort
 # entirely, independent of the display-cap eviction below (see
-# layout.select_visible_cohort).
-SUBAGENT_RETENTION_SECONDS = 120
+# layout.select_visible_cohort). This is the default for
+# ``[agents] finished_display_seconds``, which drives the info layer's cohort
+# horizons as well.
+SUBAGENT_RETENTION_SECONDS = 30
 
 # Tree-single rows: the description/activity text columns are now the
 # ELASTIC side of the layout — they truncate first as the terminal narrows,

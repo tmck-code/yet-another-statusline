@@ -662,3 +662,29 @@ class TestWorkflowLayout:
         # wf_0 is newest (mtime now - 0), wf_1 next; wf_2 overflows.
         assert 'wf_0' in header_rows[0]
         assert 'wf_1' in header_rows[1]
+
+
+class TestWorkflowParseCache:
+
+    def test_cache_hit_skips_reparse(self, tmp_home, monkeypatch):
+        # setup
+        import yas.info.subagents as subagents_mod
+        from yas.info.parsecache import TranscriptCache
+        root = _session_root(tmp_home)
+        _write_workflow_agent(
+            root, 'wf_x', 'a1',
+            jsonl_lines=[_assistant_line('m1', input_tokens=10, output_tokens=5)],
+            mtime=time.time(),
+        )
+        cache = TranscriptCache(SESSION_ID)
+        first = RunningWorkflows.from_session(SESSION_ID, PROJECT_DIR, cache=cache)
+        folded: list[int] = []
+        real = subagents_mod._parse_fold
+        monkeypatch.setattr(subagents_mod, '_parse_fold', lambda *a, **k: folded.append(1) or real(*a, **k))
+
+        # execute
+        second = RunningWorkflows.from_session(SESSION_ID, PROJECT_DIR, cache=cache)
+
+        # verify
+        assert folded == []
+        assert second.workflows[0].agents[0].output == first.workflows[0].agents[0].output == 5

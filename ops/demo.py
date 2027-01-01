@@ -196,17 +196,26 @@ def _subagent_content_block(spec: object) -> dict[str, object] | None:
 
     ('text', '<snippet>')   -> a text block   (renders `GLYPH_REPLYING <snippet>`)
     ('<Tool>', {..input..}) -> a tool_use block (renders `GLYPH_TASKS Tool[arg]`)
+    ('thinking', '<text>')  -> a thinking block (renders as a thinking agent)
 
-    The two forms are distinguished by the second element's type (str vs dict),
-    which lets a scenario interleave them in a single message (e.g. the
-    [text, tool_use, text] case the parser must collapse to the tool_use).
+    The forms are distinguished by the second element's type (str vs dict) and
+    the head name, which lets a scenario interleave them in a single message
+    (e.g. the [text, tool_use, text] case the parser must collapse to the
+    tool_use).
     """
     if isinstance(spec, tuple) and len(spec) == 2:
         head, body = spec
+        if head == 'thinking' and isinstance(body, str):
+            return {'type': 'thinking', 'thinking': body}
         if head == 'text' and isinstance(body, str):
             return {'type': 'text', 'text': body}
         if isinstance(body, dict):
-            return {'type': 'tool_use', 'name': str(head), 'input': body}
+            block: dict[str, object] = {'type': 'tool_use', 'name': str(head), 'input': body}
+            if body.get('run_in_background'):
+                # An unresolved background Bash call needs an id to be tracked
+                # in flight (the agent then renders as waiting on a shell).
+                block['id'] = 'toolu_demo_bg_' + re.sub(r'\W+', '_', str(body.get('command', '')))[:24]
+            return block
     return None
 
 
@@ -643,6 +652,9 @@ def write_transcript(
     base_time: float | None = None,
     cache_anchor_secs_ago: float | None = None,
     cache_1h_tier: bool = False,
+    bash_calls: list[tuple[str, bool]] | None = None,
+    thinking_secs_ago: float | None = None,
+    lines: tuple[int, int] | None = None,
 ) -> None:
     if base_time is None:
         base_time = time.time()
@@ -730,6 +742,84 @@ def write_transcript(
                     'content': [content],
                 },
             })
+    for i, (command, background) in enumerate(bash_calls or []):
+        msgs.append({
+            'type': 'assistant',
+            'timestamp': _iso(base_time),
+            'message': {
+                'id': f'msg_bash_{i}',
+                'role': 'assistant',
+                'content': [{
+                    'type': 'tool_use',
+                    'name': 'Bash',
+                    'input': {'command': command, 'run_in_background': background},
+                }],
+            },
+        })
+    if lines is not None:
+        read_n, changed_n = lines
+        if read_n > 0:
+            msgs.append({
+                'type': 'assistant',
+                'timestamp': _iso(base_time),
+                'message': {
+                    'id': 'msg_main_lines_read',
+                    'role': 'assistant',
+                    'content': [{
+                        'type': 'tool_use',
+                        'id':   'tool_main_lines_read',
+                        'name': 'Read',
+                        'input': {'file_path': 'claude/yas/layout.py'},
+                    }],
+                },
+            })
+            content = '\n'.join(f'{n}\tline{n}' for n in range(1, read_n + 1)) + '\n'
+            msgs.append({
+                'type': 'user',
+                'timestamp': _iso(base_time),
+                'message': {
+                    'role': 'user',
+                    'content': [{
+                        'type': 'tool_result',
+                        'tool_use_id': 'tool_main_lines_read',
+                        'content': content,
+                    }],
+                },
+            })
+        if changed_n > 0:
+            msgs.append({
+                'type': 'assistant',
+                'timestamp': _iso(base_time),
+                'message': {
+                    'id': 'msg_main_lines_changed',
+                    'role': 'assistant',
+                    'content': [{
+                        'type': 'tool_use',
+                        'name': 'Edit',
+                        'input': {
+                            'file_path': 'claude/yas/layout.py',
+                            'old_string': 'x\n' * changed_n,
+                            'new_string': 'y',
+                        },
+                    }],
+                },
+            })
+    if thinking_secs_ago is not None:
+        # A trailing thinking-only assistant message: its first-line timestamp
+        # is the thinking start the agents-style main row times from.
+        msgs.append({
+            'type': 'assistant',
+            'timestamp': _iso(base_time - thinking_secs_ago),
+            'message': {
+                'id': 'msg_main_thinking',
+                'role': 'assistant',
+                'usage': {
+                    'input_tokens': 0, 'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0, 'output_tokens': 0,
+                },
+                'content': [{'type': 'thinking', 'thinking': 'Working through the next step'}],
+            },
+        })
     transcript.write_text('\n'.join(json.dumps(m) for m in msgs) + '\n')
 
 
@@ -967,6 +1057,210 @@ class ScenarioConfig:
     cache_anchor_secs_ago: float | None      = None
     cache_1h_tier:         bool              = False
     columns:       int | None                = None
+    # (command, rss_mb, cpu_seconds, elapsed_seconds, background) per running
+    # shell command; rendered via the YAS_SHELL_COMMANDS_FIXTURE process table.
+    shell_commands: list[tuple[str, int, float, float, bool]] = field(default_factory=list)
+    # command -> live child argv list, for `command_mode = "current"` demos.
+    shell_children: dict[str, list[str]] = field(default_factory=dict)
+    # Seconds ago the main transcript's last assistant message started a
+    # thinking block; None writes no thinking block.
+    thinking_secs_ago: float | None = None
+    # Main transcript's own (lines_read, lines_changed) pair, driving the
+    # main row's self-scoped LOC field.
+    main_lines: tuple[int, int] | None = None
+
+
+
+_AGENTS_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Gate PR 266 review findings', 4_300, 900,
+     ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 397),
+    ('worker', 'Boundary + lanes refactor', 2_600, 700,
+     ('Bash', {'command': "sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'"}), None, None, None, None, 376),
+]
+
+_AGENTS_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    ('gate.sh -s 500 make test', 12, 200.0, 397.0, False),
+    ("sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'", 54, 180.0, 376.0, False),
+]
+
+# The agents style always previews the live child process, so every command
+# here needs a realistic child to show instead of a whole `&&` / `|` chain.
+_AGENTS_CHILDREN: dict[str, list[str]] = {
+    'make dev > .scratch/make-dev-266.log 2>&1': [
+        'make dev > .scratch/make-dev-266.log 2>&1',
+        'node .scratch/master/make-dev-266.mjs',
+    ],
+    'gate.sh -s 500 make test': [
+        'cargo test --workspace --all-targets',
+        'tail -4',
+    ],
+    "sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'": [
+        "sed -n '1,200p' claude/yas/layout.py",
+        "rg -n 'shell' claude/yas/layout.py",
+    ],
+    'cargo test --workspace --all-targets': [
+        'cargo test --workspace --all-targets',
+        'rustc --test main',
+    ],
+    'cargo clippy --workspace --all-targets': [
+        'cargo clippy --workspace --all-targets',
+    ],
+}
+
+_AGENTS_THINKING_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Mandala vote pair_differs', 4_300, 900,
+     ('thinking', 'Comparing the two vote records'), None, None, None, None, 27),
+    ('worker', 'Boundary + lanes refactor', 2_600, 700,
+     ('thinking', 'Checking lane boundaries'), None, None, None, None, 8),
+]
+
+_AGENTS_MANY_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Gate and lint the workspace', 8_700, 1_200, [
+        ('Bash', {'command': 'cargo test --workspace --all-targets'}),
+        ('Bash', {'command': 'cargo clippy --workspace --all-targets'}),
+    ], None, None, None, None, 191),
+]
+
+_AGENTS_MANY_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    ('cargo test --workspace --all-targets', 1_430, 570.0, 191.0, False),
+    ('cargo clippy --workspace --all-targets', 640, 210.0, 120.0, False),
+]
+
+# Main holds two background shells (one runs in a container: cpu and mem unknown); the docs worker holds one and has a finished
+# child agent; the gate worker runs a foreground command (no extra line).
+_BG_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Serve the docs preview', 2_100, 500,
+     ('Bash', {'command': 'npm run docs:serve', 'run_in_background': True}),
+     None, None, None, None, 214),
+    ('worker', 'Gate PR 266 review findings', 4_300, 900,
+     ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 397),
+    ('explore', 'Search codebase - looking for token tracking', 3_200, 420,
+     ('text', 'Found the tracker'), 10, 1, [('completed', 10)], None, 120),
+]
+
+_BG_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    ('docker exec web pytest tests/', 16, 0.0, 429.0, True),
+    ('npm run docs:serve', 340, 40.0, 214.0, True),
+    ('gate.sh -s 500 make test', 1_200, 200.0, 397.0, False),
+]
+
+_BG_CHILDREN: dict[str, list[str]] = {
+    **_AGENTS_CHILDREN,
+    'docker exec web pytest tests/': ['docker exec web pytest tests/'],
+    'npm run docs:serve': ['node docs/serve.mjs --port 4000', 'esbuild --watch'],
+}
+
+_AGENTS_WAITING_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Gate PR 266 review findings', 4_300, 900,
+     ('Bash', {'command': 'gate.sh -s 500 make test'}), None, None, None, None, 47),
+]
+
+_AGENTS_WAITING_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('gate.sh -s 500 make test', 12, 10.0, 47.0, False),
+]
+
+# A parent orchestrator with no command of its own, waiting on a nested worker.
+_AGENTS_WAITING_TREE_SUBAGENTS: list[tuple[object, ...]] = [
+    ('orchestrator', 'Dispatch the review to workers', 2_000, 400,
+     ('text', 'All checks dispatched; waiting on the worker'), None, None, None, None, 140),
+    ('worker', 'Gate PR 266 review findings', 4_300, 900,
+     ('Bash', {'command': 'gate.sh -s 500 make test'}), None, 1, None, None, 47),
+]
+
+_CURRENT_CHAIN = (
+    'cd /home/freman/dev/audiovis/.claude/worktrees/fix-mandala-drop-iterations-floor; '
+    'export TEST_CPUS=2 RUST_DEVSHELL_ID=; '
+    '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/scripts/gate.sh" '
+    '.scratch/fix-mandala-drop-iterations-floor/gate-generator.log make test '
+    "RK='--test all generator::' 2>&1 | tail -4; "
+    'L=.scratch/fix-mandala-drop-iterations-floor/gate-generator.log; '
+    'grep "test result" $L; grep -E "^test .*FAILED|panicked" $L | head'
+)
+
+_CURRENT_SUBAGENTS: list[tuple[object, ...]] = [
+    ('worker', 'Gate generator tests', 4_300, 900,
+     ('Bash', {'command': _CURRENT_CHAIN}), None, None, None, None, 397),
+    ('worker', 'Boundary + lanes refactor', 2_600, 700,
+     ('Bash', {'command': "sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'"}), None, None, None, None, 376),
+]
+
+_AVG_CPU_TOML = '\n[agents.resource_usage]\ncpu = "average"\n'
+
+_CURRENT_COMMANDS: list[tuple[str, int, float, float, bool]] = [
+    ('make dev > .scratch/make-dev-266.log 2>&1', 101, 0.0, 688.0, True),
+    (_CURRENT_CHAIN, 12, 200.0, 397.0, False),
+    ("sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'", 54, 180.0, 376.0, False),
+]
+
+_CURRENT_CHILDREN: dict[str, list[str]] = {
+    _CURRENT_CHAIN: ['cargo test --test all generator::', 'tail -4'],
+    'make dev > .scratch/make-dev-266.log 2>&1': [
+        'make dev > .scratch/make-dev-266.log 2>&1',
+        'node .scratch/master/make-dev-266.mjs',
+    ],
+    "sed -n '1,200p' claude/yas/layout.py | rg -n 'shell'": [
+        "sed -n '1,200p' claude/yas/layout.py",
+        "rg -n 'shell' claude/yas/layout.py",
+    ],
+}
+
+# The `cd … ; export … ; gate.sh …` chain with no live child left (a builtin
+# segment is running, or the shell is between segments): the agents preview
+# must show the first individual command, not the whole tool call.
+_FALLBACK_CHILDREN: dict[str, list[str]] = {
+    **_CURRENT_CHILDREN,
+    _CURRENT_CHAIN: [],
+}
+
+
+
+def _subagent_bash_commands(subagents: list[tuple[object, ...]]) -> set[str]:
+    'Commands of the Bash tool_use actions in a scenario\'s subagents (their transcripts, not the main one, record them).'
+    out: set[str] = set()
+    for row in subagents:
+        action = row[4] if len(row) > 4 else None
+        actions = action if isinstance(action, list) else [action]
+        for item in actions:
+            if isinstance(item, tuple) and len(item) == 2 and item[0] == 'Bash' and isinstance(item[1], dict):
+                out.add(str(item[1].get('command', '')))
+    return out
+
+
+def build_shell_fixture(
+    commands: list[tuple[str, int, float, float, bool]],
+    children: dict[str, list[str]] | None = None,
+) -> dict[str, object]:
+    """Process table: statusline -> sh -> claude -> wrapper bash -> child."""
+    procs: list[dict[str, object]] = [
+        {'pid': 10, 'ppid': 1,  'rss_kb': 300_000, 'cpu_s': 900.0, 'elapsed_s': 7_200.0, 'argv': '/usr/bin/claude'},
+        {'pid': 20, 'ppid': 10, 'rss_kb': 2_000,   'cpu_s': 0.1,   'elapsed_s': 1.0,     'argv': '/bin/sh -c statusline'},
+        {'pid': 30, 'ppid': 20, 'rss_kb': 30_000,  'cpu_s': 0.1,   'elapsed_s': 1.0,     'argv': 'python3 statusline_command.py'},
+    ]
+    for i, (command, rss_mb, cpu_s, elapsed_s, _bg) in enumerate(commands):
+        pid = 100 + 10 * i
+        argv = (
+            '/bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1.sh'
+            f" && eval '{command}' < /dev/null && pwd -P >| /tmp/claude-{i:04x}-cwd"
+        )
+        procs.append({'pid': pid, 'ppid': 10, 'rss_kb': 4_000, 'cpu_s': 0.0, 'elapsed_s': elapsed_s, 'argv': argv})
+        live = (children or {}).get(command)
+        if live is None:
+            live = [f'worker-0 {command.split()[0]}', f'worker-1 {command.split()[0]}']
+        for j, child_argv in enumerate(live):
+            # Weight the first child so `command_mode = "current"` has a clear
+            # busiest process (the real selector picks by cumulative CPU).
+            cpu_weight = 0.85 if j == 0 else 0.15
+            rss_weight = 0.75 if j == 0 else 0.25
+            procs.append({
+                'pid': pid + 1 + j, 'ppid': pid,
+                'rss_kb': int((rss_mb * 1024 - 4_000) * rss_weight),
+                'cpu_s': cpu_s * cpu_weight, 'elapsed_s': elapsed_s,
+                'argv': child_argv,
+            })
+    return {'self_pid': 30, 'processes': procs}
 
 
 SCENARIOS: list[ScenarioConfig] = [
@@ -1053,6 +1347,20 @@ SCENARIOS: list[ScenarioConfig] = [
         five_hour_pct = 46.0,
         seven_day_pct = 37.0,
     ),
+    # A subagent whose last activity is an MCP tool call: renders
+    # `GLYPH_MCP server:tool[arg]` with the arg cut at ACTIVITY_TEXT_CAP.
+    ScenarioConfig(
+        name        = 'subagent-mcp-tool',
+        effort      = 'high',
+        thinking    = True,
+        context_pct = 0.48,
+        subagents   = [
+            ('browser', 'Docs', 4_200, 510, ('mcp__claude-in-chrome__navigate', {'url': 'https://docs.example.com/guides/statusline/rendering/columns'})),
+            ('explore', 'Search', 3_200, 420, ('Read', {'file_path': 'claude/statusline_command.py'})),
+        ],
+        five_hour_pct = 46.0,
+        seven_day_pct = 37.0,
+    ),
     ScenarioConfig(
         name        = 'workflows',
         effort      = 'high',
@@ -1083,6 +1391,7 @@ SCENARIOS: list[ScenarioConfig] = [
     ),
     ScenarioConfig(
         name        = 'kitchen-sink',
+        main_lines  = (1_840, 312),
         model_id    = 'claude-opus-4-7',
         model_name  = 'Opus 4.7',
         effort      = 'high',
@@ -1437,10 +1746,10 @@ SCENARIOS: list[ScenarioConfig] = [
              'Implement the backend-precomputed-spectrum change: schema bump + codegen wave',
              58_000, 3_100,
              ('text', 'Writing the final verification report before handing back to the parent thread'),
-             None, None, [('completed', 45)], (920, 310)),
-            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 55)], (48, 4)),
+             None, None, [('completed', 15)], (920, 310), 59),
+            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 25)], (48, 4), 58),
             ('general-purpose', 'Stopped after the parent task already wrapped up the remaining work', 9_800, 410, None, None, None, [('stopped', 25)], (30, 0)),
-            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30)),
+            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30), 50),
         ],
         five_hour_pct = 27.0,
         seven_day_pct = 17.0,
@@ -1454,10 +1763,10 @@ SCENARIOS: list[ScenarioConfig] = [
              'Implement the backend-precomputed-spectrum change: schema bump + codegen wave',
              58_000, 3_100,
              ('text', 'Writing the final verification report before handing back to the parent thread'),
-             None, None, [('completed', 45)], (920, 310)),
-            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 55)], (48, 4)),
+             None, None, [('completed', 15)], (920, 310), 59),
+            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 25)], (48, 4), 58),
             ('general-purpose', 'Stopped after the parent task already wrapped up the remaining work', 9_800, 410, None, None, None, [('stopped', 25)], (30, 0)),
-            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30)),
+            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30), 50),
         ],
         five_hour_pct = 27.0,
         seven_day_pct = 17.0,
@@ -1471,10 +1780,10 @@ SCENARIOS: list[ScenarioConfig] = [
              'Implement the backend-precomputed-spectrum change: schema bump + codegen wave',
              58_000, 3_100,
              ('text', 'Writing the final verification report before handing back to the parent thread'),
-             None, None, [('completed', 45)], (920, 310)),
-            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 55)], (48, 4)),
+             None, None, [('completed', 15)], (920, 310), 59),
+            ('general-purpose', 'Killed mid-way through a runaway grep across the render/ tree', 14_700,    640, None, None, None, [('killed', 25)], (48, 4), 58),
             ('general-purpose', 'Stopped after the parent task already wrapped up the remaining work', 9_800, 410, None, None, None, [('stopped', 25)], (30, 0)),
-            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30)),
+            ('general-purpose', 'Re-opened to patch a follow-up review note in the border math', 26_500,  1_850, ('Edit', {'file_path': 'render/borders.py', 'old_string': 'a', 'new_string': 'b'}), None, None, [('', 5)], (95, 30), 50),
         ],
         five_hour_pct = 27.0,
         seven_day_pct = 17.0,
@@ -1498,7 +1807,7 @@ SCENARIOS: list[ScenarioConfig] = [
             ('spec-implementer', 'Implement the backend-precomputed-spectrum change', 41_000_000, 12_600, ('Bash', {'command': 'openspec show backend-precomputed-spectrum --json'}), None, None, None, (410, 60)),
             ('general-purpose',  'Port the catalogue sweep render to the browser',      6_800_000,  9_400, ('Write', {'file_path': 'report-sweep-render.md'}), None, 1, [('completed', 90)], (410, 120)),
             ('general-purpose',  'Explore the build-up zoom and moves system',          2_600_000,  2_100, ('Grep', {'pattern': 'buildUp'}), None, 1, None, (120, 0)),
-            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 45)], (180, 60)),
+            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 15)], (180, 60), 55),
             ('api',              'Find the download popup UI code',                     900_000,    380, ('Grep', {'pattern': 'downloadPopup'}), None, 1, None, (40, 0)),
         ],
         five_hour_pct = 36.0,
@@ -1520,7 +1829,7 @@ SCENARIOS: list[ScenarioConfig] = [
             ('spec-implementer', 'Implement the backend-precomputed-spectrum change', 41_000_000, 12_600, ('Bash', {'command': 'openspec show backend-precomputed-spectrum --json'}), None, None, None, (410, 60)),
             ('general-purpose',  'Port the catalogue sweep render to the browser',      6_800_000,  9_400, ('Write', {'file_path': 'report-sweep-render.md'}), None, 1, [('completed', 90)], (410, 120)),
             ('general-purpose',  'Explore the build-up zoom and moves system',          2_600_000,  2_100, ('Grep', {'pattern': 'buildUp'}), None, 1, None, (120, 0)),
-            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 45)], (180, 60)),
+            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 15)], (180, 60), 55),
             ('api',              'Find the download popup UI code',                     900_000,    380, ('Grep', {'pattern': 'downloadPopup'}), None, 1, None, (40, 0)),
         ],
         five_hour_pct = 36.0,
@@ -1541,7 +1850,7 @@ SCENARIOS: list[ScenarioConfig] = [
             ('spec-implementer', 'Implement the backend-precomputed-spectrum change', 41_000_000, 12_600, ('Bash', {'command': 'openspec show backend-precomputed-spectrum --json'}), None, None, None, (410, 60)),
             ('general-purpose',  'Port the catalogue sweep render to the browser',      6_800_000,  9_400, ('Write', {'file_path': 'report-sweep-render.md'}), None, 1, [('completed', 90)], (410, 120)),
             ('general-purpose',  'Explore the build-up zoom and moves system',          2_600_000,  2_100, ('Grep', {'pattern': 'buildUp'}), None, 1, None, (120, 0)),
-            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 45)], (180, 60)),
+            ('ui',               'Wire NotationView into main.ts',                     5_200_000,  6_100, ('Write', {'file_path': 'render/main.ts'}), None, 1, [('completed', 15)], (180, 60), 55),
             ('api',              'Find the download popup UI code',                     900_000,    380, ('Grep', {'pattern': 'downloadPopup'}), None, 1, None, (40, 0)),
         ],
         five_hour_pct = 36.0,
@@ -1595,6 +1904,101 @@ SCENARIOS: list[ScenarioConfig] = [
 five_hour = { budget = 90_000, window = "5h", anchor = "rolling" }
 seven_day = { budget = 130_000, window = "7d", anchor = "fixed", epoch = "0 0 * * 0" }
 ''',
+    ),
+    *(
+        ScenarioConfig(
+            # Agents style: main is the first row, every row carries its own
+            # command preview plus the cpu/mem/time columns.
+            name           = f'agent-main-and-subagents{suffix}',
+            subagents      = _AGENTS_SUBAGENTS,
+            shell_commands = _AGENTS_COMMANDS,
+            shell_children = _AGENTS_CHILDREN,
+            cache_anchor_secs_ago = 289.0,
+            columns        = cols,
+            yas_toml       = layout_toml,
+        )
+        for suffix, cols, layout_toml in (('', 160, _AVG_CPU_TOML), ('-80', 80, _AVG_CPU_TOML))
+    ),
+    ScenarioConfig(
+        # Main thinking (no main command) while the subagents run commands.
+        name           = 'agent-main-thinking-160',
+        subagents      = _AGENTS_SUBAGENTS,
+        shell_commands = _AGENTS_COMMANDS[1:],
+        shell_children = _AGENTS_CHILDREN,
+        thinking_secs_ago = 12,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
+    ),
+    *(
+        ScenarioConfig(
+            # Subagents thinking: 0% / 0M plus the thinking timer, at two widths.
+            name           = f'agent-thinking{subdir_suffix}',
+            subagents      = _AGENTS_THINKING_SUBAGENTS,
+            shell_commands = _AGENTS_COMMANDS[:1],
+            shell_children = _AGENTS_CHILDREN,
+            cache_anchor_secs_ago = 289.0,
+            columns        = cols,
+            yas_toml       = layout_toml,
+        )
+        for subdir_suffix, cols, layout_toml in (('-160', 160, _AVG_CPU_TOML), ('-80', 80, _AVG_CPU_TOML))
+    ),
+    ScenarioConfig(
+        # Aggregation: one subagent owns two commands -> summed cpu/mem,
+        # longest elapsed and `+1` next to the preview.
+        name           = 'agent-many-200',
+        subagents      = _AGENTS_MANY_SUBAGENTS,
+        shell_commands = _AGENTS_MANY_COMMANDS,
+        shell_children = _AGENTS_CHILDREN,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 200,
+        yas_toml       = '[layout]\nfull_width = true\nlabels = true\n' + _AVG_CPU_TOML,
+    ),
+    ScenarioConfig(
+        # command_mode = "current": the long `;`/`|` chain is replaced by the
+        # busiest live child process, with that process's cpu/mem/time.
+        name           = 'agent-current-command-160',
+        subagents      = _CURRENT_SUBAGENTS,
+        shell_commands = _CURRENT_COMMANDS,
+        shell_children = _CURRENT_CHILDREN,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
+    ),
+    ScenarioConfig(
+        # Same agents style with no live child left for the long chain: the
+        # preview falls back to the first individual command (`cd …`), never the
+        # whole `&&` / `;` tool call.
+        name           = 'agent-current-fallback-160',
+        subagents      = _CURRENT_SUBAGENTS,
+        shell_commands = _CURRENT_COMMANDS,
+        shell_children = _FALLBACK_CHILDREN,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
+    ),
+    ScenarioConfig(
+        # Main has no command of its own and a top-level worker is running:
+        # main shows ✻ Waiting… with 0% / 0M and the worker's age as the timer.
+        name           = 'agent-waiting-160',
+        subagents      = _AGENTS_WAITING_SUBAGENTS,
+        shell_commands = _AGENTS_WAITING_COMMANDS,
+        shell_children = _AGENTS_CHILDREN,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
+    ),
+    ScenarioConfig(
+        # Default config (cpu averaged): every background shell has its own `bg` line
+        # under its owner (main has two, the docs worker one plus a finished
+        # child agent), while the gate worker's foreground Bash stays on its row.
+        name           = 'agents-background-commands',
+        subagents      = _BG_SUBAGENTS,
+        shell_commands = _BG_COMMANDS,
+        shell_children = _BG_CHILDREN,
+        cache_anchor_secs_ago = 289.0,
+        columns        = 160,
+        yas_toml       = _AVG_CPU_TOML,
     ),
 ]
 
@@ -1695,6 +2099,9 @@ def render_scenario(
         tasks=cfg.tasks or None,
         cache_anchor_secs_ago=cfg.cache_anchor_secs_ago,
         cache_1h_tier=cfg.cache_1h_tier,
+        bash_calls=[(c[0], c[4]) for c in cfg.shell_commands if c[0] not in _subagent_bash_commands(cfg.subagents)] or None,
+        thinking_secs_ago=cfg.thinking_secs_ago,
+        lines=cfg.main_lines,
     )
     write_settings(claude, cfg.plugins)
     yas_toml_path = claude / 'yas.toml'
@@ -1772,8 +2179,18 @@ def render_scenario(
     else:
         snap_env.setdefault('COLUMNS', str(SNAPSHOT_COLS))
     snap_env.setdefault('STATUSLINE_TOKEN_WINDOW', str(SNAP_WINDOW))
+    # Snapshots are capped at `max_width` so their width does not follow COLUMNS.
+    # The env var beats TOML, so leave a scenario that sets the knob alone.
+    if 'full_width' not in (cfg.yas_toml or ''):
+        snap_env.setdefault('YAS_FULL_WIDTH', '0')
     if theme is not None:
         snap_env['YAS_THEME'] = theme
+    if cfg.shell_commands:
+        fixture_p = tmpdir / 'shell-commands-fixture.json'
+        fixture_p.write_text(json.dumps(build_shell_fixture(cfg.shell_commands, cfg.shell_children)))
+        snap_env['YAS_SHELL_COMMANDS_FIXTURE'] = str(fixture_p)
+    else:
+        snap_env.pop('YAS_SHELL_COMMANDS_FIXTURE', None)
     out = render_once(snap_env, json.dumps(raw))
     stem = theme if theme is not None else cfg.name
     out_dir.mkdir(parents=True, exist_ok=True)

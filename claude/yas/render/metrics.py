@@ -11,7 +11,7 @@ from yas.render.text import fmt_tok, fmt_tok_fixed
 def fmt_lines_pair(read: int, changed: int, *, width: int = 0, fixed: bool = False) -> tuple[str, str]:
     """Format the Lines Read / Lines Changed numeric pair.
 
-    Shared by the wide tokens/cost row's session-level segment (`width=0`,
+    Shared by the wide layout's loc cell's session-level segment (`width=0`,
     `fixed=False` — a single, non-cohort row where each value renders at its
     own natural `fmt_tok` width, no cross-row alignment needed) and the
     per-subagent row cluster (`width=` the cohort's measured max — see
@@ -161,12 +161,14 @@ def subagent_cluster_width(lines_w: int, *, tok_w: int = 5) -> int:
     column before it would have to start shedding cluster fields — the
     description truncates first under width pressure, the cluster only once
     the description is already at its floor. Mirrors
-    `Renderer.subagent_row.build_cluster(True, True)`'s plain-text width
+    `Renderer.subagent_row.build_cluster(True)`'s plain-text width
     exactly (dot + tok + sep + lines_field); see
     `subagent_cluster_field_offsets` for the matching per-field offsets.
     """
     dot          = 2  # '· '
     sep          = 3  # ' · '
+    if not lines_w:  # no lines field: '· tok'
+        return dot + tok_w
     # <read> + ' / ' + <changed>, each side `lines_w` wide.
     lines_full_w = lines_w + 3 + lines_w
     return dot + tok_w + sep + lines_full_w

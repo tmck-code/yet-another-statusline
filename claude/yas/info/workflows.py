@@ -21,7 +21,13 @@ from yas.constants import (
     _sanitize,
     projects_dir,
 )
-from yas.info.subagents import RunningSubagent, parse_transcript
+from yas.info.parsecache import TranscriptCache
+from yas.info.subagents import (
+    _EMPTY_PARSE,
+    RunningSubagent,
+    _parse_result,
+    parse_transcript_state,
+)
 from yas.render.text import _middle_ellipsis
 
 
@@ -177,7 +183,7 @@ class RunningWorkflows:
         return f'RunningWorkflows(workflows={self.workflows!r})'
 
     @classmethod
-    def from_session(cls, session_id: str, project_dir: str) -> RunningWorkflows:
+    def from_session(cls, session_id: str, project_dir: str, *, cache: TranscriptCache | None = None) -> RunningWorkflows:
         if not session_id or not project_dir:
             return cls()
         # Same projects/ dir convention as RunningSubagents.from_session: every
@@ -192,7 +198,7 @@ class RunningWorkflows:
             for run_dir in sorted(runs_dir.iterdir()):
                 if not run_dir.is_dir():
                     continue
-                agents = cls._parse_agents(run_dir)
+                agents = cls._parse_agents(run_dir, cache)
                 if not agents:
                     continue
                 wf = RunningWorkflow(run_id=run_dir.name, name=run_dir.name, phase='', agents=agents)
@@ -204,15 +210,22 @@ class RunningWorkflows:
         return cls(workflows=workflows)
 
     @staticmethod
-    def _parse_agents(run_dir: Path) -> list[RunningSubagent]:
+    def _parse_agents(run_dir: Path, cache: TranscriptCache | None = None) -> list[RunningSubagent]:
         agents: list[RunningSubagent] = []
         for jsonl in run_dir.glob('agent-*.jsonl'):
             try:
-                mtime = jsonl.stat().st_mtime
+                st    = jsonl.stat()
+                mtime = st.st_mtime
             except OSError:
                 continue
             agent_id = jsonl.stem[len('agent-'):]  # 'agent-<id>.jsonl' -> '<id>'
-            billed_in, cache_read_in, output, first_ts, model, last_activity, end_ts, _ = parse_transcript(jsonl)
+            walk = parse_transcript_state(jsonl, cache=cache, st=st)
+            parsed = _EMPTY_PARSE if walk is None else _parse_result(walk, False)
+            # An interrupted worker never calls StructuredOutput (see from_session).
+            interrupted_ts = float(walk.get('interrupted_ts', 0.0)) if walk is not None else 0.0
+            status, end_ts = 'running', parsed.end_ts
+            if end_ts == 0.0 and interrupted_ts > 0:
+                status, end_ts = 'stopped', interrupted_ts
             # Fallback identity: the label defaults to the first prompt line and
             # lives in agent_type so subagent_row renders it as the primary
             # identity at every width. run-JSON enrichment may override it.
@@ -220,16 +233,18 @@ class RunningWorkflows:
             agents.append(RunningSubagent(
                 agent_type      = label,
                 description     = '',
-                billed_in       = billed_in,
-                output          = output,
-                first_timestamp = first_ts,
-                model           = model,
-                cache_read_in   = cache_read_in,
-                total_input     = billed_in + cache_read_in,
-                last_activity   = last_activity,
+                billed_in       = parsed.billed_in,
+                output          = parsed.output,
+                first_timestamp = parsed.first_ts,
+                model           = parsed.model,
+                cache_read_in   = parsed.cache_read_in,
+                total_input     = parsed.billed_in + parsed.cache_read_in,
+                last_activity   = parsed.last_activity,
                 end_ts          = end_ts,
+                status          = status,
                 mtime           = mtime,
                 agent_id        = agent_id,
+                last_activity_ts = parsed.last_activity_ts,
             ))
         agents.sort(key=lambda a: a.first_timestamp)
         return agents

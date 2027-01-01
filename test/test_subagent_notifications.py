@@ -615,3 +615,106 @@ def test_meta_fields_surfaced(tmp_home: Path) -> None:
     assert sub.is_fork is True
     assert sub.parent_id == 'agent-parentx'
     assert sub.model == 'claude-opus-9'
+
+
+# ---------------------------------------------------------------------------
+# Timestamp-less notification copies (e.g. an "api-request-blob" record that
+# embeds the notification text). They are not run boundaries: they must not
+# inflate run_count, mark the agent resumed, or become prev_ts.
+# ---------------------------------------------------------------------------
+def _blob_line(task_id: str, tool_use_id: str, status: str) -> str:
+    '''A record with NO timestamp that embeds the notification text.'''
+    d = {'type': 'api-request-blob', 'body': _notif_block(task_id, tool_use_id, status)}
+    return json.dumps(d) + '\n'
+
+
+def _write_timed_agent(sdir: Path, agent_id: str, line_epochs: list[float], mtime: float) -> Path:
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / f'{agent_id}.meta.json').write_text(json.dumps({'agentType': 'Explore', 'description': 'find X'}))
+    jsonl = sdir / f'{agent_id}.jsonl'
+    jsonl.write_text(''.join(
+        json.dumps({
+            'type': 'assistant',
+            'timestamp': iso_ts(epoch),
+            'message': {'id': f'msg-{i}', 'model': 'claude-x', 'usage': {}},
+        }) + '\n'
+        for i, epoch in enumerate(line_epochs)
+    ))
+    os.utime(jsonl, (mtime, mtime))
+    return jsonl
+
+
+def test_timestampless_copy_does_not_count_as_a_run(tmp_home: Path) -> None:
+    start = time.time() - 600
+    notif = start + 450
+    later_ts = _parse_iso_to_epoch(iso_ts(notif + 0.02))
+    sdir = _subagents_dir(tmp_home)
+    _write_timed_agent(sdir, 'agent-tl1', [start, start + 10], mtime=later_ts)
+    _write_session_jsonl(tmp_home, [
+        _blob_line('tl1', 'toolu_tl1', 'completed'),
+        _queue_operation_line('tl1', 'toolu_tl1', 'completed', iso_ts(notif)),
+        _user_record_line('tl1', 'toolu_tl1', 'completed', iso_ts(notif + 0.02)),
+    ])
+    sub = _get(RunningSubagents.from_session(SESSION_ID, PROJECT_DIR), 'agent-tl1')
+    assert sub.status == 'completed'
+    assert sub.run_count == 1
+    assert sub.resumed is False
+    assert sub.run_start_ts == sub.first_timestamp
+    assert sub.end_ts - sub.run_start_ts == pytest.approx(450.0, abs=0.1)
+
+
+def test_timestampless_copies_of_two_real_runs_count_as_two(tmp_home: Path) -> None:
+    start = time.time() - 3000
+    notif1 = start + 300
+    run2_start = notif1 + 100
+    notif2 = run2_start + 200
+    mtime = _parse_iso_to_epoch(iso_ts(notif2 + 0.02))
+    sdir = _subagents_dir(tmp_home)
+    _write_timed_agent(sdir, 'agent-tl2', [start, run2_start], mtime=mtime)
+    _write_session_jsonl(tmp_home, [
+        _blob_line('tl2', 'toolu_tl2', 'completed'),
+        _queue_operation_line('tl2', 'toolu_tl2', 'completed', iso_ts(notif1)),
+        _user_record_line('tl2', 'toolu_tl2', 'completed', iso_ts(notif1 + 0.02)),
+        _blob_line('tl2', 'toolu_tl2_b', 'completed'),
+        _queue_operation_line('tl2', 'toolu_tl2_b', 'completed', iso_ts(notif2)),
+        _user_record_line('tl2', 'toolu_tl2_b', 'completed', iso_ts(notif2 + 0.02)),
+    ])
+    sub = _get(RunningSubagents.from_session(SESSION_ID, PROJECT_DIR), 'agent-tl2')
+    assert sub.run_count == 2
+    assert sub.resumed is True
+    assert sub.run_start_ts == _parse_iso_to_epoch(iso_ts(run2_start))
+    assert sub.end_ts - sub.run_start_ts == pytest.approx(200.0, abs=0.1)
+
+
+def test_extract_notifications_record_without_timestamp_has_zero_ts() -> None:
+    from yas.info.subagents import _extract_notifications
+    notes = _extract_notifications(_blob_line('x1', 'toolu_x1', 'completed'))
+    assert [(n.task_id, n.ts) for n in notes] == [('x1', 0.0)]
+
+
+def test_collect_ignores_timestampless_notifications(tmp_home: Path) -> None:
+    from yas.info.subagents import _collect_task_notifications
+    notif = time.time() - 100
+    session_jsonl = _write_session_jsonl(tmp_home, [
+        _blob_line('c1', 'toolu_c1', 'completed'),
+        _queue_operation_line('c1', 'toolu_c1', 'completed', iso_ts(notif)),
+        _user_record_line('c1', 'toolu_c1', 'completed', iso_ts(notif + 0.02)),
+    ])
+    lookup = _collect_task_notifications(session_jsonl, _subagents_dir(tmp_home))['c1']
+    assert lookup.notif_count == 1
+    assert lookup.prev_ts == 0.0
+    assert lookup.ts == _parse_iso_to_epoch(iso_ts(notif + 0.02))
+
+
+def test_only_timestampless_notification_is_ignored(tmp_home: Path) -> None:
+    # No usable timestamp -> no end time to report, so the notification is
+    # dropped entirely and the agent stays 'running' (bias rule: never done
+    # on an unverifiable signal).
+    from yas.info.subagents import _collect_task_notifications
+    session_jsonl = _write_session_jsonl(tmp_home, [_blob_line('o1', 'toolu_o1', 'completed')])
+    assert 'o1' not in _collect_task_notifications(session_jsonl, _subagents_dir(tmp_home))
+    sdir = _subagents_dir(tmp_home)
+    _write_agent(sdir, 'agent-o1', mtime=time.time() - 5)
+    sub = _get(RunningSubagents.from_session(SESSION_ID, PROJECT_DIR), 'agent-o1')
+    assert sub.run_count == 0
+    assert sub.status == 'running'

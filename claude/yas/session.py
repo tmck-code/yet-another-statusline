@@ -317,6 +317,11 @@ class RateLimits:
         )
 
 
+# Set by the rate-limit simulator on a payload whose own input had no
+# rate_limits, so a re-read of the saved payload (mon) still knows that.
+SYNTHESISED_RATE_LIMITS_KEY = 'yas_rate_limits_synthesised'
+
+
 class SessionInfo:
     # No __slots__: a test splats **session.__dict__ to clone a SessionInfo, so
     # the instance must keep a real __dict__.
@@ -337,6 +342,7 @@ class SessionInfo:
         thinking:            Thinking | None = None,
         fast_mode:           bool = False,
         rate_limits:         RateLimits | None = None,
+        has_rate_limits:     bool = False,
     ) -> None:
         self.session_id          = session_id
         self.transcript_path     = transcript_path
@@ -352,6 +358,8 @@ class SessionInfo:
         self.thinking            = thinking if thinking is not None else Thinking()
         self.fast_mode           = fast_mode
         self.rate_limits         = rate_limits if rate_limits is not None else RateLimits()
+        # Whether the input JSON itself carried rate_limits (not simulated ones).
+        self.has_rate_limits     = has_rate_limits
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SessionInfo):
@@ -388,6 +396,7 @@ class SessionInfo:
             thinking            = Thinking.from_dict(_dict('thinking')),
             fast_mode           = bool(d.get('fast_mode', False)),
             rate_limits         = RateLimits.from_dict(_dict('rate_limits')),
+            has_rate_limits     = bool(_dict('rate_limits')) and not d.get(SYNTHESISED_RATE_LIMITS_KEY),
         )
 
     @property
