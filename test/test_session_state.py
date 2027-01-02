@@ -11,7 +11,7 @@ import pytest
 import yas.app as app
 import yas.session_state as session_state
 from yas.constants import (
-    LAYOUT_SCHEMA_VERSION, cache_dir, runtime_dir, session_state_path, sessions_dir, version_file,
+    LAYOUT_SCHEMA_VERSION, MIN_WIDTH, cache_dir, runtime_dir, session_state_path, sessions_dir, version_file,
 )
 from yas.filelock import atomic_write_text
 from yas.migrate import migrate
@@ -64,6 +64,17 @@ def test_main_carries_over_previous_cpu_samples_and_stores_timing(tmp_home, monk
     state = SessionState.load('s1')
     assert state.cpu_samples == samples
     assert state.render_ms is not None and state.render_ms != 12.5
+
+
+@pytest.mark.parametrize('width', [MIN_WIDTH - 1, 10])
+def test_too_narrow_terminal_draws_nothing_and_keeps_previous_state(tmp_home, monkeypatch, width):
+    samples = {'40': {'start': 1.0, 'cpu': 2.0, 't': 3.0}}
+    write_session_state('s1', {'session_id': 's1', 'stale': True}, samples, 12.5)
+    _run_main(monkeypatch, width)
+    path = session_state_path('s1')
+    assert app.sys.stdout.getvalue() == ''
+    assert json.loads(path.read_text()) == {'payload': INFO, 'cpu_samples': samples, 'render_ms': 12.5}
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
 
 
 def test_main_swallows_an_unwritable_state_file(tmp_home, monkeypatch):
