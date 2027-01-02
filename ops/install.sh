@@ -80,6 +80,9 @@ CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 MARKETPLACE_NAME="yet-another-statusline"
 MARKETPLACE_SOURCE="tmck-code/yet-another-statusline#${REF}"
 
+# How many settings.json.bak-yas-<UTC timestamp> backups survive a write.
+KEEP_SETTINGS_BACKUPS=2
+
 # Interactivity / TTY gating --------------------
 # Interactive is the default. We force non-interactive when YAS_NO_TTY=1 OR
 # /dev/tty cannot be opened (CI safety — the installer must never block on input).
@@ -1294,6 +1297,22 @@ migrate_layout() {
     fi
 }
 
+# prune_settings_backups SETTINGS — delete all but the newest
+# KEEP_SETTINGS_BACKUPS yas backups of SETTINGS. The glob expands sorted by
+# name, and the UTC timestamp suffix makes name order the same as age order.
+# Call only after a backup was taken and the new settings.json validated.
+prune_settings_backups() {
+    local baks=("$1".bak-yas-*)
+    local excess=$(( ${#baks[@]} - KEEP_SETTINGS_BACKUPS ))
+    local removed=0 i
+    for (( i = 0; i < excess; i++ )); do
+        rm -f -- "${baks[i]}" && removed=$(( removed + 1 ))
+    done
+    if [ "$removed" -gt 0 ]; then
+        printf '%b  Removed %d old settings.json backup(s)%b\n' "$C_DIM" "$removed" "$C_RESET"
+    fi
+}
+
 # do_wire ---------------------------------------
 # — discover renderer
 # - clean up legacy files
@@ -1459,6 +1478,7 @@ do_wire() {
         [ -n "$BAK" ] && cp "$BAK" "$SETTINGS"
         exit 1
     fi
+    [ -f "$BAK" ] && prune_settings_backups "$SETTINGS"
 
     [ -n "$OLD_CMD" ] && [ "$OLD_CMD" != "$NEW_CMD" ] && printf '%b  Replaced stale path: %s%b\n' "$C_DIM" "$OLD_CMD" "$C_RESET"
     [ -n "$OLD_HOOK_CMD" ] && [ -n "$NEW_HOOK_CMD" ] && [ "$OLD_HOOK_CMD" != "$NEW_HOOK_CMD" ] && printf '%b  Replaced stale hook path: %s%b\n' "$C_DIM" "$OLD_HOOK_CMD" "$C_RESET"
@@ -1553,6 +1573,7 @@ do_uninstall() {
                 cp "$BAK" "$SETTINGS"
                 exit 1
             fi
+            [ -f "$BAK" ] && prune_settings_backups "$SETTINGS"
             [ "$HAS_KEY" = "true" ] && ok "  Removed statusLine from settings.json"
             [ -n "$HAS_HOOK" ] && ok "  Removed prompt hook from settings.json"
         fi

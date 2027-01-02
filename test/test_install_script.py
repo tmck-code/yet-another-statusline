@@ -576,6 +576,68 @@ def test_uninstall_dry_run_no_changes(uninstall_env):
     assert mtime_before == mtime_after
     assert not list(config_dir.glob('settings.json.bak-yas-*'))
 
+OLD_BACKUPS = tuple(f'settings.json.bak-yas-2020010{day}T000000Z' for day in range(1, 6))
+FOREIGN_BACKUPS = ('settings.json.bak', 'settings.json.bak-other-20260101T000000Z')
+
+
+def _seed_backups(config_dir: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        (config_dir / name).write_text('{}\n')
+
+
+def _yas_backups(config_dir: Path) -> list[str]:
+    return sorted(p.name for p in config_dir.glob('settings.json.bak-yas-*'))
+
+
+@pytest.fixture(params=['wire', 'uninstall'])
+def prune_env(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Path, list[str], dict]:
+    'Returns (config_dir, mode_args, env) with a settings.json that the mode will rewrite.'
+    config_dir  = tmp_path / 'claude config'
+    plugin_root = tmp_path / 'plugin_root'
+    config_dir.mkdir()
+    (plugin_root / 'claude').mkdir(parents=True)
+    (plugin_root / 'claude' / 'statusline_command.py').write_text('# fake renderer\n')
+    (config_dir / 'settings.json').write_text(
+        json.dumps({'statusLine': {'command': '"python" "/old/statusline_command.py"'}})
+    )
+    env = {
+        'CLAUDE_CONFIG_DIR':  str(config_dir),
+        'CLAUDE_PLUGIN_ROOT': str(plugin_root),
+        'HOME':               str(tmp_path),
+        'YAS_NO_TTY':         '1',
+    }
+    args = ['--uninstall'] if request.param == 'uninstall' else []
+    return config_dir, args, env
+
+
+def test_settings_write_keeps_only_newest_two_backups(prune_env):
+    config_dir, args, env = prune_env
+    _seed_backups(config_dir, OLD_BACKUPS + FOREIGN_BACKUPS)
+    result = run_install(*args, env_extra=env)
+    assert result.returncode == 0, result.stderr
+    kept = _yas_backups(config_dir)
+    assert kept == [OLD_BACKUPS[-1], kept[-1]]
+    assert '/old/statusline_command.py' in (config_dir / kept[-1]).read_text()
+    assert 'Removed 4 old settings.json backup(s)' in result.stdout
+    assert all((config_dir / name).exists() for name in FOREIGN_BACKUPS)
+
+
+def test_settings_write_with_one_old_backup_removes_nothing(prune_env):
+    config_dir, args, env = prune_env
+    _seed_backups(config_dir, OLD_BACKUPS[:1])
+    result = run_install(*args, env_extra=env)
+    assert result.returncode == 0, result.stderr
+    assert len(_yas_backups(config_dir)) == 2
+    assert 'old settings.json backup' not in result.stdout
+
+
+def test_dry_run_removes_no_backups(prune_env):
+    config_dir, args, env = prune_env
+    _seed_backups(config_dir, OLD_BACKUPS)
+    result = run_install(*args, '--dry-run', env_extra=env)
+    assert result.returncode == 0, result.stderr
+    assert _yas_backups(config_dir) == list(OLD_BACKUPS)
+
 
 # ---------------------------------------------------------------------------
 # Task 7.4 — uninstall reports it would remove the .uv dir (dry-run, hermetic)

@@ -12,7 +12,9 @@ Reverse `/yas:init`. Remove the `statusLine` block from `settings.json` in `$CLA
 
 `claude plugin uninstall yas@yet-another-statusline` only deletes the plugin *cache* — Claude Code keeps reading `statusLine.command` from settings.json and tries to run the now-missing script. This skill clears that config so the statusline actually stops.
 
-Leaves untouched: a custom (non-yas) statusLine, the `settings.json.bak-yas-*` backups, the user's `yas.toml` config file, and any `make install` dev symlinks.
+Leaves untouched: a custom (non-yas) statusLine, the user's `yas.toml` config file, and any `make install` dev symlinks.
+
+Backups: when it edits settings.json it first saves a `settings.json.bak-yas-<timestamp>` copy, then, after the write validates, keeps only the newest 2 of those and deletes older ones. Other `settings.json.bak*` files are never touched.
 
 </objective>
 
@@ -73,6 +75,16 @@ else
     printf "! Result was invalid JSON — restored from backup\n"
     exit 1
 fi
+
+# Keep only the newest 2 yas backups (the UTC timestamp sorts by name).
+KEEP_BACKUPS=2
+N_OLD=0
+while IFS= read -r f; do
+    rm -f -- "$f" && N_OLD=$((N_OLD + 1))
+done < <(ls -1 "$SETTINGS".bak-yas-* | LC_ALL=C sort -r | tail -n +$((KEEP_BACKUPS + 1)))  # timeout: 5000
+if [ "$N_OLD" -gt 0 ]; then
+    printf "  Removed %s old settings.json backup(s)\n" "$N_OLD"
+fi
 ```
 
 ## Step 3: Delete runtime state
@@ -108,7 +120,7 @@ done
 
 ## Step 4: Report
 
-Count, but do not delete, the init/uninstall backups:
+Count the remaining init/uninstall backups. This step deletes none; only Step 2 prunes, keeping the newest 2:
 
 ```bash
 N_BAK=$(ls -1 "$CONFIG_DIR"/settings.json.bak-yas-* 2>/dev/null | wc -l | tr -d ' ')
@@ -123,7 +135,7 @@ Then print a summary:
   Still installed (this skill does not remove these):
     • the plugin itself — run:  claude plugin uninstall yas@yet-another-statusline
     • your config — yas.toml
-    • backups — settings.json.bak-yas-*  (delete by hand if you want)
+    • backups — newest settings.json.bak-yas-* copies  (delete by hand if you want)
 
   Reload Claude Code to clear the statusline.
 ```
