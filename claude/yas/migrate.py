@@ -6,6 +6,9 @@ This module (and the `app.main` startup guard that calls it) exists only to
 carry users forward from the flat pre-0.9 layout onto the new yas/cache,
 yas/state tree. Once a few releases have passed and the flat layout is no
 longer expected in the wild, delete this module and its call site.
+
+Schema 2 additionally removes the three per-session files that the single
+session state file (yas.session_state) replaced.
 """
 
 from __future__ import annotations
@@ -74,6 +77,36 @@ def _move(src: Path, dst: Path, *, verbose: bool = False) -> None:
         print(f'  moved {src.name} -> {rel_dst}')
 
 
+def _is_legacy_payload(path: Path) -> bool:
+    'True unless `path` is a session state file (the fallback location shares this dir).'
+    try:
+        data = json.loads(path.read_text())
+    except ValueError:
+        return True
+    return not (isinstance(data, dict) and 'payload' in data)
+
+
+def _remove_split_session_files(*, verbose: bool = False) -> bool:
+    'Delete old payload, CPU-sample and render-timing files. Returns False on any OSError.'
+    stale = [
+        *cache_dir().glob('shell-cpu.*.json'),
+        runtime_dir() / 'render.log',
+        runtime_dir() / 'render.log.lock',
+        *sessions_dir().glob('*.json'),
+    ]
+    ok = True
+    for path in stale:
+        try:
+            if not path.exists() or (path.parent == sessions_dir() and not _is_legacy_payload(path)):
+                continue
+            path.unlink(missing_ok=True)
+            if verbose:
+                print(f'  removed {path.name}')
+        except OSError:
+            ok = False
+    return ok
+
+
 def migrate(verbose: bool = False) -> bool:
     """Convert a pre-0.9 flat ~/.claude layout into the yas/cache, yas/state
     tree. Every step is individually idempotent (mkdir exist_ok, moves skip
@@ -125,6 +158,9 @@ def migrate(verbose: bool = False) -> bool:
                 print(f'  removed {name}')
         except OSError:
             ok = False
+
+    if not _remove_split_session_files(verbose=verbose):
+        ok = False
 
     # Only retire the legacy statusline-theme file once yas.toml already
     # carries a `theme =` line — ops/install.sh's fold_legacy_theme() writes

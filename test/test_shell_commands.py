@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from yas import app
-from yas.app import save_cpu_samples
 from yas.config import Config
 from yas.info import SessionView
 from yas.info import shell_commands as sc
 from yas.info.shell_commands import ProcEntry, RunningShellCommands, first_command, strip_leading_cd
 from yas.session import SessionInfo
+from yas.constants import session_state_path
+from yas.session_state import SessionState, write_session_state
 
 NOW = 10_000.0
 CFG_AVG = SimpleNamespace(cpu='average')
@@ -201,11 +202,13 @@ def test_current_first_none_then_value_and_pid_reuse(tmp_home):
     def table(cpu, elapsed, pid=40):
         return base_table(pe(pid, 10, wrapper('w'), cpu=cpu, elapsed=elapsed))
 
+    samples: dict[str, dict[str, float]] = {}
+
     def go(t, now):
         got = RunningShellCommands.from_session(
-            's1', None, CFG_CUR, now=now, table=t, self_pid=30,
+            's1', None, CFG_CUR, now=now, table=t, self_pid=30, prev_samples=samples,
         )
-        save_cpu_samples('s1', got.cpu_samples)
+        samples.update(got.cpu_samples or {})
         return got.commands[0].cpu_percent
 
     # first refresh has no delta: blank until a previous sample exists
@@ -218,7 +221,7 @@ def test_current_first_none_then_value_and_pid_reuse(tmp_home):
 def test_gathering_takes_cpu_samples_but_writes_nothing(tmp_home):
     res = run(base_table(pe(40, 10, wrapper('w'), cpu=10)), cfg=CFG_CUR)
     assert res.cpu_samples == {'40': {'start': NOW - 100.0, 'cpu': 10.0, 't': NOW}}
-    assert not sc.shell_cpu_cache_path('s1').exists()
+    assert not session_state_path('s1').exists()
 
 
 def test_average_mode_takes_no_cpu_samples():
@@ -234,30 +237,25 @@ def test_cpu_samples_property_never_starts_the_gather(monkeypatch):
     assert view.cpu_samples is None
 
 
-def test_save_cpu_samples_swallows_oserror(monkeypatch):
-    def fail(*_a, **_kw):
-        raise OSError
-
-    monkeypatch.setattr(app, 'atomic_write_text', fail)
-    app.save_cpu_samples('s1', {})
-
-
-def test_render_writes_cpu_samples_for_the_next_render(tmp_home, tmp_path, monkeypatch):
+def test_cpu_samples_of_one_render_feed_the_next(tmp_home, tmp_path, monkeypatch):
     transcript_path = tmp_path / 't.jsonl'
     transcript_path.write_text('')
     fixture = tmp_path / 'fx.json'
     monkeypatch.setenv(sc.FIXTURE_ENV, str(fixture))
     info = {'session_id': 's1', 'transcript_path': str(transcript_path)}
-    cpus = []
+    cpus, previous = [], {}
     for now, cpu in ((NOW, 10), (NOW + 10, 15)):
         table = base_table(pe(40, 10, wrapper('w'), cpu=cpu, elapsed=now - NOW + 100))
         fixture.write_text(json.dumps({'self_pid': 30, 'processes': [p.__dict__ for p in table]}))
         monkeypatch.setattr(sc.time, 'time', lambda: now)
         view = SessionView(SessionInfo.from_dict(info), Config())
         app.render(info, 160, view=view)
+        assert SessionState.load('s1').cpu_samples == previous  # render() writes nothing
         cpus.append(view.shell_commands.commands[0].cpu_percent)
+        write_session_state('s1', info, view.cpu_samples, None)
+        previous = view.cpu_samples
     assert cpus == [None, pytest.approx(50.0)]
-    assert set(json.loads(sc.shell_cpu_cache_path('s1').read_text())) == {'40'}
+    assert set(SessionState.load('s1').cpu_samples) == {'40'}
 
 
 def test_ps_time_parsing():

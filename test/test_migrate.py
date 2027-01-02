@@ -104,7 +104,7 @@ def test_version_file_shape(tmp_home):
 
     payload = json.loads(version_file().read_text())
     assert payload['schema_version'] == LAYOUT_SCHEMA_VERSION
-    assert payload['schema_version'] == 1
+    assert payload['schema_version'] == 2
     assert payload['yas_version'] == VERSION
     assert isinstance(payload['migrated_at'], (int, float))
     assert before <= payload['migrated_at'] <= after

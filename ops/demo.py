@@ -134,7 +134,7 @@ def _seed_yas_version(claude_dir: Path) -> None:
         sys.path.insert(0, str(REPO_ROOT / 'claude'))
         from yas.constants import LAYOUT_SCHEMA_VERSION, VERSION
     except ImportError:
-        LAYOUT_SCHEMA_VERSION, VERSION = 1, '0.0.0-demo'
+        LAYOUT_SCHEMA_VERSION, VERSION = 2, '0.0.0-demo'
     version_file = claude_dir / 'yas' / 'state' / 'version.json'
     version_file.parent.mkdir(parents=True, exist_ok=True)
     version_file.write_text(json.dumps({
@@ -2225,6 +2225,7 @@ def _render_isolated(fixture: dict[str, object], cfg: ScenarioConfig, out_dir: P
         env = os.environ.copy()
         env['HOME'] = str(tmpdir)
         env['CLAUDE_CONFIG_DIR'] = str(tmpdir / '.claude')
+        env.pop('XDG_RUNTIME_DIR', None)  # keep demo state files inside tmpdir
         render_scenario(env, fixture, tmpdir, session_id, cfg, out_dir, theme=theme)
 
 
@@ -2289,6 +2290,7 @@ def main() -> int:
             env = os.environ.copy()
             env['HOME'] = str(tmpdir)
             env['CLAUDE_CONFIG_DIR'] = str(tmpdir / '.claude')
+            env.pop('XDG_RUNTIME_DIR', None)  # keep demo state files inside tmpdir
             payload = mutate_session_info(tmpdir, session_id, fixture)
             raw = json.loads(payload)
             env['STATUSLINE_TOKEN_WINDOW'] = str(DEMO_TOKEN_WINDOW)

@@ -37,7 +37,7 @@ def _write_jsonl(projects_root: Path, project: str, session_id: str) -> Path:
 def _write_payload(payloads_root: Path, name: str, data: dict) -> Path:
     payloads_root.mkdir(parents=True, exist_ok=True)
     p = payloads_root / f'{name}.json'
-    p.write_text(json.dumps(data))
+    p.write_text(json.dumps({'payload': data, 'cpu_samples': {}, 'render_ms': 1.0}))
     return p
 
 
@@ -250,9 +250,9 @@ class TestClaudeConfigDirRespected:
     def test_index_payloads_default_payloads_root_matches_sessions_dir(
         self, tmp_home: Path,
     ) -> None:
-        from yas.constants import sessions_dir
+        from yas.constants import session_state_dir
         data = {'session_id': 'sess-abc', 'cwd': '/home/user/project'}
-        pfile = _write_payload(sessions_dir(), 'sess-abc', data)
+        pfile = _write_payload(session_state_dir(), 'sess-abc', data)
 
         result = index_payloads_by_session()
 

@@ -2,14 +2,13 @@ import multiprocessing
 import re
 import time
 
-from yas.constants import render_log, token_rate_log
-from yas.tokens import RenderTiming, TokenRate
+from yas.constants import token_rate_log
+from yas.tokens import TokenRate
 
 N_PROCS = 6
 M_WRITES = 25
 
 TOKEN_ROW_RE  = re.compile(r'^\d+\.\d{3} \S+ \d+ \d+$')
-RENDER_ROW_RE = re.compile(r'^\d+\.\d{3} \S+ \d+\.\d$')
 
 
 def _token_worker(claude_dir, idx):
@@ -17,13 +16,6 @@ def _token_worker(claude_dir, idx):
     constants.CLAUDE_DIR = claude_dir
     for i in range(M_WRITES):
         TokenRate.update(f'sess-{idx}', i * 10, i * 5)
-
-
-def _render_worker(claude_dir, idx):
-    from yas import constants
-    constants.CLAUDE_DIR = claude_dir
-    for i in range(M_WRITES):
-        RenderTiming.write(f'sess-{idx}', float(i))
 
 
 def _run_procs(target, claude_dir):
@@ -66,27 +58,6 @@ class TestConcurrentTokenRateWrites:
         assert result == expected
 
 
-class TestConcurrentRenderTimingWrites:
-    def test_no_sessions_lost(self, tmp_home):
-        from yas import constants
-
-        exitcodes = _run_procs(_render_worker, constants.CLAUDE_DIR)
-        lines = render_log().read_text().splitlines()
-
-        result = (exitcodes, sorted(ln.split()[1] for ln in lines), [ln.split()[2] for ln in lines])
-        expected = ([0] * N_PROCS, [f'sess-{i}' for i in range(N_PROCS)], [f'{M_WRITES - 1}.0'] * N_PROCS)
-        assert result == expected
-
-    def test_row_format_unchanged(self, tmp_home):
-        RenderTiming.write('abc', 12.34)
-
-        lines = render_log().read_text().splitlines()
-
-        result = [bool(RENDER_ROW_RE.match(ln)) for ln in lines]
-        expected = [True]
-        assert result == expected
-
-
 class TestOldFormatFilesStillParse:
     def test_token_rate_readers(self, tmp_home):
         now = time.time()
@@ -118,27 +89,4 @@ class TestOldFormatFilesStillParse:
 
         result = [ln.split()[1] for ln in log.read_text().splitlines()]
         expected = ['other', 's1']
-        assert result == expected
-
-    def test_render_log_reader(self, tmp_home):
-        now = time.time()
-        log = render_log()
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(f'{now - 3:.3f} s1 42.5\n{now - 2:.3f} s2 7.0\n')
-
-        result = RenderTiming.read('s1')
-
-        expected = 42.5
-        assert result == expected
-
-    def test_render_write_keeps_other_sessions(self, tmp_home):
-        now = time.time()
-        log = render_log()
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(f'{now - 3:.3f} s1 42.5\n{now - 2:.3f} s2 7.0\n')
-
-        RenderTiming.write('s1', 9.0)
-
-        result = (RenderTiming.read('s1'), RenderTiming.read('s2'))
-        expected = (9.0, 7.0)
         assert result == expected

@@ -25,7 +25,7 @@ def test_main_does_not_import_migrate_when_version_file_exists(tmp_home, monkeyp
 
     vf = version_file()
     vf.parent.mkdir(parents=True, exist_ok=True)
-    vf.write_text(json.dumps({'schema_version': 1, 'yas_version': '0.0.0', 'migrated_at': 0}))
+    vf.write_text(json.dumps({'schema_version': 2, 'yas_version': '0.0.0', 'migrated_at': 0}))
 
     monkeypatch.setattr(app, 'terminal_width', lambda: 200)
     monkeypatch.setattr(app.sys, 'stdout', io.StringIO())

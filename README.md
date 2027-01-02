@@ -65,7 +65,7 @@ Everything YAS writes except `yas.toml` now lives under a single
 `$CLAUDE_CONFIG_DIR/yas/` subtree (`yas/cache/` and `yas/state/`). The migration
 runs automatically — eagerly when you re-run `ops/install.sh`, lazily on the
 first render otherwise — and is a one-off; afterwards the check costs one
-`stat()`.
+small file read.
 
 Day-total token counts and the last-prompt handshake are **moved** and survive
 the upgrade. Rate-limit history, render timings, the transcript parse cache and
@@ -155,7 +155,7 @@ aliases when both are set — the aliases keep working but are deprecated.
 - **`single_width`** — orthogonal boolean that replaces emoji (U+1F300–U+1FAFF) in dynamic content with `·` plus a space, so column geometry is preserved; combinable with any `glyph_mode`. CJK and other wide characters are kept and counted as 2 columns.
 - **`show_icons`** — when `false`, drops essentially every icon/glyph the statusline draws, including the top-left home/folder glyph. The exceptions — glyphs that still render — are the task-plan checkboxes, the subagent status markers, and the box/border and workflow structural glyphs (frame, sparkline blocks, separators, row markers). Text and numbers still render; only the glyph beside each is omitted, and column/border alignment is preserved. `true` by default, preserving current behaviour.
 - **`full_width`** — when `true` (the default), makes the box fill the terminal and ignore `max_width`. Set it to `false` for `max_width` to take effect.
-- **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default; each run shows the prior run's timing, so it is blank on a session's first render.
+- **`show_render_time`** — when `true`, annotates the bottom-right border with the previous run's wall-clock render time (e.g. `…47.2ms──╯`). Off by default (the duration is stored either way); each run shows the prior run's timing, so it is blank on a session's first render.
 - **`show_git_status`** — when `false`, skips `git status` entirely and shows no modified/untracked/deleted/renamed counts next to the branch (the branch name still shows). On by default. When on, counts are cached for 5 s per repo, shared across sessions, and invalidated early when `.git/index`, `HEAD` or the branch ref changes.
 - **`show_cost`** — `"auto"` (the default), `true` or `false`. Controls the cost cell on the first row (wide layout only). `"auto"` shows cost only when Claude Code's input has no `rate_limits`. Values simulated by the `[rate_limits]` config do not count. Cost is the first cell dropped from the first row when space is short, so `true` does not guarantee that it is visible. There is no CLI flag.
 - **`context_bar_max_width`** — the widest the context bar may be, in cells (every layout). The default is `60`. Values under `15` act as `15`. In the wide layout the bar is on the second row, and takes free width up to this value before the skills + plugins cell gets more than its minimum. Width that no cell uses stays blank at the right of the row. There is no CLI flag.
@@ -401,7 +401,7 @@ model = [
 
 | var | default | description |
 |-----|---------|-------------|
-| `CLAUDE_CONFIG_DIR` | `~/.claude` | base dir for `yas.toml` and the `yas/` state/cache subtree (logs, width file, session payloads) |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | base dir for `yas.toml` and the `yas/` state/cache subtree (logs, width file, session payloads when `XDG_RUNTIME_DIR` is unusable; otherwise they are in `$XDG_RUNTIME_DIR/yas/sessions/`) |
 | `YAS_DEBUG` | _(unset)_ | when set, prints detailed per-value config-rejection reasons to stderr |
 | `COLUMNS` | _(unset)_ | terminal-width fallback when tmux / width-file detection fail |
 

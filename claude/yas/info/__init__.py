@@ -17,6 +17,7 @@ from yas.config import Config
 from yas.info.git import GitInfo
 from yas.info.openspec import OpenSpec
 from yas.session import SessionInfo
+from yas.session_state import SessionState
 from yas.info.skills import LoadedSkills
 from yas.info.shell_commands import (
     MAIN_AGENT_ID, AgentUsage, RunningShellCommands, ShellCommand, main_background_texts, main_inflight,
@@ -103,7 +104,8 @@ class ShellSplit:
 
 
 class SessionView:
-    def __init__(self, session: SessionInfo, cfg: Config, now: float | None = None, cache: TranscriptCache | None = None) -> None:
+    def __init__(self, session: SessionInfo, cfg: Config, now: float | None = None, cache: TranscriptCache | None = None, previous: SessionState | None = None) -> None:
+        self._previous   = previous
         self.session     = session
         self.cfg         = cfg
         self.now         = time.time() if now is None else now
@@ -156,7 +158,14 @@ class SessionView:
             self.cfg.agents.resource_usage,
             cache=self.parse_cache,
             session_inflight=self._subagent_inflight_texts,
+            prev_samples=self._previous_cpu_samples(),
         )
+
+    def _previous_cpu_samples(self) -> CpuSamples:
+        'CPU samples of the previous render; reads the state file only if none was handed in.'
+        if self._previous is None:
+            self._previous = SessionState.load(self.session.session_id)
+        return self._previous.cpu_samples
 
     @property
     def cpu_samples(self) -> CpuSamples | None:

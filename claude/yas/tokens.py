@@ -2,7 +2,7 @@
 
 Imports:
   - yas.session  for Model and usage types
-  - yas.constants for the runtime/log path helpers (tokens_log, token_rate_log, render_log)
+  - yas.constants for the runtime/log path helpers (tokens_log, token_rate_log)
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from yas.constants import (
-    tokens_log, token_rate_log, rate_limit_log, render_log,
+    tokens_log, token_rate_log, rate_limit_log,
     DEFAULT_RATE_LIMIT_WEIGHT_INPUT, DEFAULT_RATE_LIMIT_WEIGHT_CACHE_CREATION,
     DEFAULT_RATE_LIMIT_WEIGHT_CACHE_READ, DEFAULT_RATE_LIMIT_WEIGHT_OUTPUT,
 )
@@ -603,66 +603,3 @@ class RateLimitLog:
                 return now
             window_start = timestamps[i]
         return window_start
-
-
-# ---------------------------------------------------------------------------
-# RenderTiming
-# ---------------------------------------------------------------------------
-
-class RenderTiming:
-    """Per-session persistence of the last render's wall-clock duration.
-
-    A render can't know its own total time before it has finished drawing, so
-    the bottom-border annotation shows the *previous* run's duration: each run
-    reads the last value (to display) at the start and writes its own (for the
-    next run) at the end. Keyed by session_id in one log file — like
-    TokenRate — so panes don't show each other's timings; lines idle longer
-    than KEEP are pruned so the file can't grow without bound.
-    """
-
-    KEEP = 300.0
-
-    @classmethod
-    def read(cls, session_id: str) -> float | None:
-        if not session_id:
-            return None
-        log = render_log()
-        if not log.exists():
-            return None
-        try:
-            for ln in log.read_text().splitlines():
-                parts = ln.split()
-                if len(parts) >= 3 and parts[1] == session_id:
-                    return float(parts[2])
-        except (OSError, ValueError):
-            return None
-        return None
-
-    @classmethod
-    def write(cls, session_id: str, ms: float) -> None:
-        if not session_id:
-            return
-        log = render_log()
-        now = time.time()
-        rows: list[str] = []
-        with file_lock(log):
-            try:
-                lines = log.read_text().splitlines() if log.exists() else []
-            except OSError:
-                lines = []
-            for ln in lines:
-                parts = ln.split()
-                if len(parts) < 3 or parts[1] == session_id:
-                    continue
-                try:
-                    ts = float(parts[0])
-                except ValueError:
-                    continue
-                if now - ts > cls.KEEP:
-                    continue
-                rows.append(ln)
-            rows.append(f'{now:.3f} {session_id} {ms:.1f}')
-            try:
-                atomic_write_text(log, '\n'.join(rows) + '\n')
-            except OSError:
-                pass

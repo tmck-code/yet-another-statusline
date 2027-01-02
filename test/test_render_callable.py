@@ -5,6 +5,7 @@ from pathlib import Path
 
 import yas.app as app
 import yas.constants as constants
+from yas.session_state import SessionState, write_session_state
 
 _EXAMPLE = Path(__file__).resolve().parent.parent / 'ops' / 'session-info-example.json'
 _SCRIPT  = Path(__file__).resolve().parent.parent / 'claude' / 'statusline_command.py'
@@ -99,32 +100,25 @@ def _run_main(info, tmp_path, monkeypatch, env_extra):
     return buf.getvalue()
 
 
-def test_show_render_time_off_emits_no_annotation(tmp_path, monkeypatch):
-    # Even with a populated render cache, the flag being off (default) means the
-    # bottom border carries no timing and the cache is never rewritten.
-    from yas.tokens import RenderTiming
-    monkeypatch.setattr(RenderTiming, 'read', staticmethod(lambda sid: 47.2))
-    writes: list = []
-    monkeypatch.setattr(RenderTiming, 'write', staticmethod(lambda sid, ms: writes.append((sid, ms))))
+def _seed_render_ms(info):
+    write_session_state(info['session_id'], info, {}, 47.2)
 
+
+def test_show_render_time_off_emits_no_annotation_but_stores_timing(tmp_home, tmp_path, monkeypatch):
     from helper import strip_ansi
     info = _load_example()
+    _seed_render_ms(info)
     out  = _run_main(info, tmp_path, monkeypatch, {})
     assert 'ms' not in strip_ansi(out.splitlines()[-1])
-    assert writes == []  # cache untouched when the feature is off
+    assert SessionState.load(info['session_id']).render_ms != 47.2
 
 
-def test_show_render_time_on_emits_annotation(tmp_path, monkeypatch):
-    from yas.tokens import RenderTiming
-    monkeypatch.setattr(RenderTiming, 'read', staticmethod(lambda sid: 47.2))
-    writes: list = []
-    monkeypatch.setattr(RenderTiming, 'write', staticmethod(lambda sid, ms: writes.append((sid, ms))))
-
+def test_show_render_time_on_emits_annotation(tmp_home, tmp_path, monkeypatch):
     from helper import strip_ansi
     info = _load_example()
+    _seed_render_ms(info)
     out  = _run_main(info, tmp_path, monkeypatch, {'YAS_SHOW_RENDER_TIME': '1'})
     assert '47.2ms' in strip_ansi(out.splitlines()[-1])
-    assert len(writes) == 1  # this run records its own duration for the next
 
 
 def test_render_matches_cli_subprocess(tmp_home, monkeypatch):

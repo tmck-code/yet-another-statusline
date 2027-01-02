@@ -286,14 +286,18 @@ $CLAUDE_CONFIG_DIR/
             runtime/                  # written and read by the renderer
                 tokens.log
                 token-rate.log
-                render.log
             signals/                  # written by external processes, read by yas
                 last-prompt.json      # UserPromptSubmit hook
                 terminal-width        # ops/alacritty.py helper
-            sessions/<session_id>.json
+            sessions/<session_id>.json  # fallback only, see below
+$XDG_RUNTIME_DIR/
+    yas/
+        sessions/<session_id>.json    # {payload, cpu_samples, render_ms}; one write per render
 ```
 
-`yas/cache/` is disposable by contract — every value in it is re-derivable, so deleting the whole tree costs only a re-parse, never data. Migration from the old flat `~/.claude/statusline-*` / `yas-*` files runs automatically (eagerly on re-install, lazily on the next render) and marks completion in `state/version.json`, after which the steady-state cost is a single `stat()`.
+The session state file lives in `yas/state/sessions/` instead when `XDG_RUNTIME_DIR` is unset, missing or not writable.
+
+`yas/cache/` is disposable by contract — every value in it is re-derivable, so deleting the whole tree costs only a re-parse, never data. Migration from the old flat `~/.claude/statusline-*` / `yas-*` files runs automatically (eagerly on re-install, lazily on the next render) and marks completion in `state/version.json`, after which the steady-state cost is one read of that small file.
 _Avoid_: "state dir" for the whole subtree (`yas/cache/` is disposable, `yas/state/` is not — the distinction is the point).
 
 ### Derived session state
@@ -306,7 +310,7 @@ _Avoid_: "session model" (that is **SessionInfo**, the raw JSON parse; **Session
 The **Session Share %** denominator carried on the **SessionView**: `(Billed Input + Cache Read + Output) + Σ(Running Subagent total_input + output)`. The one genuinely *derived* SessionView field — it composes the **Transcript Usage** and **Running Subagent** readers — so it lives in exactly one place rather than being recomputed per caller.
 
 **Tick Record** (`record_tick`):
-The per-render disk-write step, owned by `app` and kept off the **SessionView** so the view stays a pure read. It persists this tick's **Transcript Usage** to the **Day Total** ledger (`TokenLog.update`) and the rate log (`TokenRate.update`), then returns a `TickRecord` bundling `token_log`, `day_cost`, and the token rate. `app` threads the `TickRecord` into the wide layout builder, so **Day Total** and day-cost never masquerade as gathered facts. Sits beside the existing per-render payload write in `app.main` (the `yas/state/sessions/<session_id>.json` payload) — the one place per-render side effects belong.
+The per-render disk-write step, owned by `app` and kept off the **SessionView** so the view stays a pure read. It persists this tick's **Transcript Usage** to the **Day Total** ledger (`TokenLog.update`) and the rate log (`TokenRate.update`), then returns a `TickRecord` bundling `token_log`, `day_cost`, and the token rate. `app` threads the `TickRecord` into the wide layout builder, so **Day Total** and day-cost never masquerade as gathered facts. Sits beside the existing per-render session state write in `app.main` (`yas/sessions/<session_id>.json` under `$XDG_RUNTIME_DIR`) — the one place per-render side effects belong.
 _Avoid_: "gather the day total" (the **Day Total** is *written*, not gathered — it depends on this tick's persist, which is why it is a **Tick Record** value and not a **SessionView** field).
 
 ## Relationships

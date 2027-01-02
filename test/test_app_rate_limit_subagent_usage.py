@@ -52,7 +52,7 @@ def _rate_limit_log_lines(tmp_home: Path) -> list[str]:
 def _rig(tmp_home: Path, monkeypatch, transcript_path: Path) -> dict:
     vf = version_file()
     vf.parent.mkdir(parents=True, exist_ok=True)
-    vf.write_text(json.dumps({'schema_version': 1, 'yas_version': '0.0.0', 'migrated_at': 0}))
+    vf.write_text(json.dumps({'schema_version': 2, 'yas_version': '0.0.0', 'migrated_at': 0}))
     monkeypatch.setattr(app, 'terminal_width', lambda: 200)
     monkeypatch.setattr(app.sys, 'stdout', io.StringIO())
 

@@ -56,7 +56,7 @@ def _rig(tmp_home: Path, monkeypatch, transcript_path: Path | None) -> dict:
     the rate-limit path is short-circuited by a narrow layout."""
     vf = version_file()
     vf.parent.mkdir(parents=True, exist_ok=True)
-    vf.write_text(json.dumps({'schema_version': 1, 'yas_version': '0.0.0', 'migrated_at': 0}))
+    vf.write_text(json.dumps({'schema_version': 2, 'yas_version': '0.0.0', 'migrated_at': 0}))
     monkeypatch.setattr(app, 'terminal_width', lambda: 200)
     monkeypatch.setattr(app.sys, 'stdout', io.StringIO())
 
@@ -184,7 +184,7 @@ def test_rate_limit_sim_result_reaches_the_rendered_output_not_just_the_payload(
 
 
 def test_rate_limit_sim_result_is_written_into_the_persisted_session_payload(tmp_home: Path, monkeypatch) -> None:
-    from yas.constants import session_payload_path
+    from yas.constants import session_state_path
 
     transcript = tmp_home / 'transcript.jsonl'
     _write_transcript(transcript, [('msg-1', 1000, 0, 0, 0)])
@@ -192,7 +192,7 @@ def test_rate_limit_sim_result_is_written_into_the_persisted_session_payload(tmp
 
     app.main()
 
-    persisted = json.loads(session_payload_path(info['session_id']).read_text())
+    persisted = json.loads(session_state_path(info['session_id']).read_text())['payload']
     # Synthesised (real payload had 61%, see ops/session-info-example.json)
     # -- the tiny 1000/1_000_000_000 budget rounds to 0.0 at 2dp, but it must
     # not be 61.

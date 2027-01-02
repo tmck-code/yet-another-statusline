@@ -57,7 +57,7 @@ def _write_session(
 
     payload = _make_payload(session_id, cwd)
     payload_file = payload_root / f'statusline.{int(now.timestamp())}.{session_id}.json'
-    payload_file.write_text(json.dumps(payload))
+    payload_file.write_text(json.dumps({'payload': payload}))
 
 
 def test_integration_two_active_one_stale(tmp_path: Path) -> None:

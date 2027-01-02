@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, Iterable, TypedDict, TypeVar
 
-from yas.constants import SHELL_FLIGHT_FOLD_VERSION, _sanitize, claude_sessions_dir, shell_cpu_cache_path
+from yas.constants import SHELL_FLIGHT_FOLD_VERSION, _sanitize, claude_sessions_dir
 from yas.info import bash_inflight
 from yas.info.parsecache import fold_file
 
@@ -221,9 +221,10 @@ class RunningShellCommands:
         self_pid: int | None = None,
         cache: TranscriptCache | None = None,
         session_inflight: Callable[[], Iterable[str]] | None = None,
+        prev_samples: CpuSamples | None = None,
     ) -> RunningShellCommands:
         try:
-            return cls._gather(session_id, transcript_path, cfg, now, table, self_pid, cache, session_inflight)
+            return cls._gather(session_id, transcript_path, cfg, now, table, self_pid, cache, session_inflight, prev_samples)
         except Exception:
             return cls()
 
@@ -238,6 +239,7 @@ class RunningShellCommands:
         self_pid: int | None,
         cache: TranscriptCache | None = None,
         session_inflight: Callable[[], Iterable[str]] | None = None,
+        prev_samples: CpuSamples | None = None,
     ) -> RunningShellCommands:
         now = time.time() if now is None else now
         if table is None:
@@ -284,7 +286,7 @@ class RunningShellCommands:
                 targets.append((entry, tree, live))
         cpus, cpu_samples = cpu_percents(
             [(target, sum(t.cpu_s for t in stats_tree)) for target, stats_tree, _ in targets],
-            mode, session_id, now,
+            mode, prev_samples or {}, now,
         )
         out = []
         for (entry, cmd, tree), (target, stats_tree, live), cpu in zip(found, targets, cpus):
@@ -707,20 +709,12 @@ def read_ps_table() -> list[ProcEntry]:
 def cpu_percents(
     items: list[tuple[ProcEntry, float]],
     mode: str,
-    session_id: str,
+    prev: CpuSamples,
     now: float,
 ) -> tuple[list[float | None], CpuSamples | None]:
     'CPU percent per item, and the samples to persist for the next refresh (None in `average` mode).'
     if mode == 'average':
         return [cpu / e.elapsed_s * 100 if e.elapsed_s > 0 else None for e, cpu in items], None
-
-    path = shell_cpu_cache_path(session_id)
-    try:
-        prev = json.loads(path.read_text())
-        if not isinstance(prev, dict):
-            prev = {}
-    except (OSError, ValueError):
-        prev = {}
 
     out: list[float | None] = []
     fresh: CpuSamples = {}

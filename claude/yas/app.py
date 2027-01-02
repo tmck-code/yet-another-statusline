@@ -10,18 +10,17 @@ from datetime import datetime
 from yas.config import Config
 from yas.constants import (
     MIN_WIDTH, NARROW_WIDTH, MEDIUM_WIDTH, VERSION,
-    config_path, session_payload_path, sessions_dir, shell_cpu_cache_path, version_file,
+    LAYOUT_SCHEMA_VERSION, config_path, version_file,
 )
-from yas.filelock import atomic_write_text
 from yas.info import SessionView
-from yas.info.shell_commands import CpuSamples
 from yas.info.parsecache import TranscriptCache
 from yas.layout import build_narrow, build_medium, build_wide, render_layout
 from yas.renderer import Renderer
 from yas.session import SYNTHESISED_RATE_LIMITS_KEY, RateLimits, SessionInfo, _as_str
+from yas.session_state import SessionState, write_session_state
 from yas.render.text import terminal_width, apply_glyphs
 from yas.themes import CLAUDE_DARK, THEMES, Theme
-from yas.tokens import RenderTiming, TickRecord, TokenLog, TokenRate, compute_day_cost
+from yas.tokens import TickRecord, TokenLog, TokenRate, compute_day_cost
 from yas.info.transcript import TranscriptUsage
 
 
@@ -30,8 +29,8 @@ def _apply_rate_limit_sim(info: dict[str, object], cfg: Config, usage: Transcrip
     and return the same buckets as a `RateLimits` so the caller can also thread them
     onto the `SessionInfo` the renderer actually reads.
 
-    Mutates `info` in place, before it is written to the per-session payload
-    (see `main`), so the statusline and the `mon` TUI read the same
+    Mutates `info` in place, before it is written to the per-session state
+    file (see `main`), so the statusline and the `mon` TUI read the same
     already-synthesised values rather than deriving them independently. Returning
     the `RateLimits` (rather than making the caller re-derive it from `info`) keeps
     there being exactly one synthesis call per render.
@@ -96,7 +95,10 @@ def render(session_info: dict[str, object], width: int, *, bg_shift: str = 'warm
     `main` so the transcript it lazily parses (`view.transcript_usage`) is
     reused rather than parsed again here; external callers (tests, `mon`)
     leave it None and get a fresh SessionInfo/Config/SessionView built from
-    `session_info` as before."""
+    `session_info` as before.
+
+    Never writes the per-session state file: `main` does, taking the CPU
+    samples of this render from `view.cpu_samples`."""
     if width < MIN_WIDTH:
         return ''
     session     = view.session if view is not None else SessionInfo.from_dict(session_info)
@@ -123,18 +125,7 @@ def render(session_info: dict[str, object], width: int, *, bg_shift: str = 'warm
     out = '\n'.join(render_layout(spec, r, timing, f'v{VERSION}'))
     if parse_cache is not None:
         parse_cache.save()
-    save_cpu_samples(session.session_id, view.cpu_samples)
     return apply_glyphs(out, glyph_mode, single_width)
-
-
-def save_cpu_samples(session_id: str, samples: CpuSamples | None) -> None:
-    'Persist this render\'s CPU samples for the next one; best effort.'
-    if samples is None:
-        return
-    try:
-        atomic_write_text(shell_cpu_cache_path(session_id), json.dumps(samples))
-    except OSError:
-        pass
 
 
 def arm_watchdog(seconds: float) -> None:
@@ -145,6 +136,15 @@ def arm_watchdog(seconds: float) -> None:
     timer = threading.Timer(seconds, os._exit, args=(0,))
     timer.daemon = True
     timer.start()
+
+
+def is_migrated() -> bool:
+    'True once version.json records the current on-disk layout schema (or a newer one).'
+    try:
+        schema = json.loads(version_file().read_text())['schema_version']
+        return bool(schema >= LAYOUT_SCHEMA_VERSION)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def main(t0: float | None = None) -> None:
@@ -163,11 +163,10 @@ def main(t0: float | None = None) -> None:
     # already UTF-8 (most Unix systems since Python 3.7).
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
-    # Lazy one-time migration to the yas/{cache,state}/ layout. The `stat()`
-    # here is the whole steady-state cost once migrated; the import stays
-    # inside the guard so it's never paid on the hot path after that.
-    # REMOVE AFTER 0.11.0
-    if not version_file().exists():
+    # Lazy one-time migration of the on-disk layout. Reading version.json is the
+    # whole steady-state cost once migrated; the import stays inside the guard
+    # so it's never paid on the hot path after that.
+    if not is_migrated():
         from yas.migrate import migrate
         migrate()
     # Resolve config live so a freshly-set env var (e.g. YAS_FULL_WIDTH) or an
@@ -177,59 +176,43 @@ def main(t0: float | None = None) -> None:
     theme    = THEMES.get(cfg.theme, CLAUDE_DARK)
 
     info = json.loads(sys.stdin.read())
-    # A SessionView is only built here (ahead of `render`) when the rate-limit
-    # simulator needs its transcript_usage -- building it unconditionally
-    # would force a transcript parse on every render, including narrow/medium
-    # layouts that otherwise never touch the transcript. When built, it's
-    # threaded into `render` below (`view=view`) so that one parse -- paid by
-    # `view.transcript_usage` here -- is reused for both the simulator and
-    # the normal session view, instead of `render` parsing the transcript
-    # again from scratch. `_apply_rate_limit_sim` only mutates `info` (the raw
-    # dict written to the payload below); the synthesised buckets it returns
-    # are reattached to `view.session` here too, since `view.session` was
-    # already snapshotted from the pre-synthesis `info` and `render` reads
-    # `view.session.rate_limits` directly -- without this, the renderer would
-    # see the all-zero real buckets and draw the "unlimited" glyph instead of
-    # the synthesised percentage.
-    view: SessionView | None = None
+    # The previous render's state is read once, here: its CPU samples feed this
+    # render's process gather and its duration feeds the timing annotation.
+    session     = SessionInfo.from_dict(info)
+    session_id  = _as_str(info.get('session_id')) or 'unknown'
+    previous    = SessionState.load(session_id)
+    parse_cache = TranscriptCache.load(session.session_id) if cfg.transcript_cache else None
+    # SessionView gathers lazily, so building it parses nothing; `render` reuses
+    # it (`view=view`), so a transcript parsed for the rate-limit simulator is
+    # not parsed twice. `_apply_rate_limit_sim` mutates `info` (the raw payload
+    # written to the state file below); the synthesised buckets are reattached
+    # to `view.session` because that was snapshotted from the pre-synthesis
+    # `info` and `render` reads `view.session.rate_limits` directly.
+    view = SessionView(session, cfg, cache=parse_cache, previous=previous)
     if cfg.rate_limit_rules:
-        session     = SessionInfo.from_dict(info)
-        parse_cache = TranscriptCache.load(session.session_id) if cfg.transcript_cache else None
-        view        = SessionView(session, cfg, cache=parse_cache)
         session.rate_limits = _apply_rate_limit_sim(info, cfg, view.rate_limit_usage)
 
-    # Write payload so the multi-session observer can index it. Keyed by
-    # session_id and overwritten in place under yas/state/sessions/, so the
-    # dir holds one file per session rather than one per render tick. The
-    # observer already collapses to the newest payload per session
-    # (mon/discovery.index_payloads_by_session), so the old timestamped
-    # filenames only ever accumulated dead weight.
-    session_id = _as_str(info.get('session_id')) or 'unknown'
-    try:
-        sessions_dir().mkdir(parents=True, exist_ok=True)
-        session_payload_path(session_id).write_text(json.dumps(info))
-    except OSError:
-        pass
-
     # Previous run's wall-clock, shown in the bottom-right border when the
-    # show_render_time knob is on (off by default). A run can't know its own
-    # total before it has drawn, so each run displays the last one's value
-    # (absent on the very first render of a session). When off, the cache is
-    # never touched and `timing` stays empty — i.e. as if the feature did not
-    # exist.
+    # show_render_time knob is on (off by default; the knob controls display
+    # only, the duration is always stored). A run can't know its own total
+    # before it has drawn, so each run displays the last one's value (absent on
+    # the very first render of a session).
     timing = ''
-    if cfg.show_render_time:
-        prev_ms = RenderTiming.read(session_id)
-        timing  = f'{prev_ms:.1f}ms' if prev_ms is not None else ''
+    if cfg.show_render_time and previous.render_ms is not None:
+        timing = f'{previous.render_ms:.1f}ms'
 
     raw_tw = terminal_width()
-    if raw_tw < MIN_WIDTH:
-        return
-    if cfg.full_width:
-        width = max(MIN_WIDTH, raw_tw - 6)
-    else:
-        width = max(MIN_WIDTH, min(cfg.max_width, raw_tw - 6))
+    render_ms = previous.render_ms
+    if raw_tw >= MIN_WIDTH:
+        if cfg.full_width:
+            width = max(MIN_WIDTH, raw_tw - 6)
+        else:
+            width = max(MIN_WIDTH, min(cfg.max_width, raw_tw - 6))
+        sys.stdout.write(render(info, width, bg_shift=bg_shift, theme=theme, glyph_mode=cfg.glyph_mode, single_width=cfg.single_width, timing=timing, view=view))
+        render_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    sys.stdout.write(render(info, width, bg_shift=bg_shift, theme=theme, glyph_mode=cfg.glyph_mode, single_width=cfg.single_width, timing=timing, view=view))
-    if cfg.show_render_time:
-        RenderTiming.write(session_id, (time.perf_counter() - t0) * 1000.0)
+    # The one per-session write of the render, also made when the terminal is too
+    # narrow to draw so `mon` still sees the payload. A render that gathered no
+    # processes carries the previous CPU samples over.
+    samples = view.cpu_samples
+    write_session_state(session_id, info, previous.cpu_samples if samples is None else samples, render_ms)

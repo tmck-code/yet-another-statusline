@@ -12,7 +12,7 @@ VERSION    = '0.15.2'
 # Bumped by any future on-disk relayout under yas/; stamped into
 # state/version.json by yas.migrate so a future migration can detect and
 # convert an older layout.
-LAYOUT_SCHEMA_VERSION = 1
+LAYOUT_SCHEMA_VERSION = 2
 
 HOME       = Path(os.path.expanduser('~'))
 CLAUDE_DIR = Path(os.environ.get('CLAUDE_CONFIG_DIR', str(HOME / '.claude')))
@@ -70,20 +70,12 @@ def transcript_cache_path(session_id: str) -> Path:
     return cache_dir() / f'transcripts.{session_id}.json'
 
 
-def shell_cpu_cache_path(session_id: str) -> Path:
-    return cache_dir() / f'shell-cpu.{session_id}.json'
-
-
 def tokens_log() -> Path:
     return runtime_dir() / 'tokens.log'
 
 
 def token_rate_log() -> Path:
     return runtime_dir() / 'token-rate.log'
-
-
-def render_log() -> Path:
-    return runtime_dir() / 'render.log'
 
 
 def rate_limit_log() -> Path:
@@ -103,8 +95,16 @@ def terminal_width_path() -> Path:
     return signals_dir() / 'terminal-width'
 
 
-def session_payload_path(session_id: str) -> Path:
-    return sessions_dir() / f'{session_id}.json'
+def session_state_dir() -> Path:
+    'RAM-backed $XDG_RUNTIME_DIR/yas/sessions when usable, else the on-disk sessions_dir().'
+    runtime = os.environ.get('XDG_RUNTIME_DIR', '')
+    if os.path.isabs(runtime) and os.path.isdir(runtime) and os.access(runtime, os.W_OK):
+        return Path(runtime) / 'yas' / 'sessions'
+    return sessions_dir()
+
+
+def session_state_path(session_id: str) -> Path:
+    return session_state_dir() / f'{session_id}.json'
 
 
 def projects_dir() -> Path:

@@ -4,7 +4,7 @@
 
 The package is laid out in three layers:
 
-- **`claude/yas/`** (top level) — `app.py`, `layout.py`, `renderer.py`, `session.py`, `config.py`, `constants.py`, `themes.py`, `tokens.py`.
+- **`claude/yas/`** (top level) — `app.py`, `layout.py`, `renderer.py`, `session.py`, `config.py`, `constants.py`, `themes.py`, `tokens.py`, `session_state.py` (the one per-session state file `app.main` writes).
 - **`claude/yas/info/`** — the data-source / gather layer: `__init__.py` (the `SessionView` seam), `git.py`, `openspec.py`, `skills.py`, `subagents.py`, `tasks.py`, `transcript.py`.
 - **`claude/yas/render/`** — the pure painting/maths layer: `gradient.py`, `borders.py`, `pill.py`, `text.py`, `metrics.py`, `tasks_view.py`.
 

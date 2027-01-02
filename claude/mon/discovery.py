@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from yas.constants import projects_dir, sessions_dir
+from yas.constants import projects_dir, session_state_dir
 
 
 @dataclass
@@ -47,9 +47,9 @@ def find_active_jsonls(
 def index_payloads_by_session(
     payloads_root: Path | None = None,
 ) -> dict[str, tuple[Path, float, dict[str, object]]]:
-    """Return most-recent payload file per session_id as (path, mtime, parsed_dict)."""
+    """Return most-recent state file per session_id as (path, mtime, its payload)."""
     if payloads_root is None:
-        payloads_root = sessions_dir()
+        payloads_root = session_state_dir()
 
     index: dict[str, tuple[Path, float, dict[str, object]]] = {}
 
@@ -60,10 +60,13 @@ def index_payloads_by_session(
         try:
             mtime = json_path.stat().st_mtime
             with open(json_path) as f:
-                data = json.load(f)
+                state = json.load(f)
         except (OSError, json.JSONDecodeError, ValueError):
             continue
 
+        data = state.get('payload') if isinstance(state, dict) else None
+        if not isinstance(data, dict):
+            continue
         session_id = data.get('session_id')
         if not session_id:
             continue

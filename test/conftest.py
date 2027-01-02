@@ -38,6 +38,12 @@ def _isolated_compact_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setattr(_sl_constants, 'CLAUDE_DIR', tmp_path / 'no-claude-dir')
 
 
+@pytest.fixture(autouse=True)
+def _isolated_runtime_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    'Keep session state files out of the real $XDG_RUNTIME_DIR.'
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path_factory.mktemp('xdg-runtime')))
+
+
 def _hooks_active() -> bool:
     'True if core.hooksPath points at the committed hooks (or git is unavailable — then stay quiet).'
     try:
